@@ -33,6 +33,61 @@ pub struct PrefixHistory {
     events: Vec<ConditioningEvent>,
 }
 
+const PREFIX_BLOCK_DOMAIN: &[u8; 22] = b"flare-prefix-block-v1\0";
+/// Serialized byte length of one event-free 64-token block hash input:
+/// 22-byte domain tag + 32-byte model identity + 16-byte parent digest +
+/// 8-byte consumed count + 64×4-byte little-endian tokens + 8-byte zero event count.
+const PREFIX_EVENT_FREE_FRAME_LEN: usize = 22 + 32 + 16 + 8 + HASH_BLOCK_TOKENS * 4 + 8;
+
+#[inline]
+fn init_event_free_block_frame(identity: [u8; 32]) -> [u8; PREFIX_EVENT_FREE_FRAME_LEN] {
+    let mut frame = [0u8; PREFIX_EVENT_FREE_FRAME_LEN];
+    frame[..22].copy_from_slice(PREFIX_BLOCK_DOMAIN);
+    frame[22..54].copy_from_slice(&identity);
+    // Trailing bytes 334..342 remain 0u64.to_le_bytes() (zero conditioning events).
+    frame
+}
+
+#[inline]
+fn push_event_free_block_boundary(
+    frame: &mut [u8; PREFIX_EVENT_FREE_FRAME_LEN],
+    boundaries: &mut Vec<PrefixKey>,
+    block_tokens: &[u32],
+) {
+    debug_assert_eq!(block_tokens.len(), HASH_BLOCK_TOKENS);
+    let parent = *boundaries.last().unwrap();
+    let consumed_tokens = parent.consumed_tokens + HASH_BLOCK_TOKENS as u64;
+    frame[54..70].copy_from_slice(&parent.digest);
+    frame[70..78].copy_from_slice(&consumed_tokens.to_le_bytes());
+    for (dst, &token) in frame[78..334].chunks_exact_mut(4).zip(block_tokens.iter()) {
+        dst.copy_from_slice(&token.to_le_bytes());
+    }
+    let mut hash = Blake2b::<U16>::new();
+    hash.update(&*frame);
+    boundaries.push(PrefixKey {
+        consumed_tokens,
+        digest: hash.finalize().into(),
+    });
+}
+
+#[inline]
+fn validate_conditioning_events(
+    start: u64,
+    end: u64,
+    events: &[ConditioningEvent],
+) -> Result<()> {
+    let mut last_position = start;
+    for event in events {
+        if event.position < last_position || event.position >= end {
+            return Err(
+                "conditioning events must be ordered within the appended token segment".into(),
+            );
+        }
+        last_position = event.position;
+    }
+    Ok(())
+}
+
 #[inline]
 fn update_tokens_le(hash: &mut Blake2b<U16>, tokens: &[u32]) {
     let mut buf = [0u8; HASH_BLOCK_TOKENS * 4];
@@ -55,7 +110,7 @@ impl PrefixHistory {
         let parent = *boundaries.last().unwrap();
         let consumed_tokens = parent.consumed_tokens + HASH_BLOCK_TOKENS as u64;
         let mut hash = Blake2b::<U16>::new();
-        hash.update(b"flare-prefix-block-v1\0");
+        hash.update(PREFIX_BLOCK_DOMAIN);
         hash.update(identity);
         hash.update(parent.digest);
         hash.update(consumed_tokens.to_le_bytes());
@@ -71,14 +126,10 @@ impl PrefixHistory {
         });
     }
 
-    pub fn new(identity: [u8; 32]) -> Self {
-        Self::with_core_parameters(identity, std::iter::empty::<(&str, f32)>())
-    }
-
-    pub fn with_core_parameters<'a>(
+    pub(crate) fn root_key_for<'a>(
         identity: [u8; 32],
         parameters: impl IntoIterator<Item = (&'a str, f32)>,
-    ) -> Self {
+    ) -> PrefixKey {
         let mut hash = Blake2b::<U16>::new();
         hash.update(b"flare-prefix-root-v1\0");
         hash.update(identity);
@@ -88,12 +139,17 @@ impl PrefixHistory {
             hash.update(name.as_bytes());
             hash.update(value.to_bits().to_le_bytes());
         }
+        PrefixKey {
+            consumed_tokens: 0,
+            digest: hash.finalize().into(),
+        }
+    }
+
+    pub(crate) fn from_root_key(identity: [u8; 32], root_key: PrefixKey) -> Self {
+        debug_assert_eq!(root_key.consumed_tokens, 0);
         Self {
             identity,
-            boundaries: vec![PrefixKey {
-                consumed_tokens: 0,
-                digest: hash.finalize().into(),
-            }],
+            boundaries: vec![root_key],
             tail: Vec::with_capacity(HASH_BLOCK_TOKENS),
             tail_events: Vec::new(),
             tokens: Vec::new(),
@@ -101,8 +157,148 @@ impl PrefixHistory {
         }
     }
 
+    pub fn new(identity: [u8; 32]) -> Self {
+        Self::with_core_parameters(identity, std::iter::empty::<(&str, f32)>())
+    }
+
+    pub fn with_core_parameters<'a>(
+        identity: [u8; 32],
+        parameters: impl IntoIterator<Item = (&'a str, f32)>,
+    ) -> Self {
+        Self::from_root_key(identity, Self::root_key_for(identity, parameters))
+    }
+
     pub fn identity(&self) -> [u8; 32] {
         self.identity
+    }
+
+    pub(crate) fn tokens_slice(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    pub(crate) fn boundaries_with_root(&self) -> &[PrefixKey] {
+        &self.boundaries
+    }
+
+    /// Number of aligned 64-token hash blocks strictly preceding the earliest
+    /// conditioning event in this history (or all aligned blocks when event-free).
+    pub(crate) fn event_free_aligned_blocks(&self) -> usize {
+        let event_free_tokens = self
+            .events
+            .first()
+            .map_or(self.tokens.len(), |event| (event.position as usize).min(self.tokens.len()));
+        (event_free_tokens / HASH_BLOCK_TOKENS).min(self.boundaries.len().saturating_sub(1))
+    }
+
+    /// Consumes this history and returns its event-free aligned prefix
+    /// `(root_key, tokens, boundaries_with_root)` without cloning `tokens` or `boundaries`.
+    pub(crate) fn into_event_free_aligned_parts(mut self) -> (PrefixKey, Vec<u32>, Vec<PrefixKey>) {
+        let root_key = self.boundaries[0];
+        let aligned_blocks = self.event_free_aligned_blocks();
+        let aligned_tokens = aligned_blocks * HASH_BLOCK_TOKENS;
+        self.tokens.truncate(aligned_tokens);
+        self.boundaries.truncate(aligned_blocks + 1);
+        (root_key, self.tokens, self.boundaries)
+    }
+
+    /// Approximate heap bytes currently reserved by this history.
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.tokens.capacity() * std::mem::size_of::<u32>()
+            + self.boundaries.capacity() * std::mem::size_of::<PrefixKey>()
+            + self.tail.capacity() * std::mem::size_of::<u32>()
+            + self.events.capacity() * std::mem::size_of::<ConditioningEvent>()
+            + self.tail_events.capacity() * std::mem::size_of::<ConditioningEvent>()
+    }
+
+    /// Constructs a `PrefixHistory` from a caller-verified event-free aligned prefix
+    /// (`seeded_boundaries`, length `matched_blocks + 1`, where every token in
+    /// `0..matched_blocks * HASH_BLOCK_TOKENS` matches the seed and precedes all `events`),
+    /// hashing only the remaining suffix tokens and conditioning events.
+    pub(crate) fn from_seeded_prefix(
+        identity: [u8; 32],
+        root_key: PrefixKey,
+        seeded_boundaries: &[PrefixKey],
+        tokens: &[u32],
+        events: &[ConditioningEvent],
+    ) -> Result<Self> {
+        let end = u64::try_from(tokens.len()).map_err(|_| "token length overflow")?;
+        validate_conditioning_events(0, end, events)?;
+        let matched_blocks = seeded_boundaries.len().saturating_sub(1);
+        let matched_tokens = matched_blocks * HASH_BLOCK_TOKENS;
+        debug_assert!(matched_tokens <= tokens.len());
+        debug_assert!(!seeded_boundaries.is_empty() && seeded_boundaries[0] == root_key);
+        debug_assert!(
+            events
+                .first()
+                .is_none_or(|event| event.position >= matched_tokens as u64)
+        );
+        let total_blocks = tokens.len() / HASH_BLOCK_TOKENS;
+        let mut boundaries = Vec::with_capacity(total_blocks + 1);
+        boundaries.extend_from_slice(seeded_boundaries);
+        let mut history = Self {
+            identity,
+            boundaries,
+            tail: Vec::with_capacity(HASH_BLOCK_TOKENS),
+            tail_events: Vec::new(),
+            tokens: tokens.to_vec(),
+            events: events.to_vec(),
+        };
+        history.hash_suffix_from_aligned(matched_tokens, &tokens[matched_tokens..], events);
+        Ok(history)
+    }
+
+    fn hash_suffix_from_aligned(
+        &mut self,
+        aligned_start_tokens: usize,
+        suffix_tokens: &[u32],
+        events: &[ConditioningEvent],
+    ) {
+        debug_assert!(self.tail.is_empty() && self.tail_events.is_empty());
+        debug_assert_eq!(aligned_start_tokens % HASH_BLOCK_TOKENS, 0);
+        if suffix_tokens.is_empty() {
+            return;
+        }
+        // Hash all full event-free blocks strictly preceding the earliest event via
+        // the single-frame Blake2b fast path before entering the per-token event loop.
+        let event_free_suffix_tokens = events.first().map_or(suffix_tokens.len(), |event| {
+            (event.position as usize)
+                .saturating_sub(aligned_start_tokens)
+                .min(suffix_tokens.len())
+        });
+        let event_free_blocks = event_free_suffix_tokens / HASH_BLOCK_TOKENS;
+        let event_free_aligned = event_free_blocks * HASH_BLOCK_TOKENS;
+        if event_free_blocks > 0 {
+            let mut frame = init_event_free_block_frame(self.identity);
+            for block in suffix_tokens[..event_free_aligned].chunks_exact(HASH_BLOCK_TOKENS) {
+                push_event_free_block_boundary(&mut frame, &mut self.boundaries, block);
+            }
+        }
+        let rest_tokens = &suffix_tokens[event_free_aligned..];
+        if events.is_empty() {
+            self.tail.extend_from_slice(rest_tokens);
+            return;
+        }
+        let rest_start = (aligned_start_tokens + event_free_aligned) as u64;
+        let mut event_index = 0usize;
+        for (index, token) in rest_tokens.iter().enumerate() {
+            let position = rest_start + index as u64;
+            while event_index < events.len() && events[event_index].position == position {
+                self.tail_events.push(events[event_index]);
+                event_index += 1;
+            }
+            self.tail.push(*token);
+            if self.tail.len() == HASH_BLOCK_TOKENS {
+                Self::push_block_boundary(
+                    self.identity,
+                    &mut self.boundaries,
+                    &self.tail,
+                    &self.tail_events,
+                );
+                self.tail.clear();
+                self.tail_events.clear();
+            }
+        }
     }
 
     pub fn token_count(&self) -> u64 {
@@ -162,38 +358,35 @@ impl PrefixHistory {
         let end = start
             .checked_add(tokens.len() as u64)
             .ok_or("token length overflow")?;
-        let mut last_position = start;
-        for event in events {
-            if event.position < last_position || event.position >= end {
-                return Err(
-                    "conditioning events must be ordered within the appended token segment".into(),
-                );
-            }
-            last_position = event.position;
-        }
+        validate_conditioning_events(start, end, events)?;
         self.tokens.extend_from_slice(tokens);
         self.events.extend_from_slice(events);
         self.boundaries
             .reserve((self.tail.len() + tokens.len()) / HASH_BLOCK_TOKENS);
         if events.is_empty() && self.tail_events.is_empty() {
+            if self.tail.len() + tokens.len() < HASH_BLOCK_TOKENS {
+                self.tail.extend_from_slice(tokens);
+                return Ok(());
+            }
+            let mut frame = init_event_free_block_frame(self.identity);
             let mut rest = tokens;
             if !self.tail.is_empty() {
                 let need = HASH_BLOCK_TOKENS - self.tail.len();
-                if rest.len() < need {
-                    self.tail.extend_from_slice(rest);
-                    return Ok(());
-                }
                 let (head, tail_rest) = rest.split_at(need);
                 self.tail.extend_from_slice(head);
-                Self::push_block_boundary(self.identity, &mut self.boundaries, &self.tail, &[]);
+                push_event_free_block_boundary(&mut frame, &mut self.boundaries, &self.tail);
                 self.tail.clear();
                 rest = tail_rest;
             }
             let mut chunks = rest.chunks_exact(HASH_BLOCK_TOKENS);
             for block in &mut chunks {
-                Self::push_block_boundary(self.identity, &mut self.boundaries, block, &[]);
+                push_event_free_block_boundary(&mut frame, &mut self.boundaries, block);
             }
             self.tail.extend_from_slice(chunks.remainder());
+            return Ok(());
+        }
+        if self.tail.is_empty() && self.tail_events.is_empty() {
+            self.hash_suffix_from_aligned(start as usize, tokens, events);
             return Ok(());
         }
         let mut event_index = 0;
@@ -391,5 +584,83 @@ mod tests {
                 "event mismatch at {pos}"
             );
         }
+    }
+
+    #[test]
+    fn seeded_prefix_and_late_conditioning_match_reference_bit_for_bit() {
+        let identity = [0x3Cu8; 32];
+        let base_tokens: Vec<u32> = (0..(HASH_BLOCK_TOKENS * 12 + 37))
+            .map(|i| (i as u32).wrapping_mul(1_664_525).wrapping_add(1_013_904_223))
+            .collect();
+        let mut full_seed = PrefixHistory::new(identity);
+        full_seed.append(&base_tokens, &[]).unwrap();
+        let (root_key, seed_tokens, seed_boundaries) = full_seed.into_event_free_aligned_parts();
+        assert_eq!(seed_tokens.len(), HASH_BLOCK_TOKENS * 12);
+        assert_eq!(seed_boundaries.len(), 13);
+
+        // Extend with both event-free and late-conditioning suffixes across every seed split.
+        let mut extended = base_tokens[..HASH_BLOCK_TOKENS * 12].to_vec();
+        extended.extend((0..(HASH_BLOCK_TOKENS * 5 + 23)).map(|i| 0xDEAD_0000u32 + i as u32));
+        let late_events = vec![
+            ConditioningEvent {
+                position: (HASH_BLOCK_TOKENS * 13 + 7) as u64,
+                identity: [0x11; 32],
+            },
+            ConditioningEvent {
+                position: (HASH_BLOCK_TOKENS * 13 + 7) as u64,
+                identity: [0x22; 32],
+            },
+            ConditioningEvent {
+                position: (HASH_BLOCK_TOKENS * 16 + 63) as u64,
+                identity: [0x33; 32],
+            },
+        ];
+
+        for matched_blocks in [0usize, 1, 5, 11, 12] {
+            let seeded = PrefixHistory::from_seeded_prefix(
+                identity,
+                root_key,
+                &seed_boundaries[..=matched_blocks],
+                &extended,
+                &late_events,
+            )
+            .unwrap();
+            let mut fresh = PrefixHistory::new(identity);
+            fresh.append(&extended, &late_events).unwrap();
+
+            assert_eq!(seeded.token_count(), fresh.token_count());
+            assert_eq!(seeded.aligned_boundaries(), fresh.aligned_boundaries());
+            for pos in [
+                0u64,
+                63,
+                64,
+                128,
+                (HASH_BLOCK_TOKENS * 12) as u64,
+                (HASH_BLOCK_TOKENS * 13 + 7) as u64,
+                (HASH_BLOCK_TOKENS * 14) as u64,
+                (HASH_BLOCK_TOKENS * 16 + 63) as u64,
+                extended.len() as u64,
+            ] {
+                let expected = reference_key_at(identity, &extended, &late_events, pos);
+                assert_eq!(seeded.key_at(pos), Some(expected));
+                assert_eq!(fresh.key_at(pos), Some(expected));
+            }
+        }
+
+        // Invalid conditioning events must still fail identically via `from_seeded_prefix`.
+        let bad_events = vec![ConditioningEvent {
+            position: extended.len() as u64,
+            identity: [0x99; 32],
+        }];
+        assert!(
+            PrefixHistory::from_seeded_prefix(
+                identity,
+                root_key,
+                &seed_boundaries[..=4],
+                &extended,
+                &bad_events,
+            )
+            .is_err()
+        );
     }
 }

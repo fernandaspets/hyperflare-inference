@@ -5,10 +5,12 @@
  */
 
 use super::{
-    AdmissionBlock, Incoming, PENDING_ADMISSION_FIFO_BYPASS_LIMIT, PENDING_ADMISSION_SCAN_WINDOW,
-    Prompt, RequestOutcome, RestoreWait, Worker,
+    AdmissionBlock, Incoming, PENDING_ADMISSION_FIFO_BYPASS_LIMIT,
+    PENDING_ADMISSION_INVALID_PROBE_LIMIT, PENDING_ADMISSION_SCAN_WINDOW, Prompt, RequestOutcome,
+    RestoreWait, Worker, is_permanent_plan_rejection,
 };
 use crate::{
+    AdmissionError, Error,
     cache::Fence,
     execution::{CompletionRecord, FrameCompletion, GraphKind},
     frontend::{Asset, Frontend, FrontendAssets},
@@ -2902,8 +2904,164 @@ fn bench_parked_capacity_retry_plan_reuse() {
         let us_per_retry = elapsed_us / retries as f64;
         eprintln!(
             "FLARE_BENCH_PARKED_CAPACITY_RETRY label={label} prompt_tokens={prompt_len} retries={retries} \
-             total_us={elapsed_us:.1} us_per_retry={us_per_retry:.2} cached_parked_plans={}",
-            worker.parked_admission_plans.len()
+             total_us={elapsed_us:.1} us_per_retry={us_per_retry:.2} cached_parked_plans={} parked_history_bytes={}",
+            worker.parked_admission_plans.len(),
+            worker
+                .parked_admission_plans
+                .values()
+                .map(|entry| entry.plan.history().heap_bytes())
+                .sum::<usize>(),
         );
     }
+}
+
+#[test]
+fn permanent_plan_rejection_predicate_excludes_transient_variants() {
+    assert!(is_permanent_plan_rejection(&Error::admission(
+        AdmissionError::Invalid,
+        "bad request",
+    )));
+    assert!(is_permanent_plan_rejection(&Error::from(
+        "conditioning events must be ordered within the appended token segment",
+    )));
+    for transient in [
+        Error::admission(AdmissionError::Capacity, "full"),
+        Error::admission(AdmissionError::Unavailable, "unavailable"),
+        Error::admission(AdmissionError::Context, "context"),
+        Error::admission(AdmissionError::Conflict, "conflict"),
+    ] {
+        assert!(
+            !is_permanent_plan_rejection(&transient),
+            "transient admission error must not be cached in pending_invalid_plans: {transient}"
+        );
+    }
+}
+
+#[test]
+fn contested_scan_caps_invalid_probes_to_prevent_unbounded_queue_traversal() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let invalid_count = PENDING_ADMISSION_INVALID_PROBE_LIMIT + 32;
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(invalid_count + 16);
+    let mut seq = 0u64;
+
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+
+    let mut holders = Vec::new();
+    for i in 0..4 {
+        let (inc, g) = harness.incoming_with_boundaries(make_tokens(10 + i, 32), vec![], 8);
+        tx.send(vec![inc]).unwrap();
+        let _ = worker.admit().unwrap();
+        holders.push(g);
+    }
+    assert_eq!(worker.active_count(), 4);
+
+    // Queue: [cold_head, (PENDING_ADMISSION_INVALID_PROBE_LIMIT + 32) invalid entries, warm_cont].
+    let mut queued = Vec::with_capacity(invalid_count + 2);
+    let (cold_head, _gcold) = harness.incoming_with_boundaries(make_tokens(20, 32), vec![], 8);
+    queued.push(cold_head);
+    let mut bad_gens = Vec::with_capacity(invalid_count);
+    for i in 0..invalid_count {
+        let (mut bad, gbad) = harness.incoming_with_boundaries(make_tokens(21, 32), vec![], 4);
+        bad.prompt.conditioning = vec![crate::cache::ConditioningEvent {
+            position: 999,
+            identity: [(i & 0xFF) as u8; 32],
+        }];
+        queued.push(bad);
+        bad_gens.push(gbad);
+    }
+    let mut warm_tokens = warm_prefix.clone();
+    warm_tokens.extend(make_tokens(30, 16));
+    let (warm_cont, _gwarm) = harness.incoming_with_boundaries(warm_tokens, vec![], 8);
+    queued.push(warm_cont);
+    tx.send(queued).unwrap();
+    let _ = worker.admit().unwrap();
+
+    // Free slot 0: scan must stop after `PENDING_ADMISSION_INVALID_PROBE_LIMIT` invalid probes
+    // (caching at most that many invalid keys) instead of traversing all `invalid_count` entries,
+    // so `cold_head` admits without O(queue) work.
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.pending_invalid_plans.len(),
+        PENDING_ADMISSION_INVALID_PROBE_LIMIT,
+        "invalid probe cap must halt traversal at PENDING_ADMISSION_INVALID_PROBE_LIMIT"
+    );
+    let admitted = worker.active[0].as_ref().expect("slot 0 admitted cold_head");
+    assert_eq!(
+        worker
+            .scheduler
+            .request(admitted.request)
+            .unwrap()
+            .reused_prompt_tokens(),
+        0
+    );
+    drop(holders);
+    drop(bad_gens);
+}
+
+#[test]
+fn scheduler_retirement_harvests_prefix_history_seed_for_returning_turn() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(8);
+
+    // Turn 0: 8 blocks (512 tokens) with a system boundary at block 4 (256 tokens).
+    let sys_len = page_tokens * 4;
+    let turn0_tokens = make_tokens(7, page_tokens * 8 + 13);
+    let turn0_bounds = vec![sys_len, turn0_tokens.len()];
+    let (inc0, _g0) = harness.incoming_with_boundaries(turn0_tokens.clone(), turn0_bounds.clone(), 8);
+    tx.send(vec![inc0]).unwrap();
+    let _ = worker.admit().unwrap();
+    let h0 = worker.active[0].as_ref().unwrap().request;
+
+    // Retire Turn 0 cleanly (cancel harvests the history seed without cloning).
+    worker.scheduler.cancel(h0).unwrap();
+    let _ = worker.clear_active_slot(0);
+    let stats_after_t0 = worker.scheduler.prefix_history_cache_stats();
+    assert!(stats_after_t0.entries >= 1);
+
+    // Turn 1 extends Turn 0 with 128 new tokens: must hit Turn 0's harvested seed
+    // and reuse all 8 aligned blocks (512 tokens) without re-hashing them.
+    let mut turn1_tokens = turn0_tokens.clone();
+    turn1_tokens.extend(make_tokens(8, page_tokens * 2 + 5));
+    let turn1_bounds = vec![sys_len, turn0_tokens.len(), turn1_tokens.len()];
+    let (inc1, _g1) = harness.incoming_with_boundaries(turn1_tokens.clone(), turn1_bounds, 8);
+    tx.send(vec![inc1]).unwrap();
+    let _ = worker.admit().unwrap();
+    let stats_after_t1 = worker.scheduler.prefix_history_cache_stats();
+    assert_eq!(
+        stats_after_t1.hits - stats_after_t0.hits,
+        1,
+        "Turn 1 must hit Turn 0's cached PrefixHistory seed"
+    );
+    assert_eq!(
+        stats_after_t1.reused_blocks - stats_after_t0.reused_blocks,
+        8,
+        "Turn 1 must reuse all 8 aligned blocks from Turn 0"
+    );
+    assert_eq!(
+        stats_after_t1.hashed_blocks - stats_after_t0.hashed_blocks,
+        2,
+        "Turn 1 must hash only the 2 newly appended blocks"
+    );
+
+    // Confirm bit-exact history match against a fresh uncached PrefixHistory.
+    let mut expected = crate::cache::PrefixHistory::new(harness.config.identity);
+    expected.append(&turn1_tokens, &[]).unwrap();
+    let plan = worker
+        .scheduler
+        .plan_admission_with_core_parameters(
+            &worker.active[0].as_ref().unwrap().incoming.spec(false),
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(plan.history().aligned_boundaries(), expected.aligned_boundaries());
+    assert!(plan.history().heap_bytes() >= turn1_tokens.len() * std::mem::size_of::<u32>());
 }

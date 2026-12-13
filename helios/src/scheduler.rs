@@ -36,8 +36,9 @@ use std::sync::Arc;
 
 use crate::cache::{
     CheckpointId, CompletionUpdate, ConditioningEvent, EvictionReport, EvictionTarget, Fence,
-    Lookup, PageId, PrefixCheckpointCache, PrefixHistory, PrefixKey, Publication, PublishResult,
-    Reclaimable, SnapshotId, StateSnapshot, RetentionRole, RetentionRank,
+    HASH_BLOCK_TOKENS, Lookup, PageId, PrefixCheckpointCache, PrefixHistory, PrefixKey,
+    Publication, PublishResult, Reclaimable, RetentionRank, RetentionRole, SnapshotId,
+    StateSnapshot,
 };
 use crate::execution::{CompletionRecord, GraphKind, LaneMask, REQUEST_LANES};
 use flare_selene::{InboundTicket, PublishedCheckpoint};
@@ -808,6 +809,8 @@ pub struct RequestScheduler {
     limits: SchedulerLimits,
     capabilities: SchedulerCapabilities,
     identity: [u8; 32],
+    default_prefix_root_key: PrefixKey,
+    prefix_history_cache: std::cell::RefCell<PrefixHistorySeedCache>,
     cache: PrefixCheckpointCache,
     slots: Vec<Slot>,
     free_pages: page_pool::PagePool,
@@ -943,6 +946,13 @@ impl RequestScheduler {
             free_image_slots: (0..capabilities.vision.feature_slots).collect(),
             capabilities,
             identity,
+            default_prefix_root_key: PrefixHistory::root_key_for(
+                identity,
+                std::iter::empty::<(&str, f32)>(),
+            ),
+            prefix_history_cache: std::cell::RefCell::new(PrefixHistorySeedCache::for_slots(
+                limits.max_active,
+            )),
             cache,
             slots: (0..limits.max_active)
                 .map(|_| Slot {
@@ -2620,14 +2630,24 @@ impl RequestScheduler {
                 "prompt logprobs are not available in this model core",
             ));
         }
-        let parameter_values = parameters.iter().map(|parameter| {
-            (
-                parameter.name.as_str(),
-                core_parameters[parameter.name.as_str()],
-            )
-        });
-        let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
-        history.append(prompt, conditioning)?;
+        let root_key = if parameters.is_empty() {
+            self.default_prefix_root_key
+        } else {
+            let parameter_values = parameters.iter().map(|parameter| {
+                (
+                    parameter.name.as_str(),
+                    core_parameters[parameter.name.as_str()],
+                )
+            });
+            PrefixHistory::root_key_for(self.identity, parameter_values)
+        };
+        let history = self.prefix_history_cache.borrow_mut().build_history(
+            self.identity,
+            root_key,
+            prompt,
+            message_boundaries,
+            conditioning,
+        )?;
         let lookup = if prompt_logprobs {
             Lookup::default()
         } else {
@@ -2638,6 +2658,11 @@ impl RequestScheduler {
             lookup,
             core_parameters: core_parameters.clone(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefix_history_cache_stats(&self) -> PrefixHistoryCacheStats {
+        self.prefix_history_cache.borrow().stats()
     }
 
     /// Whether this model core carries a scored prefill catalog for `prompt_logprobs`.
@@ -4728,34 +4753,59 @@ impl RequestScheduler {
     }
 
     fn publish_boundary(&mut self, handle: RequestHandle) -> Result<()> {
-        let request = self.request(handle)?;
-        let capture = request.boundary_capture.ok_or("missing boundary capture")?;
-        if matches!(capture.kind, BoundaryKind::ConditionedWindow) {
-            let request = self.request_mut(handle)?;
-            request.boundary_capture = None;
-            request.window_snapshot_ready = true;
-            request.phase = RequestPhase::Restore;
-            return Ok(());
-        }
-        let pages = capture.consumed_tokens as usize / self.capabilities.page_tokens
-            - request.prefix_tokens as usize / self.capabilities.page_tokens;
-        let proposal = Publication {
-            parent: request.prefix,
-            consumed_tokens: capture.consumed_tokens,
-            tail_pages: request.private_pages[..pages].to_vec(),
-            snapshot: StateSnapshot {
-                id: capture.snapshot,
+        let slot_idx = handle.slot as usize;
+        let (
+            capture,
+            proposal,
+            suppressed_raw_anchor,
+            prompt_tokens,
+            preserve_message_anchor,
+            raw_anchor,
+            admission_reused_tokens,
+            demand_epoch,
+        ) = {
+            let request = self.request(handle)?;
+            let capture = request.boundary_capture.ok_or("missing boundary capture")?;
+            if matches!(capture.kind, BoundaryKind::ConditionedWindow) {
+                let request = self.request_mut(handle)?;
+                request.boundary_capture = None;
+                request.window_snapshot_ready = true;
+                request.phase = RequestPhase::Restore;
+                return Ok(());
+            }
+            let pages = capture.consumed_tokens as usize / self.capabilities.page_tokens
+                - request.prefix_tokens as usize / self.capabilities.page_tokens;
+            let proposal = Publication {
+                parent: request.prefix,
                 consumed_tokens: capture.consumed_tokens,
-            },
-            ready_after: request.last_use,
+                tail_pages: request.private_pages[..pages].to_vec(),
+                snapshot: StateSnapshot {
+                    id: capture.snapshot,
+                    consumed_tokens: capture.consumed_tokens,
+                },
+                ready_after: request.last_use,
+            };
+            (
+                capture,
+                proposal,
+                request.suppressed_trailing_anchor,
+                request.prompt_tokens as u64,
+                request.preserve_message_anchor,
+                request.checkpoint_anchor() as u64,
+                request.admission_reused_tokens,
+                request.checkpoints.demand_epoch,
+            )
         };
-        let history = request.history.clone();
-        let suppressed_raw_anchor = request.suppressed_trailing_anchor;
-        let prompt_tokens = request.prompt_tokens as u64;
-        let preserve_message_anchor = request.preserve_message_anchor;
-        let raw_anchor = request.checkpoint_anchor() as u64;
-        let admission_reused_tokens = request.admission_reused_tokens;
-        let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
+        let pages = proposal.tail_pages.len();
+        let result = {
+            let history = &self.slots[slot_idx]
+                .request
+                .as_ref()
+                .expect("validated live request slot")
+                .history;
+            self.cache
+                .publish_with_retention(history, &proposal, capture.role, demand_epoch)?
+        };
         if capture.consumed_tokens == prompt_tokens
             && let Some(published_id) = match result {
                 PublishResult::Created { id, ready: true }
@@ -4764,7 +4814,12 @@ impl RequestScheduler {
             }
         {
             if let Some(raw_anchor) = suppressed_raw_anchor
-                && let Some(skipped_key) = history.key_at(raw_anchor as u64)
+                && let Some(skipped_key) = self.slots[slot_idx]
+                    .request
+                    .as_ref()
+                    .expect("validated live request slot")
+                    .history
+                    .key_at(raw_anchor as u64)
             {
                 self.trailing_anchor_gate
                     .record_suppressed(published_id, skipped_key, prompt_tokens);
@@ -4986,31 +5041,49 @@ impl RequestScheduler {
                 ticket.waiters.retain(|(waiter, _)| *waiter != handle);
             }
         }
-        let request = self.request(handle)?;
-        let publication = (publish && request.terminal_snapshot_ready).then(|| Publication {
-            parent: request.prefix,
-            consumed_tokens: request.consumed_tokens,
-            tail_pages: request.private_pages[..(request.consumed_tokens as usize
-                / self.capabilities.page_tokens
-                - request.prefix_tokens as usize / self.capabilities.page_tokens)]
-                .to_vec(),
-            snapshot: StateSnapshot {
-                id: request
-                    .terminal_snapshot
-                    .expect("completed terminal snapshot owns a destination"),
+        let slot_idx = handle.slot as usize;
+        let (publication, refresh_recency, prefix, demand_epoch) = {
+            let request = self.request(handle)?;
+            let publication = (publish && request.terminal_snapshot_ready).then(|| Publication {
+                parent: request.prefix,
                 consumed_tokens: request.consumed_tokens,
-            },
-            ready_after: request.last_use,
-        });
-        let refresh_recency = !request.preempted
-            && request.error_code.is_none()
-            && (publish || request.consumed_tokens > request.admission_reused_tokens
-                || request.generated_tokens > 0);
-        let prefix = request.prefix;
+                tail_pages: request.private_pages[..(request.consumed_tokens as usize
+                    / self.capabilities.page_tokens
+                    - request.prefix_tokens as usize / self.capabilities.page_tokens)]
+                    .to_vec(),
+                snapshot: StateSnapshot {
+                    id: request
+                        .terminal_snapshot
+                        .expect("completed terminal snapshot owns a destination"),
+                    consumed_tokens: request.consumed_tokens,
+                },
+                ready_after: request.last_use,
+            });
+            let refresh_recency = !request.preempted
+                && request.error_code.is_none()
+                && (publish
+                    || request.consumed_tokens > request.admission_reused_tokens
+                    || request.generated_tokens > 0);
+            (
+                publication,
+                refresh_recency,
+                request.prefix,
+                request.checkpoints.demand_epoch,
+            )
+        };
         let result = match &publication {
             Some(proposal) => {
-                let history = request.history.clone();
-                Some(self.cache.publish_with_retention(&history, proposal, RetentionRole::Endpoint, request.checkpoints.demand_epoch)?)
+                let history = &self.slots[slot_idx]
+                    .request
+                    .as_ref()
+                    .expect("validated live request slot")
+                    .history;
+                Some(self.cache.publish_with_retention(
+                    history,
+                    proposal,
+                    RetentionRole::Endpoint,
+                    demand_epoch,
+                )?)
             }
             None => None,
         };
@@ -5035,7 +5108,16 @@ impl RequestScheduler {
                 self.reused.push(self.cache.checkpoint(id)?.prefix());
             }
         }
-        let mut request = self.slots[handle.slot as usize].request.take().unwrap();
+        let mut request = self.slots[slot_idx].request.take().unwrap();
+        if request.error_code.is_none() {
+            let first_boundary_tokens =
+                request.message_boundaries.first().copied().unwrap_or(0) as u64;
+            let promoted = request.admission_reused_tokens > first_boundary_tokens
+                && request.admission_reused_tokens >= HASH_BLOCK_TOKENS as u64;
+            self.prefix_history_cache
+                .borrow_mut()
+                .insert_owned_history(request.history, &request.message_boundaries, promoted);
+        }
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
         let mut snapshot = request.terminal_snapshot;
         if matches!(result, Some(PublishResult::Created { .. })) {
@@ -5086,6 +5168,1354 @@ impl RequestScheduler {
         }
         self.refill_reservations()?;
         Ok(result.map(PublishResult::id).or(request.prefix))
+    }
+}
+
+const SEED_CACHE_MIN_ENTRIES: usize = 64;
+const SEED_CACHE_MAX_ENTRIES: usize = 2_048;
+const SEED_CACHE_ENTRIES_PER_SLOT: usize = 4;
+const SEED_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SEED_CACHE_PROTECTED_NUM: usize = 3;
+const SEED_CACHE_PROTECTED_DEN: usize = 4;
+const SEED_CACHE_ADMISSION_MIN_NEW_BLOCKS: usize = 4;
+const SEED_TIER_PROBATIONARY: usize = 0;
+const SEED_TIER_PROTECTED: usize = 1;
+const SEED_NONE_SLOT: u32 = u32::MAX;
+
+#[inline]
+fn seed_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn seed_process_salt() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    static SALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(0x9e37_79b9_7f4a_7c15);
+        hasher.finish() | 1
+    })
+}
+
+#[derive(Clone, Copy)]
+struct SeedFastU64BuildHasher {
+    salt: u64,
+}
+
+impl SeedFastU64BuildHasher {
+    fn new(salt: u64) -> Self {
+        Self { salt }
+    }
+}
+
+struct SeedFastU64Hasher {
+    state: u64,
+}
+
+impl std::hash::Hasher for SeedFastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.state;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.state = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.state = seed_splitmix64(self.state ^ value);
+    }
+}
+
+impl std::hash::BuildHasher for SeedFastU64BuildHasher {
+    type Hasher = SeedFastU64Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SeedFastU64Hasher { state: self.salt }
+    }
+}
+
+#[inline]
+fn hash_seed_block_key(
+    salt: u64,
+    root_digest: [u8; 16],
+    block_idx: usize,
+    block_tokens: &[u32],
+) -> u64 {
+    debug_assert_eq!(block_tokens.len(), HASH_BLOCK_TOKENS);
+    let r0 = u64::from_le_bytes(root_digest[..8].try_into().unwrap());
+    let r1 = u64::from_le_bytes(root_digest[8..16].try_into().unwrap());
+    let mut acc = salt ^ r0 ^ r1.rotate_left(29) ^ seed_splitmix64(block_idx as u64);
+    for pair in block_tokens.chunks_exact(2) {
+        let word = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+        acc = (acc ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        acc = acc.rotate_left(27);
+    }
+    seed_splitmix64(acc)
+}
+
+#[inline]
+fn common_aligned_prefix_blocks(a: &[u32], b: &[u32], max_blocks: usize) -> usize {
+    let limit_tokens = max_blocks * HASH_BLOCK_TOKENS;
+    debug_assert!(a.len() >= limit_tokens && b.len() >= limit_tokens);
+    const CHUNK_BLOCKS: usize = 4;
+    const CHUNK_TOKENS: usize = CHUNK_BLOCKS * HASH_BLOCK_TOKENS;
+    let mut block = 0usize;
+    let mut offset = 0usize;
+    while block + CHUNK_BLOCKS <= max_blocks {
+        if a[offset..offset + CHUNK_TOKENS] != b[offset..offset + CHUNK_TOKENS] {
+            break;
+        }
+        block += CHUNK_BLOCKS;
+        offset += CHUNK_TOKENS;
+    }
+    while block < max_blocks {
+        if a[offset..offset + HASH_BLOCK_TOKENS] != b[offset..offset + HASH_BLOCK_TOKENS] {
+            break;
+        }
+        block += 1;
+        offset += HASH_BLOCK_TOKENS;
+    }
+    block
+}
+
+fn push_unique_desc<const N: usize>(buf: &mut [usize; N], len: &mut usize, value: usize) {
+    if buf[..*len].contains(&value) || *len >= N {
+        return;
+    }
+    let pos = buf[..*len].partition_point(|&existing| existing > value);
+    let mut idx = *len;
+    while idx > pos {
+        buf[idx] = buf[idx - 1];
+        idx -= 1;
+    }
+    buf[pos] = value;
+    *len += 1;
+}
+
+/// Collects up to 6 distinct aligned block indices (sorted descending) to index
+/// a cached seed: final block, penultimate block, last two message boundaries,
+/// first message boundary (shared system prompt), and block 0.
+fn collect_seed_index_blocks(
+    aligned_blocks: usize,
+    message_boundaries: &[usize],
+) -> ([usize; 6], usize, Option<usize>) {
+    let mut blocks = [0usize; 6];
+    let mut len = 0usize;
+    if aligned_blocks == 0 {
+        return (blocks, 0, None);
+    }
+    let last = aligned_blocks - 1;
+    push_unique_desc(&mut blocks, &mut len, last);
+    if aligned_blocks >= 2 {
+        push_unique_desc(&mut blocks, &mut len, aligned_blocks - 2);
+    }
+    for &boundary in message_boundaries.iter().rev() {
+        if boundary < HASH_BLOCK_TOKENS {
+            continue;
+        }
+        let block_idx = (boundary / HASH_BLOCK_TOKENS - 1).min(last);
+        if block_idx >= last {
+            continue;
+        }
+        push_unique_desc(&mut blocks, &mut len, block_idx);
+        if len >= 4 {
+            break;
+        }
+    }
+    let first_boundary_block = message_boundaries
+        .first()
+        .copied()
+        .filter(|&b| b >= HASH_BLOCK_TOKENS)
+        .map(|b| (b / HASH_BLOCK_TOKENS - 1).min(last));
+    if let Some(b0) = first_boundary_block {
+        push_unique_desc(&mut blocks, &mut len, b0);
+    }
+    push_unique_desc(&mut blocks, &mut len, 0);
+    (blocks, len, first_boundary_block)
+}
+
+/// Collects up to 8 distinct aligned block indices (sorted descending, deepest
+/// first) to probe on admission: deepest three message boundaries (plus the
+/// block immediately before the deepest boundary for small chat-template drift),
+/// the prompt's own final aligned block, first message boundary, and block 0.
+fn collect_probe_blocks(
+    max_event_free_blocks: usize,
+    message_boundaries: &[usize],
+) -> ([usize; 8], usize) {
+    let mut blocks = [0usize; 8];
+    let mut len = 0usize;
+    if max_event_free_blocks == 0 {
+        return (blocks, 0);
+    }
+    let last = max_event_free_blocks - 1;
+    let mut added_deepest_neighbor = false;
+    for &boundary in message_boundaries.iter().rev() {
+        if boundary < HASH_BLOCK_TOKENS {
+            continue;
+        }
+        let block_idx = boundary / HASH_BLOCK_TOKENS - 1;
+        if block_idx > last {
+            continue;
+        }
+        push_unique_desc(&mut blocks, &mut len, block_idx);
+        if !added_deepest_neighbor {
+            added_deepest_neighbor = true;
+            if block_idx > 0 {
+                push_unique_desc(&mut blocks, &mut len, block_idx - 1);
+            }
+        }
+        if len >= 4 {
+            break;
+        }
+    }
+    push_unique_desc(&mut blocks, &mut len, last);
+    if let Some(&b0) = message_boundaries.first()
+        && b0 >= HASH_BLOCK_TOKENS
+    {
+        let block_idx = b0 / HASH_BLOCK_TOKENS - 1;
+        if block_idx <= last {
+            push_unique_desc(&mut blocks, &mut len, block_idx);
+        }
+    }
+    push_unique_desc(&mut blocks, &mut len, 0);
+    (blocks, len)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SeedTierList {
+    mru: u32,
+    lru: u32,
+    len: usize,
+}
+
+impl SeedTierList {
+    fn empty() -> Self {
+        Self {
+            mru: SEED_NONE_SLOT,
+            lru: SEED_NONE_SLOT,
+            len: 0,
+        }
+    }
+}
+
+struct SeedEntry {
+    root_digest: [u8; 16],
+    tokens: Vec<u32>,
+    boundaries: Vec<PrefixKey>,
+    bytes: usize,
+    index_keys: [u64; 6],
+    index_key_len: u8,
+    tier: u8,
+    prev: u32,
+    next: u32,
+}
+
+impl SeedEntry {
+    #[inline]
+    fn aligned_blocks(&self) -> usize {
+        self.boundaries.len().saturating_sub(1)
+    }
+}
+
+enum SeedArenaSlot {
+    Occupied(SeedEntry),
+    Free { next_free: u32 },
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrefixHistoryCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub reused_blocks: u64,
+    pub hashed_blocks: u64,
+    pub entries: usize,
+    pub protected_entries: usize,
+    pub total_bytes: usize,
+    pub evictions: u64,
+}
+
+/// Bounded scan-resistant 2-tier SLRU cache of event-free aligned `PrefixHistory`
+/// prefixes, indexed by process-seeded fast 64-bit block fingerprints and verified
+/// with exact token-slice equality before copying any Blake2b boundary digests.
+struct PrefixHistorySeedCache {
+    salt: u64,
+    max_entries: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+    protected_cap_entries: usize,
+    protected_cap_bytes: usize,
+    slots: Vec<SeedArenaSlot>,
+    free_head: u32,
+    tiers: [SeedTierList; 2],
+    index: HashMap<u64, u32, SeedFastU64BuildHasher>,
+    total_bytes: usize,
+    protected_bytes: usize,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    reused_blocks: u64,
+    #[cfg(test)]
+    hashed_blocks: u64,
+    #[cfg(test)]
+    evictions: u64,
+}
+
+impl PrefixHistorySeedCache {
+    fn for_slots(max_active: usize) -> Self {
+        let max_entries = max_active
+            .saturating_mul(SEED_CACHE_ENTRIES_PER_SLOT)
+            .clamp(SEED_CACHE_MIN_ENTRIES, SEED_CACHE_MAX_ENTRIES);
+        Self::with_limits(max_entries, SEED_CACHE_MAX_BYTES)
+    }
+
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        let salt = seed_process_salt();
+        let max_entries = max_entries.max(1);
+        let max_bytes = max_bytes.max(1024);
+        let max_entry_bytes = (max_bytes / 4).max(1024);
+        let protected_cap_entries =
+            (max_entries.saturating_mul(SEED_CACHE_PROTECTED_NUM) / SEED_CACHE_PROTECTED_DEN)
+                .max(1);
+        let protected_cap_bytes =
+            (max_bytes.saturating_mul(SEED_CACHE_PROTECTED_NUM) / SEED_CACHE_PROTECTED_DEN).max(1);
+        Self {
+            salt,
+            max_entries,
+            max_bytes,
+            max_entry_bytes,
+            protected_cap_entries,
+            protected_cap_bytes,
+            slots: Vec::new(),
+            free_head: SEED_NONE_SLOT,
+            tiers: [SeedTierList::empty(), SeedTierList::empty()],
+            index: HashMap::with_hasher(SeedFastU64BuildHasher::new(salt)),
+            total_bytes: 0,
+            protected_bytes: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            reused_blocks: 0,
+            #[cfg(test)]
+            hashed_blocks: 0,
+            #[cfg(test)]
+            evictions: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.tiers[SEED_TIER_PROBATIONARY].len + self.tiers[SEED_TIER_PROTECTED].len
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> PrefixHistoryCacheStats {
+        PrefixHistoryCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            reused_blocks: self.reused_blocks,
+            hashed_blocks: self.hashed_blocks,
+            entries: self.len(),
+            protected_entries: self.tiers[SEED_TIER_PROTECTED].len,
+            total_bytes: self.total_bytes,
+            evictions: self.evictions,
+        }
+    }
+
+    #[inline]
+    fn slot_ref(&self, idx: u32) -> Option<&SeedEntry> {
+        match self.slots.get(idx as usize) {
+            Some(SeedArenaSlot::Occupied(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, idx: u32) -> Option<&mut SeedEntry> {
+        match self.slots.get_mut(idx as usize) {
+            Some(SeedArenaSlot::Occupied(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn link_mru(&mut self, tier: usize, idx: u32) {
+        let old_mru = self.tiers[tier].mru;
+        if let Some(entry) = self.slot_mut(idx) {
+            entry.tier = tier as u8;
+            entry.prev = old_mru;
+            entry.next = SEED_NONE_SLOT;
+        } else {
+            return;
+        }
+        if old_mru != SEED_NONE_SLOT {
+            if let Some(prev_entry) = self.slot_mut(old_mru) {
+                prev_entry.next = idx;
+            }
+        } else {
+            self.tiers[tier].lru = idx;
+        }
+        self.tiers[tier].mru = idx;
+        self.tiers[tier].len += 1;
+    }
+
+    fn unlink(&mut self, idx: u32) -> Option<usize> {
+        let (tier, prev, next) = {
+            let entry = self.slot_mut(idx)?;
+            let out = (usize::from(entry.tier), entry.prev, entry.next);
+            entry.prev = SEED_NONE_SLOT;
+            entry.next = SEED_NONE_SLOT;
+            out
+        };
+        if prev != SEED_NONE_SLOT {
+            if let Some(prev_entry) = self.slot_mut(prev) {
+                prev_entry.next = next;
+            }
+        } else {
+            self.tiers[tier].lru = next;
+        }
+        if next != SEED_NONE_SLOT {
+            if let Some(next_entry) = self.slot_mut(next) {
+                next_entry.prev = prev;
+            }
+        } else {
+            self.tiers[tier].mru = prev;
+        }
+        self.tiers[tier].len = self.tiers[tier].len.saturating_sub(1);
+        Some(tier)
+    }
+
+    fn touch_or_promote(&mut self, idx: u32, promote: bool) {
+        let Some((cur_tier, bytes)) = self
+            .slot_ref(idx)
+            .map(|entry| (usize::from(entry.tier), entry.bytes))
+        else {
+            return;
+        };
+        let target_tier = if promote {
+            SEED_TIER_PROTECTED
+        } else {
+            cur_tier
+        };
+        if cur_tier == target_tier && self.tiers[target_tier].mru == idx {
+            return;
+        }
+        if self.unlink(idx).is_none() {
+            return;
+        }
+        if cur_tier == SEED_TIER_PROBATIONARY && target_tier == SEED_TIER_PROTECTED {
+            self.protected_bytes = self.protected_bytes.saturating_add(bytes);
+        }
+        self.link_mru(target_tier, idx);
+        if target_tier == SEED_TIER_PROTECTED {
+            self.enforce_protected_cap();
+        }
+    }
+
+    fn enforce_protected_cap(&mut self) {
+        while self.tiers[SEED_TIER_PROTECTED].len > 1
+            && (self.tiers[SEED_TIER_PROTECTED].len > self.protected_cap_entries
+                || self.protected_bytes > self.protected_cap_bytes)
+        {
+            let victim = self.tiers[SEED_TIER_PROTECTED].lru;
+            if victim == SEED_NONE_SLOT {
+                break;
+            }
+            let Some(bytes) = self.slot_ref(victim).map(|entry| entry.bytes) else {
+                break;
+            };
+            if self.unlink(victim).is_none() {
+                break;
+            }
+            self.protected_bytes = self.protected_bytes.saturating_sub(bytes);
+            self.link_mru(SEED_TIER_PROBATIONARY, victim);
+        }
+    }
+
+    fn evict_slot(&mut self, victim: u32) -> bool {
+        let Some(tier) = self.unlink(victim) else {
+            return false;
+        };
+        let prev_free = self.free_head;
+        let replaced = std::mem::replace(
+            &mut self.slots[victim as usize],
+            SeedArenaSlot::Free {
+                next_free: prev_free,
+            },
+        );
+        self.free_head = victim;
+        if let SeedArenaSlot::Occupied(entry) = replaced {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            if tier == SEED_TIER_PROTECTED {
+                self.protected_bytes = self.protected_bytes.saturating_sub(entry.bytes);
+            }
+            for &key in &entry.index_keys[..usize::from(entry.index_key_len)] {
+                if self.index.get(&key).copied() == Some(victim) {
+                    self.index.remove(&key);
+                }
+            }
+            #[cfg(test)]
+            {
+                self.evictions += 1;
+            }
+        }
+        true
+    }
+
+    fn evict_one(&mut self) -> bool {
+        let victim = if self.tiers[SEED_TIER_PROBATIONARY].lru != SEED_NONE_SLOT {
+            self.tiers[SEED_TIER_PROBATIONARY].lru
+        } else if self.tiers[SEED_TIER_PROTECTED].lru != SEED_NONE_SLOT {
+            self.tiers[SEED_TIER_PROTECTED].lru
+        } else {
+            return false;
+        };
+        self.evict_slot(victim)
+    }
+
+    fn alloc_slot(&mut self, entry: SeedEntry) -> Option<u32> {
+        if self.free_head != SEED_NONE_SLOT {
+            let idx = self.free_head;
+            if let Some(SeedArenaSlot::Free { next_free }) = self.slots.get(idx as usize) {
+                let next_free = *next_free;
+                self.free_head = next_free;
+                self.slots[idx as usize] = SeedArenaSlot::Occupied(entry);
+                return Some(idx);
+            }
+            self.free_head = SEED_NONE_SLOT;
+        }
+        let idx = u32::try_from(self.slots.len()).ok()?;
+        if idx == SEED_NONE_SLOT {
+            return None;
+        }
+        self.slots.push(SeedArenaSlot::Occupied(entry));
+        Some(idx)
+    }
+
+    fn find_best_seed(
+        &self,
+        root_digest: [u8; 16],
+        tokens: &[u32],
+        message_boundaries: &[usize],
+        max_event_free_blocks: usize,
+    ) -> Option<(u32, usize)> {
+        if self.index.is_empty() || max_event_free_blocks == 0 {
+            return None;
+        }
+        let (probes, probe_len) = collect_probe_blocks(max_event_free_blocks, message_boundaries);
+        let mut best: Option<(u32, usize)> = None;
+        let mut visited = [SEED_NONE_SLOT; 8];
+        let mut visited_len = 0usize;
+
+        for &block_idx in &probes[..probe_len] {
+            let start = block_idx * HASH_BLOCK_TOKENS;
+            let end = start + HASH_BLOCK_TOKENS;
+            let key = hash_seed_block_key(self.salt, root_digest, block_idx, &tokens[start..end]);
+            let Some(&slot_idx) = self.index.get(&key) else {
+                continue;
+            };
+            if visited[..visited_len].contains(&slot_idx) {
+                continue;
+            }
+            if visited_len < visited.len() {
+                visited[visited_len] = slot_idx;
+                visited_len += 1;
+            }
+            let Some(entry) = self.slot_ref(slot_idx) else {
+                continue;
+            };
+            let entry_blocks = entry.aligned_blocks();
+            if entry.root_digest != root_digest
+                || entry_blocks <= block_idx
+                || entry.tokens[start..end] != tokens[start..end]
+            {
+                continue;
+            }
+            let limit = max_event_free_blocks.min(entry_blocks);
+            let matched = common_aligned_prefix_blocks(tokens, &entry.tokens, limit);
+            if matched > best.map_or(0, |(_, m)| m) {
+                best = Some((slot_idx, matched));
+                if matched == max_event_free_blocks
+                    || (block_idx > 0 && matched >= block_idx + 1 && matched == entry_blocks)
+                {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    fn build_history(
+        &mut self,
+        identity: [u8; 32],
+        root_key: PrefixKey,
+        tokens: &[u32],
+        message_boundaries: &[usize],
+        events: &[ConditioningEvent],
+    ) -> Result<PrefixHistory> {
+        let event_free_tokens = events
+            .first()
+            .map_or(tokens.len(), |event| (event.position as usize).min(tokens.len()));
+        let max_event_free_blocks = event_free_tokens / HASH_BLOCK_TOKENS;
+        if max_event_free_blocks == 0 {
+            let mut history = PrefixHistory::from_root_key(identity, root_key);
+            history.append(tokens, events)?;
+            #[cfg(test)]
+            {
+                self.misses += 1;
+            }
+            return Ok(history);
+        }
+
+        let best = self.find_best_seed(
+            root_key.digest,
+            tokens,
+            message_boundaries,
+            max_event_free_blocks,
+        );
+        let (history, matched_blocks) = if let Some((slot_idx, matched_blocks)) = best
+            && matched_blocks > 0
+        {
+            let history = {
+                let Some(entry) = self.slot_ref(slot_idx) else {
+                    let mut fallback = PrefixHistory::from_root_key(identity, root_key);
+                    fallback.append(tokens, events)?;
+                    return Ok(fallback);
+                };
+                PrefixHistory::from_seeded_prefix(
+                    identity,
+                    root_key,
+                    &entry.boundaries[..=matched_blocks],
+                    tokens,
+                    events,
+                )?
+            };
+            self.touch_or_promote(slot_idx, true);
+            #[cfg(test)]
+            {
+                self.hits += 1;
+                self.reused_blocks += matched_blocks as u64;
+                self.hashed_blocks += (max_event_free_blocks - matched_blocks) as u64;
+            }
+            (history, matched_blocks)
+        } else {
+            let mut history = PrefixHistory::from_root_key(identity, root_key);
+            history.append(tokens, events)?;
+            #[cfg(test)]
+            {
+                self.misses += 1;
+                self.hashed_blocks += max_event_free_blocks as u64;
+            }
+            (history, 0)
+        };
+
+        // Seed at admission only when nothing matched yet (cold-storm first arrival
+        // or standalone prompt) or when an interior message boundary strictly deeper
+        // than our match is uncached (shared document / mid-conversation prefix).
+        // Avoid cloning unique terminal user prompts once their shared prefix is
+        // already cached; `retire()` harvests completed histories zero-copy.
+        let seed_blocks = if matched_blocks == 0 {
+            if max_event_free_blocks >= SEED_CACHE_ADMISSION_MIN_NEW_BLOCKS {
+                max_event_free_blocks
+            } else {
+                0
+            }
+        } else {
+            let deepest_interior_blocks = message_boundaries
+                .iter()
+                .rev()
+                .copied()
+                .find(|&b| b < tokens.len())
+                .map_or(0, |b| (b / HASH_BLOCK_TOKENS).min(max_event_free_blocks));
+            if deepest_interior_blocks
+                >= matched_blocks.saturating_add(SEED_CACHE_ADMISSION_MIN_NEW_BLOCKS)
+            {
+                deepest_interior_blocks
+            } else {
+                0
+            }
+        };
+        if seed_blocks > 0 {
+            let aligned_tokens = seed_blocks * HASH_BLOCK_TOKENS;
+            let first_boundary_blocks = message_boundaries
+                .first()
+                .map_or(0, |&b| b / HASH_BLOCK_TOKENS);
+            let promoted = first_boundary_blocks > 0 && matched_blocks > first_boundary_blocks;
+            self.insert_seed_parts(
+                root_key.digest,
+                history.tokens_slice()[..aligned_tokens].to_vec(),
+                history.boundaries_with_root()[..=seed_blocks].to_vec(),
+                message_boundaries,
+                promoted,
+                false,
+            );
+        }
+        Ok(history)
+    }
+
+    fn insert_owned_history(
+        &mut self,
+        history: PrefixHistory,
+        message_boundaries: &[usize],
+        promoted: bool,
+    ) {
+        let (root_key, mut tokens, mut boundaries) = history.into_event_free_aligned_parts();
+        if boundaries.len() <= 1 {
+            return;
+        }
+        if tokens.capacity() > tokens.len() + (tokens.len() >> 2) + 256 {
+            tokens.shrink_to_fit();
+        }
+        if boundaries.capacity() > boundaries.len() + (boundaries.len() >> 2) + 16 {
+            boundaries.shrink_to_fit();
+        }
+        self.insert_seed_parts(
+            root_key.digest,
+            tokens,
+            boundaries,
+            message_boundaries,
+            promoted,
+            true,
+        );
+    }
+
+    fn insert_seed_parts(
+        &mut self,
+        root_digest: [u8; 16],
+        tokens: Vec<u32>,
+        boundaries: Vec<PrefixKey>,
+        message_boundaries: &[usize],
+        promoted: bool,
+        supersede_parent_turn: bool,
+    ) {
+        let aligned_blocks = boundaries.len().saturating_sub(1);
+        if aligned_blocks == 0 || tokens.len() != aligned_blocks * HASH_BLOCK_TOKENS {
+            return;
+        }
+        let bytes = tokens.capacity() * std::mem::size_of::<u32>()
+            + boundaries.capacity() * std::mem::size_of::<PrefixKey>();
+        if bytes > self.max_entry_bytes || bytes > self.max_bytes {
+            return;
+        }
+
+        let (block_indices, block_len, first_boundary_block) =
+            collect_seed_index_blocks(aligned_blocks, message_boundaries);
+        if block_len == 0 {
+            return;
+        }
+
+        // Deduplicate against an already-resident identical seed (e.g. a turn
+        // that finished with < 64 newly generated tokens beyond its admission seed).
+        let deepest_block = block_indices[0];
+        let deepest_start = deepest_block * HASH_BLOCK_TOKENS;
+        let deepest_key = hash_seed_block_key(
+            self.salt,
+            root_digest,
+            deepest_block,
+            &tokens[deepest_start..deepest_start + HASH_BLOCK_TOKENS],
+        );
+        if let Some(&existing_slot) = self.index.get(&deepest_key)
+            && let Some(existing) = self.slot_ref(existing_slot)
+            && existing.root_digest == root_digest
+            && existing.aligned_blocks() == aligned_blocks
+            && existing.tokens == tokens
+        {
+            self.touch_or_promote(existing_slot, promoted);
+            return;
+        }
+
+        // When a retired multi-turn conversation extends its own prior turn strictly
+        // beyond the shared first boundary, replace the prior turn's shorter entry
+        // in place so long conversations stay O(1) slots instead of accumulating one
+        // seed per turn.
+        if supersede_parent_turn {
+            let shallow_floor = first_boundary_block.map_or(1, |b| b + 1);
+            let mut superseded: Option<u32> = None;
+            for &boundary in message_boundaries.iter().rev() {
+                if boundary < HASH_BLOCK_TOKENS {
+                    continue;
+                }
+                let block_idx = boundary / HASH_BLOCK_TOKENS - 1;
+                if block_idx >= deepest_block {
+                    continue;
+                }
+                if block_idx < shallow_floor {
+                    break;
+                }
+                let start = block_idx * HASH_BLOCK_TOKENS;
+                let key = hash_seed_block_key(
+                    self.salt,
+                    root_digest,
+                    block_idx,
+                    &tokens[start..start + HASH_BLOCK_TOKENS],
+                );
+                if let Some(&old_slot) = self.index.get(&key)
+                    && let Some(old) = self.slot_ref(old_slot)
+                    && old.root_digest == root_digest
+                    && old.aligned_blocks() < aligned_blocks
+                    && old.aligned_blocks() > shallow_floor
+                    && tokens[..old.tokens.len()] == old.tokens[..]
+                {
+                    superseded = Some(old_slot);
+                    break;
+                }
+            }
+            if let Some(old_slot) = superseded {
+                self.evict_slot(old_slot);
+            }
+        }
+
+        while self.len() >= self.max_entries
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            if !self.evict_one() {
+                return;
+            }
+        }
+
+        let tier = if promoted {
+            SEED_TIER_PROTECTED
+        } else {
+            SEED_TIER_PROBATIONARY
+        };
+        let mut keys_to_register = [0u64; 6];
+        let mut reg_len = 0usize;
+        for &block_idx in &block_indices[..block_len] {
+            let start = block_idx * HASH_BLOCK_TOKENS;
+            let key = hash_seed_block_key(
+                self.salt,
+                root_digest,
+                block_idx,
+                &tokens[start..start + HASH_BLOCK_TOKENS],
+            );
+            let is_shallow = block_idx == 0 || first_boundary_block == Some(block_idx);
+            if is_shallow
+                && let Some(&existing_slot) = self.index.get(&key)
+                && self
+                    .slot_ref(existing_slot)
+                    .is_some_and(|e| usize::from(e.tier) == SEED_TIER_PROTECTED)
+            {
+                // Preserve an already-protected shared-prefix anchor so 1-hit
+                // cold-churn arrivals never displace it or fragment its hits.
+                continue;
+            }
+            if !keys_to_register[..reg_len].contains(&key) {
+                keys_to_register[reg_len] = key;
+                reg_len += 1;
+            }
+        }
+        if reg_len == 0 {
+            return;
+        }
+
+        let entry = SeedEntry {
+            root_digest,
+            tokens,
+            boundaries,
+            bytes,
+            index_keys: keys_to_register,
+            index_key_len: reg_len as u8,
+            tier: tier as u8,
+            prev: SEED_NONE_SLOT,
+            next: SEED_NONE_SLOT,
+        };
+        let Some(slot_idx) = self.alloc_slot(entry) else {
+            return;
+        };
+        for &key in &keys_to_register[..reg_len] {
+            self.index.insert(key, slot_idx);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if tier == SEED_TIER_PROTECTED {
+            self.protected_bytes = self.protected_bytes.saturating_add(bytes);
+        }
+        self.link_mru(tier, slot_idx);
+        if tier == SEED_TIER_PROTECTED {
+            self.enforce_protected_cap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefix_history_cache_tests {
+    use super::*;
+
+    fn synth_tokens(seed: u64, len: usize) -> Vec<u32> {
+        let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            x = seed_splitmix64(x);
+            out.push((x as u32) & 0x0001_FFFF);
+        }
+        out
+    }
+
+    fn assert_history_exact(
+        actual: &PrefixHistory,
+        identity: [u8; 32],
+        root_key: PrefixKey,
+        tokens: &[u32],
+        events: &[ConditioningEvent],
+    ) {
+        let mut reference = PrefixHistory::from_root_key(identity, root_key);
+        reference.append(tokens, events).unwrap();
+        assert_eq!(actual.token_count(), reference.token_count());
+        assert_eq!(actual.aligned_boundaries(), reference.aligned_boundaries());
+        for pos in [
+            0u64,
+            1,
+            63,
+            64,
+            65,
+            (tokens.len() / 2) as u64,
+            tokens.len().saturating_sub(1) as u64,
+            tokens.len() as u64,
+        ] {
+            if pos <= tokens.len() as u64 {
+                assert_eq!(actual.key_at(pos), reference.key_at(pos), "pos={pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn seed_cache_randomized_differential_parity_across_turns_branches_and_events() {
+        let identity = [0x42u8; 32];
+        let root_a = PrefixHistory::root_key_for(identity, std::iter::empty::<(&str, f32)>());
+        let root_b = PrefixHistory::root_key_for(identity, [("temp", 0.7f32)]);
+        let shared_sys = synth_tokens(1, HASH_BLOCK_TOKENS * 10 + 19);
+        let mut cache = PrefixHistorySeedCache::with_limits(32, 512 * 1024);
+
+        let mut sessions: Vec<(Vec<u32>, Vec<usize>, PrefixKey)> = (0..24)
+            .map(|s| {
+                let mut prompt = shared_sys.clone();
+                let user0 = synth_tokens(100 + s as u64, 150 + (s % 5) * 47);
+                let b0 = shared_sys.len();
+                prompt.extend_from_slice(&user0);
+                let b1 = prompt.len();
+                let root = if s % 7 == 0 { root_b } else { root_a };
+                (prompt, vec![b0, b1], root)
+            })
+            .collect();
+
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for step in 0..320u64 {
+            rng = seed_splitmix64(rng ^ step);
+            let mode = rng % 5;
+            if mode < 3 {
+                // Multi-turn continuation of an existing session.
+                let idx = (rng as usize >> 8) % sessions.len();
+                let (prompt, boundaries, root) = &mut sessions[idx];
+                let history = cache
+                    .build_history(identity, *root, prompt, boundaries, &[])
+                    .unwrap();
+                assert_history_exact(&history, identity, *root, prompt, &[]);
+                // Simulate decoding assistant tokens and retiring into the seed cache.
+                let reply = synth_tokens(10_000 + step, 30 + ((rng as usize >> 16) % 180));
+                let mut retired = history;
+                retired.append(&reply, &[]).unwrap();
+                let b_reply = prompt.len() + reply.len();
+                prompt.extend_from_slice(&reply);
+                boundaries.push(b_reply);
+                let first_b = boundaries.first().copied().unwrap_or(0);
+                let promoted = retired.token_count() as usize > first_b + HASH_BLOCK_TOKENS;
+                cache.insert_owned_history(retired, boundaries, promoted);
+                // Append next user turn for the next visit.
+                let next_user = synth_tokens(20_000 + step, 40 + ((rng as usize >> 24) % 160));
+                prompt.extend_from_slice(&next_user);
+                boundaries.push(prompt.len());
+            } else if mode == 3 {
+                // Brand-new cold arrival sharing the system prompt + late conditioning events.
+                let mut prompt = shared_sys.clone();
+                let extra = synth_tokens(30_000 + step, 200 + ((rng as usize >> 8) % 256));
+                let b0 = shared_sys.len();
+                prompt.extend_from_slice(&extra);
+                let events = vec![
+                    ConditioningEvent {
+                        position: (b0 + 17) as u64,
+                        identity: [(step & 0xFF) as u8; 32],
+                    },
+                    ConditioningEvent {
+                        position: (prompt.len() - 5) as u64,
+                        identity: [((step + 1) & 0xFF) as u8; 32],
+                    },
+                ];
+                let history = cache
+                    .build_history(identity, root_a, &prompt, &[b0, prompt.len()], &events)
+                    .unwrap();
+                assert_history_exact(&history, identity, root_a, &prompt, &events);
+            } else {
+                // Completely unrelated prompt (no shared prefix, empty message boundaries).
+                let len = 10 + ((rng as usize >> 8) % 500);
+                let prompt = synth_tokens(50_000 + step, len);
+                let history = cache
+                    .build_history(identity, root_a, &prompt, &[], &[])
+                    .unwrap();
+                assert_history_exact(&history, identity, root_a, &prompt, &[]);
+            }
+            let stats = cache.stats();
+            assert!(stats.entries <= cache.max_entries);
+            assert!(stats.total_bytes <= cache.max_bytes);
+        }
+
+        let stats = cache.stats();
+        assert!(stats.hits > 150, "expected heavy seed reuse, got {stats:?}");
+        assert!(
+            stats.reused_blocks > stats.hashed_blocks,
+            "expected more blocks reused than newly hashed, got {stats:?}"
+        );
+    }
+
+    #[test]
+    fn seed_cache_is_scan_resistant_under_cold_arrival_churn() {
+        let identity = [0x77u8; 32];
+        let root = PrefixHistory::root_key_for(identity, std::iter::empty::<(&str, f32)>());
+        let sys_blocks = 16;
+        let sys_tokens = synth_tokens(7, HASH_BLOCK_TOKENS * sys_blocks);
+        // Tight 32-entry cache: 24 protected slots, 8 probationary slots.
+        let mut cache = PrefixHistorySeedCache::with_limits(32, 8 * 1024 * 1024);
+
+        // Warm up 12 multi-turn sessions (each advances through Turn 0 -> Turn 1 so it promotes).
+        let mut warm_sessions = Vec::new();
+        for s in 0..12u64 {
+            let mut prompt = sys_tokens.clone();
+            prompt.extend(synth_tokens(1_000 + s, HASH_BLOCK_TOKENS * 6));
+            let b0 = sys_tokens.len();
+            let b1 = prompt.len();
+            let h0 = cache
+                .build_history(identity, root, &prompt, &[b0, b1], &[])
+                .unwrap();
+            let reply0 = synth_tokens(2_000 + s, HASH_BLOCK_TOKENS * 2);
+            let mut h0_done = h0;
+            h0_done.append(&reply0, &[]).unwrap();
+            prompt.extend_from_slice(&reply0);
+            let b2 = prompt.len();
+            cache.insert_owned_history(h0_done, &[b0, b1, b2], false);
+
+            // Turn 1 hits Turn 0's deep boundary and retires as a protected multi-turn seed.
+            prompt.extend(synth_tokens(3_000 + s, HASH_BLOCK_TOKENS * 2));
+            let b3 = prompt.len();
+            let mut h1 = cache
+                .build_history(identity, root, &prompt, &[b0, b1, b2, b3], &[])
+                .unwrap();
+            let reply1 = synth_tokens(4_000 + s, HASH_BLOCK_TOKENS * 2);
+            h1.append(&reply1, &[]).unwrap();
+            prompt.extend_from_slice(&reply1);
+            let b4 = prompt.len();
+            cache.insert_owned_history(h1, &[b0, b1, b2, b3, b4], true);
+            warm_sessions.push((prompt, vec![b0, b1, b2, b3, b4]));
+        }
+
+        // Flood with 120 one-hit cold-churn sessions (both shared-system and unrelated) —
+        // nearly 4x the entire cache capacity.
+        for c in 0..120u64 {
+            let mut cold = if c % 2 == 0 {
+                sys_tokens.clone()
+            } else {
+                synth_tokens(50_000 + c, HASH_BLOCK_TOKENS * sys_blocks)
+            };
+            let b0 = cold.len();
+            cold.extend(synth_tokens(60_000 + c, HASH_BLOCK_TOKENS * 6));
+            let b1 = cold.len();
+            let _ = cache
+                .build_history(identity, root, &cold, &[b0, b1], &[])
+                .unwrap();
+        }
+
+        // Every one of the 12 protected warm sessions must still hit its full deep history.
+        let before = cache.stats();
+        for (idx, (prompt, boundaries)) in warm_sessions.iter().enumerate() {
+            let mut turn2 = prompt.clone();
+            turn2.extend(synth_tokens(90_000 + idx as u64, HASH_BLOCK_TOKENS * 2));
+            let mut b = boundaries.clone();
+            b.push(turn2.len());
+            let h = cache
+                .build_history(identity, root, &turn2, &b, &[])
+                .unwrap();
+            assert_history_exact(&h, identity, root, &turn2, &[]);
+        }
+        let after = cache.stats();
+        assert_eq!(after.hits - before.hits, 12);
+        // Each warm session had 16 (sys) + 6 + 2 + 2 + 2 = 28 blocks prior to Turn 2's 2 new blocks.
+        assert_eq!(after.reused_blocks - before.reused_blocks, 12 * 28);
+        assert_eq!(after.hashed_blocks - before.hashed_blocks, 12 * 2);
+    }
+
+    #[test]
+    fn seed_cache_enforces_byte_budget_and_rejects_oversized_entries() {
+        let identity = [0x99u8; 32];
+        let root = PrefixHistory::root_key_for(identity, std::iter::empty::<(&str, f32)>());
+        // Tiny 64 KiB budget -> max_entry_bytes = 16 KiB.
+        let mut cache = PrefixHistorySeedCache::with_limits(64, 64 * 1024);
+
+        // 8,192 tokens -> ~36 KiB > 16 KiB max_entry_bytes: must be skipped cleanly.
+        let huge = synth_tokens(1, HASH_BLOCK_TOKENS * 128);
+        let h = cache.build_history(identity, root, &huge, &[], &[]).unwrap();
+        assert_history_exact(&h, identity, root, &huge, &[]);
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().total_bytes, 0);
+
+        // Insert 30 distinct 10-block (~3 KiB) seeds and verify hard byte cap holds.
+        for i in 0..30u64 {
+            let p = synth_tokens(100 + i, HASH_BLOCK_TOKENS * 10);
+            let _ = cache.build_history(identity, root, &p, &[], &[]).unwrap();
+            assert!(cache.stats().total_bytes <= 64 * 1024);
+        }
+        assert!(cache.stats().evictions > 0);
+    }
+
+    #[test]
+    #[ignore = "timed release microbenchmark: run with --release --ignored --nocapture --test-threads=1"]
+    fn bench_prefix_history_seed_cache_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let identity = [0x55u8; 32];
+        let root = PrefixHistory::root_key_for(identity, std::iter::empty::<(&str, f32)>());
+
+        // Verbatim pre-change 6-update Blake2b per-block hashing reference (no seed cache).
+        fn reference_legacy_build(
+            identity: [u8; 32],
+            prompt: &[u32],
+            reply: Option<&[u32]>,
+        ) -> (PrefixKey, usize) {
+            use blake2::digest::consts::U16;
+            use blake2::{Blake2b, Digest};
+            let mut root_hash = Blake2b::<U16>::new();
+            root_hash.update(b"flare-prefix-root-v1\0");
+            root_hash.update(identity);
+            let mut boundaries = Vec::with_capacity(
+                1 + (prompt.len() + reply.map_or(0, |r| r.len())) / HASH_BLOCK_TOKENS,
+            );
+            boundaries.push(PrefixKey {
+                consumed_tokens: 0,
+                digest: root_hash.finalize().into(),
+            });
+            let mut tokens = prompt.to_vec();
+            let mut tail = Vec::with_capacity(HASH_BLOCK_TOKENS);
+            let mut buf = [0u8; HASH_BLOCK_TOKENS * 4];
+            let hash_block = |boundaries: &mut Vec<PrefixKey>, buf: &mut [u8; HASH_BLOCK_TOKENS * 4], block: &[u32]| {
+                let parent = *boundaries.last().unwrap();
+                let consumed_tokens = parent.consumed_tokens + HASH_BLOCK_TOKENS as u64;
+                let mut blake = Blake2b::<U16>::new();
+                blake.update(b"flare-prefix-block-v1\0");
+                blake.update(identity);
+                blake.update(parent.digest);
+                blake.update(consumed_tokens.to_le_bytes());
+                for (dst, &tok) in buf.chunks_exact_mut(4).zip(block.iter()) {
+                    dst.copy_from_slice(&tok.to_le_bytes());
+                }
+                blake.update(&*buf);
+                blake.update(0u64.to_le_bytes());
+                boundaries.push(PrefixKey {
+                    consumed_tokens,
+                    digest: blake.finalize().into(),
+                });
+            };
+            let mut chunks = prompt.chunks_exact(HASH_BLOCK_TOKENS);
+            for block in &mut chunks {
+                hash_block(&mut boundaries, &mut buf, block);
+            }
+            tail.extend_from_slice(chunks.remainder());
+            let prompt_last = *boundaries.last().unwrap();
+            if let Some(rep) = reply {
+                tokens.extend_from_slice(rep);
+                for &tok in rep {
+                    tail.push(tok);
+                    if tail.len() == HASH_BLOCK_TOKENS {
+                        hash_block(&mut boundaries, &mut buf, &tail);
+                        tail.clear();
+                    }
+                }
+            }
+            let len = tokens.len() + tail.len();
+            (prompt_last, len)
+        }
+
+        // Scenarios: (label, sys_blocks, turn_blocks, sessions, rounds)
+        for &(label, sys_blocks, extra_blocks, sessions, rounds) in &[
+            ("cold_storm_16k_c256", 150usize, 100usize, 256usize, 1usize),
+            ("warm_multiturn_16k_15pct_churn", 150, 100, 128, 4),
+            ("warm_multiturn_64k_15pct_churn", 256, 768, 64, 3),
+            ("warm_multiturn_128k_15pct_churn", 256, 1792, 32, 3),
+        ] {
+            let sys = synth_tokens(1, sys_blocks * HASH_BLOCK_TOKENS);
+            let b0 = sys.len();
+            // Build deterministic request trace: 85% returning multi-turn + 15% brand-new cold churn.
+            let mut trace: Vec<(Vec<u32>, Vec<usize>, bool, Option<Vec<u32>>)> = Vec::new();
+            let mut active_sessions: Vec<(Vec<u32>, Vec<usize>)> = (0..sessions)
+                .map(|s| {
+                    let mut p = sys.clone();
+                    p.extend(synth_tokens(1000 + s as u64, extra_blocks * HASH_BLOCK_TOKENS + 17));
+                    let b1 = p.len();
+                    (p, vec![b0, b1])
+                })
+                .collect();
+            let mut cold_seq = 0u64;
+            for r in 0..rounds {
+                for s in 0..sessions {
+                    let is_cold_churn = r > 0 && (s % 20) < 3; // 15% cold arrival churn
+                    if is_cold_churn {
+                        cold_seq += 1;
+                        let mut p = sys.clone();
+                        p.extend(synth_tokens(
+                            900_000 + cold_seq,
+                            extra_blocks * HASH_BLOCK_TOKENS + 17,
+                        ));
+                        let b1 = p.len();
+                        trace.push((p, vec![b0, b1], false, None));
+                    } else {
+                        let (p, b) = &mut active_sessions[s];
+                        let req_p = p.clone();
+                        let req_b = b.clone();
+                        let reply = synth_tokens(
+                            50_000 + (r * sessions + s) as u64,
+                            HASH_BLOCK_TOKENS * 2 + 11,
+                        );
+                        p.extend_from_slice(&reply);
+                        b.push(p.len());
+                        let next_user = synth_tokens(
+                            80_000 + (r * sessions + s) as u64,
+                            HASH_BLOCK_TOKENS * 3 + 9,
+                        );
+                        p.extend_from_slice(&next_user);
+                        b.push(p.len());
+                        trace.push((req_p, req_b, r > 0, Some(reply)));
+                    }
+                }
+            }
+
+            // Verify exact digest parity on the full trace first.
+            let mut check_cache = PrefixHistorySeedCache::for_slots(256);
+            let mut expected_xor = 0u64;
+            let mut actual_xor = 0u64;
+            for (prompt, bounds, promoted, reply) in &trace {
+                let mut ref_h = PrefixHistory::from_root_key(identity, root);
+                ref_h.append(prompt, &[]).unwrap();
+                let mut opt_h = check_cache
+                    .build_history(identity, root, prompt, bounds, &[])
+                    .unwrap();
+                assert_eq!(opt_h.aligned_boundaries(), ref_h.aligned_boundaries());
+                expected_xor ^= u64::from_le_bytes(
+                    ref_h.aligned_boundaries().last().unwrap().digest[..8]
+                        .try_into()
+                        .unwrap(),
+                );
+                actual_xor ^= u64::from_le_bytes(
+                    opt_h.aligned_boundaries().last().unwrap().digest[..8]
+                        .try_into()
+                        .unwrap(),
+                );
+                if let Some(rep) = reply {
+                    opt_h.append(rep, &[]).unwrap();
+                    let mut rb = bounds.clone();
+                    rb.push(opt_h.token_count() as usize);
+                    check_cache.insert_owned_history(opt_h, &rb, *promoted);
+                }
+            }
+            assert_eq!(expected_xor, actual_xor);
+            let stats = check_cache.stats();
+
+            // Measure 3-way interleaved: verbatim legacy 6-update Blake2b vs single-frame
+            // unseeded PrefixHistory::append vs full PrefixHistorySeedCache.
+            let mut legacy_times = [0.0f64; 3];
+            let mut unseeded_times = [0.0f64; 3];
+            let mut seeded_times = [0.0f64; 3];
+            for run in 0..3 {
+                let t_leg = Instant::now();
+                let mut sink_leg = 0u64;
+                for (prompt, _, _, reply) in &trace {
+                    let (last, _) = reference_legacy_build(identity, prompt, reply.as_deref());
+                    sink_leg ^= u64::from_le_bytes(last.digest[..8].try_into().unwrap());
+                }
+                black_box(sink_leg);
+                legacy_times[run] = t_leg.elapsed().as_secs_f64() * 1e6 / trace.len() as f64;
+
+                let t0 = Instant::now();
+                let mut sink = 0u64;
+                for (prompt, _, _, reply) in &trace {
+                    let mut h = PrefixHistory::with_core_parameters(
+                        identity,
+                        std::iter::empty::<(&str, f32)>(),
+                    );
+                    h.append(prompt, &[]).unwrap();
+                    sink ^= u64::from_le_bytes(
+                        h.aligned_boundaries().last().unwrap().digest[..8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    if let Some(rep) = reply {
+                        h.append(rep, &[]).unwrap();
+                    }
+                    black_box(h.token_count());
+                }
+                black_box(sink);
+                unseeded_times[run] = t0.elapsed().as_secs_f64() * 1e6 / trace.len() as f64;
+
+                let mut cache = PrefixHistorySeedCache::for_slots(256);
+                let t1 = Instant::now();
+                let mut sink2 = 0u64;
+                for (prompt, bounds, promoted, reply) in &trace {
+                    let mut h = cache
+                        .build_history(identity, root, prompt, bounds, &[])
+                        .unwrap();
+                    sink2 ^= u64::from_le_bytes(
+                        h.aligned_boundaries().last().unwrap().digest[..8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    if let Some(rep) = reply {
+                        h.append(rep, &[]).unwrap();
+                        let mut rb = bounds.clone();
+                        rb.push(h.token_count() as usize);
+                        cache.insert_owned_history(h, &rb, *promoted);
+                    }
+                }
+                black_box(sink2);
+                assert_eq!(sink_leg, sink);
+                assert_eq!(sink, sink2);
+                seeded_times[run] = t1.elapsed().as_secs_f64() * 1e6 / trace.len() as f64;
+            }
+            let mut l_sorted = legacy_times;
+            let mut u_sorted = unseeded_times;
+            let mut s_sorted = seeded_times;
+            l_sorted.sort_by(|a, b| a.total_cmp(b));
+            u_sorted.sort_by(|a, b| a.total_cmp(b));
+            s_sorted.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "BENCH_PREFIX_HISTORY {label}: reqs={} legacy_med={:.2}us single_frame_med={:.2}us ({:.2}x) seeded_med={:.2}us ({:.2}x vs legacy, {:.2}x vs single_frame) runs_legacy={:?} runs_single={:?} runs_seeded={:?} reuse={}/{} ({:.1}%) cache_entries={} cache_bytes={}",
+                trace.len(),
+                l_sorted[1],
+                u_sorted[1],
+                l_sorted[1] / u_sorted[1],
+                s_sorted[1],
+                l_sorted[1] / s_sorted[1],
+                u_sorted[1] / s_sorted[1],
+                legacy_times,
+                unseeded_times,
+                seeded_times,
+                stats.reused_blocks,
+                stats.reused_blocks + stats.hashed_blocks,
+                100.0 * stats.reused_blocks as f64 / (stats.reused_blocks + stats.hashed_blocks).max(1) as f64,
+                stats.entries,
+                stats.total_bytes,
+            );
+        }
     }
 }
 
