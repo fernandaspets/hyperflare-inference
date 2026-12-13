@@ -453,6 +453,9 @@ impl Cascade {
                 inner.retired(record.key, record.tier, Retirement::Failed, &[]);
             }
         }
+        // Reuse the hoisted `now` when backoff has already expired; if `begin` triggers
+        // `back_off()` inside the loop and pushes `retry_after` ahead of `now`, fall back
+        // to `self.now()` so monotone wall-clock semantics match re-reading `self.now()`.
         while ready
             && self.moving.len() < MOVES_MAX
             && (self.retry_after <= now || self.now() >= self.retry_after)
@@ -4085,12 +4088,14 @@ mod tests {
 
         // 1. Randomized differential parity for `PinBytes::fill` (raw + packed, 0..=32 records,
         //    including zero-page records, empty chains, out-of-range starts, and error paths).
+        //    Use SplitMix64 so low-bit `%` draws are uniform and uncorrelated across iterations.
         let mut seed = 0xC0DE_CAFE_1234_5678u64;
         let mut next_u64 = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
         };
 
         for round in 0..400usize {
@@ -4330,6 +4335,10 @@ mod tests {
             }
         }
 
+        let mut persisted_nodes = 0usize;
+        let mut eligible_nodes = 0usize;
+        let mut both_persisted_and_eligible = 0usize;
+        let mut mixed_repr_rounds = 0usize;
         for round in 0..2_000usize {
             let depth = if round == 0 {
                 0
@@ -4362,11 +4371,18 @@ mod tests {
                         descendant_row: true,
                     },
                 );
-                if (next_u64() % 6) == 0 {
+                let is_persisted = (next_u64() % 6) == 0;
+                let is_eligible = (next_u64() % 4) == 0;
+                if is_persisted {
                     persisted.insert(k);
+                    persisted_nodes += 1;
                 }
-                if (next_u64() % 4) == 0 {
+                if is_eligible {
                     eligible.insert(k);
+                    eligible_nodes += 1;
+                }
+                if is_persisted && is_eligible {
+                    both_persisted_and_eligible += 1;
                 }
                 if (next_u64() % 5) == 0 {
                     packed.insert(k);
@@ -4374,8 +4390,12 @@ mod tests {
                 prev = Some(k);
             }
             let leaf = key(((depth + 2) as u64) * 16, 0xEE);
-            if (next_u64() & 1) != 0 {
+            let leaf_packed = (next_u64() & 1) != 0;
+            if leaf_packed {
                 packed.insert(leaf);
+            }
+            if depth > 0 && prev.is_some_and(|p| packed.contains(&p) != leaf_packed) {
+                mixed_repr_rounds += 1;
             }
             let leaf_row = (next_u64() & 1) != 0;
             let store = OracleStore {
@@ -4403,6 +4423,15 @@ mod tests {
                 assert_eq!(store.packed_calls.get(), depth + 1);
             }
         }
+        assert!(
+            persisted_nodes > 5_000
+                && eligible_nodes > 5_000
+                && both_persisted_and_eligible > 1_000
+                && mixed_repr_rounds > 200,
+            "differential generator must densely cover persisted/eligible/mixed cases: \
+             persisted={persisted_nodes}, eligible={eligible_nodes}, \
+             both={both_persisted_and_eligible}, mixed={mixed_repr_rounds}"
+        );
 
         // 3. `ActiveMoves` semantics: insert, duplicate-key overwrite, out-of-order remove, missing remove.
         let mk_move = |tag: u8| Move {
@@ -4441,6 +4470,297 @@ mod tests {
         assert_eq!(active.remove(10).unwrap().failures, 1);
         assert_eq!(active.remove(30).unwrap().failures, 3);
         assert!(active.is_empty());
+    }
+
+    #[test]
+    fn begin_large_mixed_chain_exercises_hash_map_and_hash_set_dedupe_branches() {
+        use crate::pool::exporter::{HostChain, HostRecord};
+        use crate::pool::{PoolFetch, PoolPort, PutRequest};
+        use crate::store::{Retiring, TierStore};
+        use crate::{ExportChain, ExportId, ExportRefusal};
+
+        // 20-record mixed chain (> SMALL_CHAIN = 16): records 0..10 raw, 10..20 packed.
+        // Pre-populate `entry.offered` (> 16 entries, overlapping some predecessors) and
+        // `entry.path` (> 16 entries, overlapping other predecessors) so `Cascade::begin`
+        // executes all three `> SMALL_CHAIN` branches (`packed_by_key`, `offered_set`,
+        // `queued_set`) and prepends only the remaining unoffered, unqueued predecessors
+        // in exact order.
+        const CHAIN_LEN: usize = 20;
+        let keys: Vec<PrefixKey> = (0..CHAIN_LEN)
+            .map(|i| key(((i + 1) as u64) * 16, (i as u8) + 1))
+            .collect();
+
+        struct LargeMixedPin {
+            chain: HostChain,
+            packed_from: usize,
+        }
+        impl HostPin for LargeMixedPin {
+            fn chain(&self) -> &HostChain {
+                &self.chain
+            }
+            fn read(&mut self, _: &HostWindow, _: &mut [u8]) -> Result<Checksums> {
+                Ok(Checksums {
+                    pages: Vec::new(),
+                    row: None,
+                })
+            }
+            fn is_packed(&self, span: usize) -> bool {
+                span >= self.packed_from
+            }
+        }
+
+        struct LargeMixedStore {
+            keys: Vec<PrefixKey>,
+            packed_from: usize,
+        }
+        impl crate::HostStore for LargeMixedStore {
+            fn lookup(&mut self, _: &dyn crate::History, _: u64, _: u64) -> Option<crate::HostHit> {
+                None
+            }
+            fn store(&mut self, _: &crate::PublishedCheckpoint) -> Result<crate::StoreOutcome> {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: crate::HostHit, _: crate::InboundTicket) -> Result<()> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::StoreEvent>) -> Result<()> {
+                Ok(())
+            }
+            fn stats(&self) -> crate::StoreStats {
+                crate::StoreStats::default()
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl TierStore for LargeMixedStore {
+            fn spill_eligible_pool(&self, k: PrefixKey) -> bool {
+                k == self.keys[5]
+            }
+            fn record_is_packed(&self, k: PrefixKey) -> bool {
+                self.keys
+                    .iter()
+                    .position(|&x| x == k)
+                    .is_some_and(|idx| idx >= self.packed_from)
+            }
+            fn retirement_predecessor(&self, k: PrefixKey, _: bool) -> Option<Retiring> {
+                let idx = self.keys.iter().position(|&x| x == k)?;
+                Some(Retiring {
+                    tier: Tier::Dram,
+                    key: k,
+                    parent: idx.checked_sub(1).map(|p| self.keys[p]),
+                    ancestor_keys: Vec::new(),
+                    bucket: [0; 16],
+                    tail_pages: 1,
+                    row: true,
+                    capture_role: crate::CaptureRole::Endpoint,
+                    child_paths: 1,
+                    descendant_row: true,
+                })
+            }
+            fn pin_export(
+                &mut self,
+                _: Tier,
+                k: PrefixKey,
+                _: u64,
+                _: bool,
+            ) -> std::result::Result<Box<dyn HostPin>, ExportRefusal> {
+                let idx = self
+                    .keys
+                    .iter()
+                    .position(|&x| x == k)
+                    .expect("missing key");
+                let records: Vec<HostRecord> = (0..=idx)
+                    .map(|i| HostRecord {
+                        key: self.keys[i],
+                        first_page: 0,
+                        pages: 1,
+                        row: i == idx,
+                    })
+                    .collect();
+                Ok(Box::new(LargeMixedPin {
+                    chain: HostChain {
+                        total_pages: records.len() as u64,
+                        records,
+                        row: true,
+                    },
+                    packed_from: self.packed_from,
+                }))
+            }
+            fn retired(&mut self, _: PrefixKey, _: Tier, _: Retirement, _: &[Retiring]) {}
+        }
+
+        struct RecordingPool {
+            next_id: u64,
+            puts: Vec<PrefixKey>,
+        }
+        impl PoolPort for RecordingPool {
+            fn begin_lookup(&self, _: &dyn crate::History, _: u64) -> crate::pool::LookupTicket {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: PoolFetch) -> Result<u64> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::pool::PoolEvent>) -> Result<()> {
+                Ok(())
+            }
+            fn saved(&self, _: crate::pool::IndexEntry) {}
+            fn evicted(&self, _: PrefixKey, _: Tier, _: Option<crate::pool::IndexEntry>) {}
+            fn evictions_lost(&self) {}
+            fn cancel_put(&mut self, _: u64) {}
+            fn announcer(&self) -> crate::pool::Announcer {
+                unreachable!()
+            }
+            fn host_pinned(&mut self, _: ExportId, _: Box<dyn HostPin>) {}
+            fn export_pinned(&mut self, _: ExportId, _: ExportChain) {}
+            fn export_refused(&mut self, _: ExportId, _: ExportRefusal) {}
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+            fn put(&mut self, req: PutRequest) -> Result<u64> {
+                self.next_id += 1;
+                self.puts.push(req.key);
+                Ok(self.next_id)
+            }
+        }
+
+        let mut store = LargeMixedStore {
+            keys: keys.clone(),
+            packed_from: 10,
+        };
+        let mut pool = RecordingPool {
+            next_id: 0,
+            puts: Vec::new(),
+        };
+        let layout = Layout {
+            page_tokens: 16,
+            page_record_bytes: 16,
+            row_record_bytes: 8,
+            ranks: Vec::new(),
+        };
+        let mut cascade = Cascade::new(&layout);
+
+        let dummy_retiring = |k: PrefixKey| Retiring {
+            tier: Tier::Dram,
+            key: k,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [0; 16],
+            tail_pages: 1,
+            row: true,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 1,
+            descendant_row: true,
+        };
+
+        // Pre-populate > 16 offered entries including `keys[5]` (the eligible interior
+        // predecessor) and 17 dummy keys, and > 16 queued path entries starting with `keys[19]`.
+        let mut offered: Vec<Retiring> = (0..17u8)
+            .map(|i| dummy_retiring(key(10_000 + u64::from(i) * 16, 0xA0 + i)))
+            .collect();
+        offered.push(dummy_retiring(keys[5]));
+        assert!(offered.len() > 16);
+
+        // For `keys[19]` with raw `0..10`, packed `10..20`, and only `keys[5]` spill-eligible,
+        // `ancestor_path_with_repr` yields `[keys[5], keys[9]]` (eligible interior + raw->packed
+        // boundary predecessor). Verify all three `> SMALL_CHAIN` branches (`packed_by_key`,
+        // `offered_set`, `queued_set`):
+        // Case A: `keys[5]` is skipped by `offered_set`; missing `keys[9]` is prepended and put.
+        let mut path_a: VecDeque<PrefixKey> = VecDeque::new();
+        path_a.push_back(keys[CHAIN_LEN - 1]);
+        for i in 0..17u8 {
+            path_a.push_back(key(20_000 + u64::from(i) * 16, 0xB0 + i));
+        }
+        assert!(path_a.len() > 16);
+        let leaf_record = store
+            .retirement_predecessor(keys[CHAIN_LEN - 1], false)
+            .unwrap();
+        let entry_a = Move {
+            record: leaf_record.clone(),
+            failures: 0,
+            leaf_only: false,
+            mixed_prefix_queued: false,
+            path: path_a,
+            depth: CHAIN_LEN as u64,
+            offered: offered.clone(),
+            in_flight: None,
+            started: Instant::now(),
+            predecessor_candidates: None,
+            in_flight_parent: None,
+        };
+        cascade.begin(&mut store, &mut pool, entry_a);
+        assert_eq!(
+            pool.puts,
+            vec![keys[9]],
+            "large mixed chain must prepend missing boundary predecessor keys[9] before leaf"
+        );
+        let active_a = cascade.moving.remove(1).expect("put id 1 in flight");
+        assert!(active_a.mixed_prefix_queued);
+        assert_eq!(active_a.path.front().copied(), Some(keys[9]));
+        assert_eq!(active_a.path.get(1).copied(), Some(keys[CHAIN_LEN - 1]));
+
+        // Case B: `keys[9]` IS already present in `path` (> 16 entries) -> `queued_set`
+        // deduplicates it and `begin` proceeds directly to putting `path.front()` (`keys[19]`).
+        pool.puts.clear();
+        let mut path_b: VecDeque<PrefixKey> = VecDeque::new();
+        path_b.push_back(keys[CHAIN_LEN - 1]);
+        for i in 0..16u8 {
+            path_b.push_back(key(30_000 + u64::from(i) * 16, 0xC0 + i));
+        }
+        path_b.push_back(keys[9]);
+        assert!(path_b.len() > 16);
+        let entry_b = Move {
+            record: leaf_record.clone(),
+            failures: 0,
+            leaf_only: false,
+            mixed_prefix_queued: false,
+            path: path_b,
+            depth: CHAIN_LEN as u64,
+            offered: offered.clone(),
+            in_flight: None,
+            started: Instant::now(),
+            predecessor_candidates: None,
+            in_flight_parent: None,
+        };
+        cascade.begin(&mut store, &mut pool, entry_b);
+        assert_eq!(
+            pool.puts,
+            vec![keys[CHAIN_LEN - 1]],
+            "queued_set must suppress duplicate prepend when keys[9] is already in path"
+        );
+        let _ = cascade.moving.remove(2).expect("put id 2 in flight");
+
+        // Case C: `keys[9]` IS already in `offered` (> 16 entries) -> `offered_set`
+        // suppresses duplicate prepend and `begin` puts `keys[19]` directly.
+        pool.puts.clear();
+        offered.push(dummy_retiring(keys[9]));
+        let mut path_c: VecDeque<PrefixKey> = VecDeque::new();
+        path_c.push_back(keys[CHAIN_LEN - 1]);
+        for i in 0..17u8 {
+            path_c.push_back(key(40_000 + u64::from(i) * 16, 0xD0 + i));
+        }
+        let entry_c = Move {
+            record: leaf_record,
+            failures: 0,
+            leaf_only: false,
+            mixed_prefix_queued: false,
+            path: path_c,
+            depth: CHAIN_LEN as u64,
+            offered,
+            in_flight: None,
+            started: Instant::now(),
+            predecessor_candidates: None,
+            in_flight_parent: None,
+        };
+        cascade.begin(&mut store, &mut pool, entry_c);
+        assert_eq!(
+            pool.puts,
+            vec![keys[CHAIN_LEN - 1]],
+            "offered_set must suppress duplicate prepend when keys[9] is already offered"
+        );
     }
 
     #[test]
