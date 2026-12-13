@@ -123,6 +123,15 @@ impl OpIdIndex {
         }
     }
 
+    /// Updates an existing `key` in place after a dense `swap_remove` move.
+    ///
+    /// The unconditional release-mode assertions are intentional fail-closed
+    /// hardening: every production call site updates a live key moved out of
+    /// the tail immediately after `remove`, so an invariant violation indicates
+    /// corrupted scheduler state. Because `async_transfer::worker` does not
+    /// wrap the scheduler loop in `catch_unwind`, a violation intentionally
+    /// aborts the worker thread and surfaces to callers via disconnected
+    /// worker channels rather than continuing with a silently diverged index.
     #[inline]
     fn update(&mut self, key: OpId, val: u32) {
         assert!(
@@ -593,8 +602,15 @@ impl TransferScheduler {
 
     #[inline]
     pub fn queued_io_count(&self) -> usize {
-        self.io_non_bounce_queues.iter().map(VecDeque::len).sum::<usize>()
-            + self.io_bounce_queues.iter().map(VecDeque::len).sum::<usize>()
+        self.io_non_bounce_queues
+            .iter()
+            .map(VecDeque::len)
+            .sum::<usize>()
+            + self
+                .io_bounce_queues
+                .iter()
+                .map(VecDeque::len)
+                .sum::<usize>()
     }
 
     #[inline]
@@ -698,7 +714,11 @@ impl TransferScheduler {
             .flatten()
             .filter(|op| matches!(op, QueuedOp::DiskToDevIo { .. }))
             .count()
-            + self.io_bounce_queues.iter().map(VecDeque::len).sum::<usize>();
+            + self
+                .io_bounce_queues
+                .iter()
+                .map(VecDeque::len)
+                .sum::<usize>();
         let q_bg_dma = self.dma_queues[Priority::Prefetch.index()].len()
             + self.dma_queues[Priority::Warm.index()].len();
         let q_bg_d2h = self.d2h_queues[Priority::Prefetch.index()].len()
@@ -2112,15 +2132,36 @@ mod tests {
     #[test]
     fn max_bg_bounce_slots_covers_small_and_large_bounce_pools() {
         // 0 and 1 slots reserve all bounce capacity for Demand (0 for background).
-        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 0).max_bg_bounce_slots(), 0);
-        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 1).max_bg_bounce_slots(), 0);
+        assert_eq!(
+            TransferScheduler::new(16, 4, 16, 4, 0).max_bg_bounce_slots(),
+            0
+        );
+        assert_eq!(
+            TransferScheduler::new(16, 4, 16, 4, 1).max_bg_bounce_slots(),
+            0
+        );
         // 2 and 3 slots reserve 1 slot for Demand.
-        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 2).max_bg_bounce_slots(), 1);
-        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 3).max_bg_bounce_slots(), 2);
+        assert_eq!(
+            TransferScheduler::new(16, 4, 16, 4, 2).max_bg_bounce_slots(),
+            1
+        );
+        assert_eq!(
+            TransferScheduler::new(16, 4, 16, 4, 3).max_bg_bounce_slots(),
+            2
+        );
         // 4+ slots reserve half the pool for Demand, capped by max_bg_io.
-        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 4).max_bg_bounce_slots(), 2);
-        assert_eq!(TransferScheduler::new(16, 12, 16, 4, 16).max_bg_bounce_slots(), 8);
-        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 16).max_bg_bounce_slots(), 4);
+        assert_eq!(
+            TransferScheduler::new(16, 4, 16, 4, 4).max_bg_bounce_slots(),
+            2
+        );
+        assert_eq!(
+            TransferScheduler::new(16, 12, 16, 4, 16).max_bg_bounce_slots(),
+            8
+        );
+        assert_eq!(
+            TransferScheduler::new(16, 4, 16, 4, 16).max_bg_bounce_slots(),
+            4
+        );
     }
 
     #[test]
@@ -2480,8 +2521,15 @@ mod tests {
         }
 
         fn queued_io_count(&self) -> usize {
-            self.io_non_bounce_queues.iter().map(VecDeque::len).sum::<usize>()
-                + self.io_bounce_queues.iter().map(VecDeque::len).sum::<usize>()
+            self.io_non_bounce_queues
+                .iter()
+                .map(VecDeque::len)
+                .sum::<usize>()
+                + self
+                    .io_bounce_queues
+                    .iter()
+                    .map(VecDeque::len)
+                    .sum::<usize>()
         }
 
         fn queued_dma_count(&self) -> usize {
@@ -3246,6 +3294,26 @@ mod tests {
             cand.io_slots.len(),
             cand.inflight_io_len + cand.io_free_slots.len()
         );
+        // Verify exact bijection between `io_free_slots` and `None` entries in
+        // `io_slots` (no duplicate free slots and no occupied slot marked free).
+        let mut free_seen = vec![false; cand.io_slots.len()];
+        for &slot in &cand.io_free_slots {
+            let slot_idx = slot as usize;
+            assert!(
+                slot_idx < cand.io_slots.len(),
+                "io_free_slots index {slot_idx} out of bounds (len={})",
+                cand.io_slots.len()
+            );
+            assert!(
+                !free_seen[slot_idx],
+                "duplicate slot {slot_idx} in io_free_slots"
+            );
+            assert!(
+                cand.io_slots[slot_idx].is_none(),
+                "occupied io_slots[{slot_idx}] listed in io_free_slots"
+            );
+            free_seen[slot_idx] = true;
+        }
         let mut live_io = 0usize;
         let mut unflushed_count = 0usize;
         for (slot_idx, slot) in cand.io_slots.iter().enumerate() {
@@ -3263,6 +3331,11 @@ mod tests {
                 } else {
                     unflushed_count += 1;
                 }
+            } else {
+                assert!(
+                    free_seen[slot_idx],
+                    "empty io_slots[{slot_idx}] missing from io_free_slots"
+                );
             }
         }
         assert_eq!(live_io, cand.inflight_io_len);
@@ -3371,9 +3444,12 @@ mod tests {
         assert_eq!(cand.rejected_cmds, oracle.rejected_cmds);
         assert_eq!(cand.free_bounce_slots, oracle.free_bounce_slots);
 
-        // Verify per-op predicates across every tracked ID plus sentinel 0 and unknown IDs.
+        // Verify per-op predicates across sentinel 0, an unreachable ID, and
+        // `next_op_id`. Because `next_op_id` wraps after 2^64 accepted ops
+        // (`wrapping_add(1).max(1)`), check parity-only for `next_op_id` rather
+        // than hard-coding `false`.
         const UNKNOWN_OP_ID: OpId = 0xfeed_face_dead_beef;
-        for probe in [0, UNKNOWN_OP_ID, cand.next_op_id] {
+        for probe in [0, UNKNOWN_OP_ID] {
             assert_eq!(cand.is_io_flushed(probe), oracle.is_io_flushed(probe));
             assert!(!cand.is_io_flushed(probe));
             assert_eq!(cand.is_dma_faulted(probe), oracle.is_dma_faulted(probe));
@@ -3381,6 +3457,18 @@ mod tests {
             assert_eq!(cand.is_d2h_faulted(probe), oracle.is_d2h_faulted(probe));
             assert!(!cand.is_d2h_faulted(probe));
         }
+        assert_eq!(
+            cand.is_io_flushed(cand.next_op_id),
+            oracle.is_io_flushed(cand.next_op_id)
+        );
+        assert_eq!(
+            cand.is_dma_faulted(cand.next_op_id),
+            oracle.is_dma_faulted(cand.next_op_id)
+        );
+        assert_eq!(
+            cand.is_d2h_faulted(cand.next_op_id),
+            oracle.is_d2h_faulted(cand.next_op_id)
+        );
         for &id in tracked_io {
             assert_eq!(cand.is_io_flushed(id), oracle.is_io_flushed(id));
         }
@@ -3401,6 +3489,21 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "OpIdIndex::update requires non-zero key and initialized table")]
+    fn op_id_index_update_panics_on_zero_key() {
+        let mut idx = OpIdIndex::default();
+        idx.insert(7, 1);
+        idx.update(0, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "OpIdIndex::update requires non-zero key and initialized table")]
+    fn op_id_index_update_panics_on_empty_table() {
+        let mut idx = OpIdIndex::default();
+        idx.update(7, 2);
+    }
+
+    #[test]
     fn transfer_scheduler_matches_reference_oracle_across_randomized_workload() {
         let configs = [
             (4usize, 2usize, 4usize, 2usize, 2usize, 2usize),
@@ -3412,8 +3515,8 @@ mod tests {
         for (cfg_idx, &(max_io, bg_io, max_dma, bg_dma, bounce, max_d2h)) in
             configs.iter().enumerate()
         {
-            let mut cand =
-                TransferScheduler::new(max_io, bg_io, max_dma, bg_dma, bounce).with_max_d2h(max_d2h);
+            let mut cand = TransferScheduler::new(max_io, bg_io, max_dma, bg_dma, bounce)
+                .with_max_d2h(max_d2h);
             let mut oracle =
                 ReferenceTransferScheduler::new(max_io, bg_io, max_dma, bg_dma, bounce)
                     .with_max_d2h(max_d2h);
@@ -3431,7 +3534,10 @@ mod tests {
                     assert_eq!(cand.begin_drain(), oracle.begin_drain());
                     assert_sched_parity(&cand, &oracle, &tracked_io, &tracked_dma, &tracked_d2h);
                     let flush_all = cand.unflushed_io_count();
-                    assert_eq!(cand.mark_io_flushed(flush_all), oracle.mark_io_flushed(flush_all));
+                    assert_eq!(
+                        cand.mark_io_flushed(flush_all),
+                        oracle.mark_io_flushed(flush_all)
+                    );
                     while let Some(id) = tracked_io.pop() {
                         let ok = (rng.next() & 1) == 0;
                         assert_eq!(cand.complete_io(id, ok), oracle.complete_io(id, ok));
@@ -3590,7 +3696,10 @@ mod tests {
             // Final shutdown drain parity (also verify FailedDrain when stream_drained=false on last config).
             assert_eq!(cand.begin_drain(), oracle.begin_drain());
             let flush_all = cand.unflushed_io_count();
-            assert_eq!(cand.mark_io_flushed(flush_all), oracle.mark_io_flushed(flush_all));
+            assert_eq!(
+                cand.mark_io_flushed(flush_all),
+                oracle.mark_io_flushed(flush_all)
+            );
             while let Some(id) = tracked_io.pop() {
                 assert_eq!(cand.complete_io(id, true), oracle.complete_io(id, true));
             }
@@ -3623,9 +3732,8 @@ mod tests {
             max_d2h: usize,
             total_ops: usize,
         ) {
-            let mut sched =
-                TransferScheduler::new(depth, bg_cap, depth, bg_cap, bounce_slots)
-                    .with_max_d2h(max_d2h);
+            let mut sched = TransferScheduler::new(depth, bg_cap, depth, bg_cap, bounce_slots)
+                .with_max_d2h(max_d2h);
             sched.start().unwrap();
             let mut active_io: Vec<OpId> = Vec::with_capacity(depth);
             let mut active_dma: Vec<OpId> = Vec::with_capacity(depth);
