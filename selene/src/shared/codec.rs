@@ -758,11 +758,19 @@ impl Plan {
                             let word = with_worker(|state| encode_frame(state, frame, source, slot))?;
                             entry.copy_from_slice(&word.to_le_bytes());
                             let len = (word & !RAW_FLAG) as usize;
+                            debug_assert!(
+                                len <= frame.raw_bytes,
+                                "encoded frame length {len} exceeded raw frame width {}",
+                                frame.raw_bytes
+                            );
                             orig_h.update(&source[frame.offset..frame.offset + frame.raw_bytes]);
                             payload_h.update(&slot[..len]);
                             Ok((orig_h, payload_h))
                         },
                     )
+                    // ORDERING INVARIANT: `crc32fast::Hasher::combine` is non-commutative;
+                    // correctness relies on Rayon `IndexedParallelIterator::try_reduce`
+                    // combining left-to-right in ascending frame order.
                     .try_reduce(
                         || (crc32fast::Hasher::new(), crc32fast::Hasher::new()),
                         |(mut oa, mut pa), (ob, pb)| {
@@ -795,6 +803,11 @@ impl Plan {
                     let word = encode_frame(state, frame, source, slot)?;
                     entry.copy_from_slice(&word.to_le_bytes());
                     let len = (word & !RAW_FLAG) as usize;
+                    debug_assert!(
+                        len <= frame.raw_bytes,
+                        "encoded frame length {len} exceeded raw frame width {}",
+                        frame.raw_bytes
+                    );
                     orig_h.update(&source[frame.offset..frame.offset + frame.raw_bytes]);
                     payload_h.update(&slot[..len]);
                     pos += len;
@@ -844,6 +857,9 @@ impl Plan {
                             Ok(orig_h)
                         },
                     )
+                    // ORDERING INVARIANT: `crc32fast::Hasher::combine` is non-commutative;
+                    // correctness relies on Rayon `IndexedParallelIterator::try_reduce`
+                    // combining left-to-right in ascending frame order.
                     .try_reduce(crc32fast::Hasher::new, |mut a, b| {
                         a.combine(&b);
                         Ok(a)
