@@ -37,9 +37,339 @@
 use std::sync::{Condvar, Mutex, mpsc};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    hash::{BuildHasherDefault, Hasher},
+    ops::Index as OpsIndex,
     sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Zero-`unsafe` state-folding SplitMix64 hasher for private `PrefixKey` and
+/// `u64` page-bucket maps inside `selene::memory`.
+#[derive(Default)]
+struct FastKeyHasher(u64);
+
+impl FastKeyHasher {
+    #[inline]
+    fn fold(&mut self, word: u64) {
+        self.0 = mix64(self.0 ^ word.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+impl Hasher for FastKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.fold(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.fold(i as u64);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() == 16 {
+            let w0 = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let w1 = u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            self.fold(w0);
+            self.fold(w1);
+            return;
+        }
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let w = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            self.fold(w);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.fold(tail ^ ((rem.len() as u64) << 56));
+        }
+        self.fold(bytes.len() as u64);
+    }
+}
+
+type FastKeyMap<K, V> = HashMap<K, V, BuildHasherDefault<FastKeyHasher>>;
+type FastKeySet<K> = HashSet<K, BuildHasherDefault<FastKeyHasher>>;
+
+enum PageKeyBucket {
+    One(PrefixKey),
+    Many(Vec<PrefixKey>),
+}
+
+impl PageKeyBucket {
+    #[inline]
+    fn push(&mut self, key: PrefixKey) {
+        match self {
+            Self::One(first) => {
+                let existing = *first;
+                *self = Self::Many(vec![existing, key]);
+            }
+            Self::Many(keys) => keys.push(key),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &PrefixKey) -> bool {
+        match self {
+            Self::One(only) => only == key,
+            Self::Many(keys) => {
+                if let Some(pos) = keys.iter().position(|k| k == key) {
+                    keys.swap_remove(pos);
+                }
+                if keys.len() == 1 {
+                    let only = keys[0];
+                    *self = Self::One(only);
+                    false
+                } else {
+                    keys.is_empty()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[PrefixKey] {
+        match self {
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys.as_slice(),
+        }
+    }
+}
+
+/// Lockstep `PrefixKey -> PoolHandover` map paired with an O(1) page-bucket
+/// index (`consumed_tokens / page_tokens`) so `refresh_same_page_descendants`
+/// avoids scanning the entire persisted set on every row thinning event.
+struct PersistedPoolIndex {
+    page_tokens: u64,
+    entries: FastKeyMap<PrefixKey, PoolHandover>,
+    by_page: FastKeyMap<u64, PageKeyBucket>,
+}
+
+impl PersistedPoolIndex {
+    fn new(page_tokens: u64) -> Self {
+        Self {
+            page_tokens: page_tokens.max(1),
+            entries: FastKeyMap::default(),
+            by_page: FastKeyMap::default(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &PrefixKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[inline]
+    fn get(&self, key: &PrefixKey) -> Option<&PoolHandover> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: PrefixKey, handover: PoolHandover) -> Option<PoolHandover> {
+        let prev = self.entries.insert(key, handover);
+        if prev.is_none() {
+            let page = key.consumed_tokens / self.page_tokens;
+            match self.by_page.get_mut(&page) {
+                Some(bucket) => bucket.push(key),
+                None => {
+                    self.by_page.insert(page, PageKeyBucket::One(key));
+                }
+            }
+        }
+        prev
+    }
+
+    fn remove(&mut self, key: &PrefixKey) -> Option<PoolHandover> {
+        let prev = self.entries.remove(key)?;
+        let page = key.consumed_tokens / self.page_tokens;
+        if let Some(bucket) = self.by_page.get_mut(&page)
+            && bucket.remove(key)
+        {
+            self.by_page.remove(&page);
+        }
+        Some(prev)
+    }
+
+    #[inline]
+    fn keys_on_page(&self, page: u64) -> &[PrefixKey] {
+        self.by_page
+            .get(&page)
+            .map_or(&[], PageKeyBucket::as_slice)
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn iter(&self) -> std::collections::hash_map::Iter<'_, PrefixKey, PoolHandover> {
+        self.entries.iter()
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn assert_page_index_consistent(&self) {
+        let indexed_total: usize = self.by_page.values().map(|b| b.as_slice().len()).sum();
+        assert_eq!(
+            indexed_total,
+            self.entries.len(),
+            "persisted_in_pool page index drifted from entries"
+        );
+        for key in self.entries.keys() {
+            let page = key.consumed_tokens / self.page_tokens;
+            assert!(
+                self.keys_on_page(page).contains(key),
+                "persisted_in_pool key {key:?} missing from page bucket {page}"
+            );
+        }
+    }
+}
+
+impl OpsIndex<&PrefixKey> for PersistedPoolIndex {
+    type Output = PoolHandover;
+
+    #[inline]
+    fn index(&self, key: &PrefixKey) -> &Self::Output {
+        &self.entries[key]
+    }
+}
+
+/// Parent-indexed FIFO queue of publications waiting on an in-flight ancestor
+/// copy-out, giving O(1) `contains_key`, O(1) parent wakeup without `Vec::retain`
+/// scanning or checkpoint cloning, and distinct-parent drain iteration.
+#[derive(Default)]
+struct DeferredQueue {
+    by_parent: FastKeyMap<PrefixKey, Vec<(Option<usize>, PublishedCheckpoint)>>,
+    key_counts: FastKeyMap<PrefixKey, u32>,
+    len: usize,
+}
+
+impl DeferredQueue {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &PrefixKey) -> bool {
+        self.key_counts.contains_key(key)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (PrefixKey, Option<usize>, &PublishedCheckpoint)> + '_ {
+        self.by_parent.iter().flat_map(|(&parent, entries)| {
+            entries
+                .iter()
+                .map(move |(rank, checkpoint)| (parent, *rank, checkpoint))
+        })
+    }
+
+    fn push(&mut self, parent: PrefixKey, rank: Option<usize>, checkpoint: PublishedCheckpoint) {
+        *self.key_counts.entry(checkpoint.key).or_insert(0) += 1;
+        self.by_parent
+            .entry(parent)
+            .or_default()
+            .push((rank, checkpoint));
+        self.len += 1;
+    }
+
+    fn take_for_parent(&mut self, parent: &PrefixKey) -> Vec<(Option<usize>, PublishedCheckpoint)> {
+        let Some(waiting) = self.by_parent.remove(parent) else {
+            return Vec::new();
+        };
+        self.len -= waiting.len();
+        for (_, checkpoint) in &waiting {
+            if let Some(count) = self.key_counts.get_mut(&checkpoint.key) {
+                *count -= 1;
+                if *count == 0 {
+                    self.key_counts.remove(&checkpoint.key);
+                }
+            }
+        }
+        waiting
+    }
+
+    fn waited_parents(&self) -> impl Iterator<Item = PrefixKey> + '_ {
+        self.by_parent.keys().copied()
+    }
+
+    fn clear(&mut self) {
+        self.by_parent.clear();
+        self.key_counts.clear();
+        self.len = 0;
+    }
+}
+
+/// Records whose retirement moves ended and await export-pin release.
+/// Pairs the ordered `Vec<PrefixKey>` with an O(1) lookup set so full-index
+/// drain scans avoid O(N * F) linear membership checks.
+#[derive(Default)]
+struct FinishingQueue {
+    keys: Vec<PrefixKey>,
+    set: FastKeySet<PrefixKey>,
+}
+
+impl FinishingQueue {
+    #[inline]
+    fn push(&mut self, key: PrefixKey) {
+        if self.set.insert(key) {
+            self.keys.push(key);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: &PrefixKey) -> bool {
+        self.set.contains(key)
+    }
+
+    fn take_sorted_desc(&mut self) -> Vec<PrefixKey> {
+        self.set.clear();
+        let mut keys = std::mem::take(&mut self.keys);
+        keys.sort_unstable_by_key(|key| std::cmp::Reverse(key.consumed_tokens));
+        keys
+    }
+
+    fn restore(&mut self, remaining: Vec<PrefixKey>) {
+        self.set.clear();
+        for &key in &remaining {
+            self.set.insert(key);
+        }
+        self.keys = remaining;
+    }
+}
 
 use crate::levels::Rate;
 use crate::{
@@ -365,7 +695,7 @@ struct Core {
     reclaimable_clean_slots: usize,
     /// Per-node count of direct children whose subtree contains a `!locally_evictable` node
     /// (maintained when `!flat && spill`; empty otherwise).
-    blocked_children: HashMap<PrefixKey, u32>,
+    blocked_children: FastKeyMap<PrefixKey, u32>,
     layout: Arc<Layout>,
     identity: [u8; 32],
     /// Every node is a root; the composite's disk index owns the tree.
@@ -377,14 +707,14 @@ struct Core {
     pack_shares: bool,
     codec_enabled: bool,
     async_host_codec: bool,
-    compressing: HashSet<PrefixKey>,
+    compressing: FastKeySet<PrefixKey>,
     pending_compress: VecDeque<CompressTask>,
     outbound: BTreeMap<JobId, Outbound>,
     inbound: BTreeMap<JobId, Inbound>,
     /// Optional single-rank target stamped onto transfer jobs for shared DP-EP stores.
     target_rank: Option<usize>,
     /// Publications waiting for the copy-out of the named parent key (with originating rank).
-    deferred: Vec<(PrefixKey, Option<usize>, PublishedCheckpoint)>,
+    deferred: DeferredQueue,
     stats: StoreStats,
     outbound_rate: Rate,
     inbound_rate: Rate,
@@ -395,20 +725,20 @@ struct Core {
     /// Records chosen for the manager and not yet taken by the pool store.
     retiring: Vec<Retiring>,
     /// Records held until their moves end, with their slot counts.
-    held: HashMap<PrefixKey, usize>,
+    held: FastKeyMap<PrefixKey, usize>,
     /// Records whose moves ended and that leave once nothing reads them.
-    finishing: Vec<PrefixKey>,
+    finishing: FinishingQueue,
     /// Parents whose committed child made their row redundant, waiting for pins.
     thinning: HashSet<PrefixKey>,
     /// Checksum-backed holdings announced to the pool.
-    announced: std::collections::HashSet<PrefixKey>,
+    announced: FastKeySet<PrefixKey>,
     /// Announced records whose current local shape and role were acknowledged by
     /// the pool manager and are retained as cheaply-evictable clean L1 copies.
-    persisted_in_pool: HashMap<PrefixKey, PoolHandover>,
+    persisted_in_pool: PersistedPoolIndex,
     /// Pool spill destination level and measured restore rate when attached to a pool.
     pool_spill_policy: Option<crate::store::PoolSpillPolicy>,
     /// Per-node top-down pool coverage and spill eligibility (populated iff `pool_spill_policy.is_some()`).
-    pool_coverage: HashMap<PrefixKey, PoolCoverage>,
+    pool_coverage: FastKeyMap<PrefixKey, PoolCoverage>,
     /// Keys evicted from a flat memory store since the last `take_evicted` call.
     evicted: Vec<PrefixKey>,
 }
@@ -438,12 +768,13 @@ impl Core {
 
     fn new(identity: [u8; 32], pool: SlabPool, layout: Layout, flat: bool) -> Self {
         let pack_shares = pool.rank_parts().is_none() && layout.ranks.len() > 1;
+        let page_tokens = layout.page_tokens;
         Self {
-            index: Index::new(layout.page_tokens),
+            index: Index::new(page_tokens),
             pool,
             clean_slots: 0,
             reclaimable_clean_slots: 0,
-            blocked_children: HashMap::new(),
+            blocked_children: FastKeyMap::default(),
             layout: Arc::new(layout),
             identity,
             flat,
@@ -452,12 +783,12 @@ impl Core {
             pack_shares,
             codec_enabled: false,
             async_host_codec: false,
-            compressing: HashSet::new(),
+            compressing: FastKeySet::default(),
             pending_compress: VecDeque::new(),
             outbound: BTreeMap::new(),
             inbound: BTreeMap::new(),
             target_rank: None,
-            deferred: Vec::new(),
+            deferred: DeferredQueue::default(),
             stats: StoreStats::default(),
             outbound_rate: Rate::new(INITIAL_MEMORY_RATE),
             inbound_rate: Rate::new(INITIAL_MEMORY_RATE),
@@ -465,13 +796,13 @@ impl Core {
             next_job: 1,
             spill: false,
             retiring: Vec::new(),
-            held: HashMap::new(),
-            finishing: Vec::new(),
+            held: FastKeyMap::default(),
+            finishing: FinishingQueue::default(),
             thinning: HashSet::new(),
-            announced: Default::default(),
-            persisted_in_pool: HashMap::new(),
+            announced: FastKeySet::default(),
+            persisted_in_pool: PersistedPoolIndex::new(page_tokens),
             pool_spill_policy: None,
-            pool_coverage: HashMap::new(),
+            pool_coverage: FastKeyMap::default(),
             evicted: Vec::new(),
         }
     }
@@ -496,9 +827,7 @@ impl Core {
     }
 
     fn deferred_key(&self, key: &PrefixKey) -> bool {
-        self.deferred
-            .iter()
-            .any(|(_, _, checkpoint)| checkpoint.key == *key)
+        self.deferred.contains_key(key)
     }
 
     /// The key is indexed, or waits for its parent, so its bytes exist or will.
@@ -588,7 +917,7 @@ impl Core {
         if !self.flat
             && let ParentChoice::Waiting(ancestor) = self.select_parent(checkpoint)
         {
-            self.deferred.push((ancestor, self.target_rank, checkpoint.clone()));
+            self.deferred.push(ancestor, self.target_rank, checkpoint.clone());
             return Ok(true);
         }
         let (parent, tail) = self.shape(checkpoint);
@@ -991,7 +1320,7 @@ impl Core {
         if !self.spill || self.flat {
             return;
         }
-        let mut active_ancestors = HashSet::new();
+        let mut active_ancestors = FastKeySet::default();
         for node in self.index.nodes() {
             let active = !node.ready
                 || self.held.contains_key(&node.key)
@@ -1011,8 +1340,8 @@ impl Core {
                 }
             }
         }
-        for (parent_key, _, _) in &self.deferred {
-            let mut cursor = Some(*parent_key);
+        for parent_key in self.deferred.waited_parents() {
+            let mut cursor = Some(parent_key);
             while let Some(anc) = cursor {
                 if !active_ancestors.insert(anc) {
                     break;
@@ -1270,7 +1599,7 @@ impl Core {
             return;
         }
         // Each node is inserted into `marked` at most once -> strictly O(n) total work.
-        let mut marked = HashSet::new();
+        let mut marked = FastKeySet::default();
         for node in self.index.nodes() {
             if !self.locally_evictable(node) {
                 let mut cur = node.key;
@@ -1558,17 +1887,31 @@ impl Core {
             return;
         }
         let page = key.consumed_tokens / self.layout.page_tokens;
-        let same_page: Vec<PrefixKey> = self
-            .persisted_in_pool
-            .keys()
-            .copied()
-            .filter(|k| {
-                k.consumed_tokens > key.consumed_tokens
-                    && k.consumed_tokens / self.layout.page_tokens == page
-            })
-            .collect();
-        for descendant in same_page {
-            self.refresh_handover(&descendant);
+        let bucket = self.persisted_in_pool.keys_on_page(page);
+        if bucket.is_empty() {
+            return;
+        }
+        let mut inline = [PrefixKey {
+            consumed_tokens: 0,
+            digest: [0; 16],
+        }; 8];
+        let mut inline_len = 0usize;
+        let mut overflow = Vec::new();
+        for &k in bucket {
+            if k.consumed_tokens > key.consumed_tokens {
+                if inline_len < inline.len() {
+                    inline[inline_len] = k;
+                    inline_len += 1;
+                } else {
+                    overflow.push(k);
+                }
+            }
+        }
+        for descendant in &inline[..inline_len] {
+            self.refresh_handover(descendant);
+        }
+        for descendant in &overflow {
+            self.refresh_handover(descendant);
         }
     }
 
@@ -1612,7 +1955,8 @@ impl Core {
 
     #[cfg(any(debug_assertions, test))]
     fn assert_clean_slots_invariant(&self) {
-        for (key, handover) in &self.persisted_in_pool {
+        self.persisted_in_pool.assert_page_index_consistent();
+        for (key, handover) in self.persisted_in_pool.iter() {
             assert!(
                 self.announced.contains(key),
                 "persisted_in_pool key {key:?} must be announced"
@@ -1631,7 +1975,7 @@ impl Core {
             );
         }
         if self.pool_spill_policy.is_some() {
-            let mut expected_coverage = HashMap::new();
+            let mut expected_coverage = FastKeyMap::default();
             let mut stack: Vec<(PrefixKey, u64, bool)> = self
                 .index
                 .nodes()
@@ -1830,10 +2174,8 @@ impl Core {
     /// Remove the records whose moves ended, once no export pin still reads
     /// them. A record that gained a child meanwhile stays.
     fn finish_retired(&mut self) {
-        let mut finishing = std::mem::take(&mut self.finishing);
-        finishing.sort_unstable_by_key(|key| std::cmp::Reverse(key.consumed_tokens));
-        finishing.dedup();
-        let mut waiting = HashSet::new();
+        let mut finishing = self.finishing.take_sorted_desc();
+        let mut waiting = FastKeySet::default();
         finishing.retain(|key| {
             let Some(node) = self.index.node(key) else {
                 return false;
@@ -1871,7 +2213,7 @@ impl Core {
             }
             false
         });
-        self.finishing = finishing;
+        self.finishing.restore(finishing);
         if self.draining {
             self.prune_unprofitable_drain_leaves();
             self.count_unprofitable_drain_skips();
@@ -2094,7 +2436,7 @@ impl Core {
             return Vec::new();
         }
         let mut unique = Vec::with_capacity(keys.len());
-        let mut seen = HashSet::with_capacity(keys.len());
+        let mut seen = FastKeySet::with_capacity_and_hasher(keys.len(), Default::default());
         for &key in keys {
             if seen.insert(key) && self.index.contains(&key) {
                 unique.push(key);
@@ -2104,7 +2446,8 @@ impl Core {
             return Vec::new();
         }
         let mut removable = Vec::with_capacity(unique.len());
-        let mut removable_set = HashSet::with_capacity(unique.len());
+        let mut removable_set =
+            FastKeySet::with_capacity_and_hasher(unique.len(), Default::default());
         let mut deferred = Vec::new();
         if !self.flat {
             unique.sort_unstable_by_key(|k| std::cmp::Reverse(k.consumed_tokens));
@@ -2126,19 +2469,19 @@ impl Core {
             }
         }
         if !removable.is_empty() {
-            let pre: HashMap<PrefixKey, (usize, bool)> = removable
-                .iter()
-                .filter_map(|key| {
-                    let node = self.index.node(key)?;
-                    Some((*key, (self.clean_slots(node), !self.locally_evictable(node))))
-                })
-                .collect();
+            let mut pre: FastKeyMap<PrefixKey, (usize, bool)> =
+                FastKeyMap::with_capacity_and_hasher(removable.len(), Default::default());
+            for key in &removable {
+                if let Some(node) = self.index.node(key) {
+                    pre.insert(*key, (self.clean_slots(node), !self.locally_evictable(node)));
+                }
+            }
             let nodes = self
                 .index
                 .remove_nodes(&removable)
                 .expect("validated removable memory batch");
-            let mut surviving_parents = HashSet::new();
-            let mut dirty_removed_per_parent: HashMap<PrefixKey, usize> = HashMap::new();
+            let mut surviving_parents = FastKeySet::default();
+            let mut dirty_removed_per_parent: FastKeyMap<PrefixKey, usize> = FastKeyMap::default();
             for node in &nodes {
                 self.thinning.remove(&node.key);
                 let was_blocked = self.blocked_children.remove(&node.key).unwrap_or(0) > 0;
@@ -2764,20 +3107,12 @@ impl Core {
     fn start_deferred(&mut self, finished: &PrefixKey, events: &mut Vec<StoreEvent>) {
         let mut finished = vec![*finished];
         while let Some(parent) = finished.pop() {
-            let mut waiting = Vec::new();
-            self.deferred.retain(|(waited, rank, checkpoint)| {
-                if *waited == parent {
-                    waiting.push((*rank, checkpoint.clone()));
-                    false
-                } else {
-                    true
-                }
-            });
+            let waiting = self.deferred.take_for_parent(&parent);
             for (rank, checkpoint) in waiting {
                 // The ancestor that finished may have failed, leaving a deeper one
                 // still copying out to wait for.
                 if let ParentChoice::Waiting(ancestor) = self.select_parent(&checkpoint) {
-                    self.deferred.push((ancestor, rank, checkpoint));
+                    self.deferred.push(ancestor, rank, checkpoint);
                     continue;
                 }
                 let saved_rank = self.target_rank;
@@ -2879,7 +3214,7 @@ impl Core {
     }
 
     fn stats(&self) -> StoreStats {
-        let mut path = HashSet::new();
+        let mut path = FastKeySet::default();
         for tip in self.held.keys() {
             let mut cursor = Some(*tip);
             while let Some(key) = cursor {
@@ -2974,9 +3309,9 @@ struct Announce {
     view: TierView,
     hasher: HostFiller<PrefixKey>,
     /// Ready records being hashed, pinned until every in-flight hash job completes.
-    hashing: HashMap<PrefixKey, HashingState>,
+    hashing: FastKeyMap<PrefixKey, HashingState>,
     /// The checksums committed with each announced record.
-    sums: HashMap<PrefixKey, Arc<RecordSums>>,
+    sums: FastKeyMap<PrefixKey, Arc<RecordSums>>,
     releases: Releases,
 }
 
@@ -3921,8 +4256,8 @@ impl MemoryStore {
             view,
             hasher: HostFiller::start(wake)
                 .map_err(|e| invalid(format!("cannot start the checksum worker: {e}")))?,
-            hashing: HashMap::new(),
-            sums: HashMap::new(),
+            hashing: FastKeyMap::default(),
+            sums: FastKeyMap::default(),
             releases: Releases::default(),
         });
         Ok(())
@@ -5318,7 +5653,7 @@ mod tests {
         assert!(core.store(&terminal).unwrap());
         assert!(!core.index.contains(&terminal.key));
         assert_eq!(core.deferred.len(), 1);
-        assert_eq!(core.deferred[0].0, held.key);
+        assert_eq!(core.deferred.iter().next().unwrap().0, held.key);
         finish(&mut core);
         let node = core.index.node(&terminal.key).unwrap();
         assert_eq!(node.parent, Some(held.key));
@@ -5337,7 +5672,7 @@ mod tests {
         assert!(core.store(&near).unwrap());
         let terminal = published_under(&full, 1098, &[640, 320], 0, 3);
         assert!(core.store(&terminal).unwrap());
-        assert_eq!(core.deferred[0].0, near.key);
+        assert_eq!(core.deferred.iter().next().unwrap().0, near.key);
         // The nearer copy-out fails while the farther is still in flight.
         let mut submitted = Vec::new();
         pump_into(&mut core, &mut submitted);
@@ -5352,7 +5687,7 @@ mod tests {
         assert!(!core.index.contains(&near.key));
         // It waits on the farther ancestor, which is still copying out.
         assert_eq!(core.deferred.len(), 1);
-        assert_eq!(core.deferred[0].0, far.key);
+        assert_eq!(core.deferred.iter().next().unwrap().0, far.key);
         assert!(!core.index.contains(&terminal.key));
         for job in &running {
             core.absorb(reply(job, Ok(())));
@@ -9346,5 +9681,320 @@ mod tests {
         drop(pin);
         assert_clean_slots(&store.core);
         store.close().unwrap();
+    }
+
+    #[test]
+    fn fast_key_hasher_persisted_page_index_deferred_and_finishing_match_reference() {
+        use std::hash::{Hash, Hasher};
+
+        // 1. FastKeyHasher order-sensitivity and full PrefixKey (digest + consumed_tokens) mixing.
+        let hash_key = |k: PrefixKey| {
+            let mut h = FastKeyHasher::default();
+            k.hash(&mut h);
+            h.finish()
+        };
+        let k0 = PrefixKey {
+            consumed_tokens: 64,
+            digest: [0x11; 16],
+        };
+        let k1 = PrefixKey {
+            consumed_tokens: 128,
+            digest: [0x11; 16],
+        };
+        let mut d2 = [0x11; 16];
+        d2[15] = 0x12;
+        let k2 = PrefixKey {
+            consumed_tokens: 64,
+            digest: d2,
+        };
+        assert_ne!(hash_key(k0), hash_key(k1));
+        assert_ne!(hash_key(k0), hash_key(k2));
+
+        // 2. PersistedPoolIndex differential parity vs HashMap<PrefixKey, PoolHandover>.
+        let mut idx = PersistedPoolIndex::new(PT);
+        let mut ref_map: HashMap<PrefixKey, PoolHandover> = HashMap::new();
+        let mut rng: u64 = 0x5151_2026_1213_cafe;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let keys: Vec<PrefixKey> = (0..64u64)
+            .map(|i| {
+                let page = i / 4; // 4 keys per page -> exercises One <-> Many transitions
+                let off = (i % 4) * 10 + 1;
+                let mut digest = [0u8; 16];
+                digest[0..8].copy_from_slice(&(i + 1).to_le_bytes());
+                digest[8..16].copy_from_slice(&(page + 7).to_le_bytes());
+                PrefixKey {
+                    consumed_tokens: page * PT + off,
+                    digest,
+                }
+            })
+            .collect();
+        for _ in 0..500 {
+            let k = keys[(next_u64() as usize) % keys.len()];
+            let op = next_u64() % 3;
+            if op < 2 {
+                let handover = PoolHandover {
+                    capture_role: crate::CaptureRole::Message,
+                    row: (next_u64() & 1) == 0,
+                    forked: (next_u64() & 2) == 0,
+                    descendant_row: (next_u64() & 4) == 0,
+                };
+                assert_eq!(idx.insert(k, handover), ref_map.insert(k, handover));
+            } else {
+                assert_eq!(idx.remove(&k), ref_map.remove(&k));
+            }
+            assert_eq!(idx.len(), ref_map.len());
+            assert_eq!(idx.is_empty(), ref_map.is_empty());
+            idx.assert_page_index_consistent();
+            for page in 0..16u64 {
+                let mut got: Vec<PrefixKey> = idx.keys_on_page(page).to_vec();
+                got.sort_unstable_by_key(|x| (x.consumed_tokens, x.digest));
+                let mut want: Vec<PrefixKey> = ref_map
+                    .keys()
+                    .copied()
+                    .filter(|x| x.consumed_tokens / PT == page)
+                    .collect();
+                want.sort_unstable_by_key(|x| (x.consumed_tokens, x.digest));
+                assert_eq!(got, want, "page bucket {page} diverged");
+            }
+        }
+
+        // 3. DeferredQueue differential parity vs Vec<(PrefixKey, Option<usize>, PublishedCheckpoint)>.
+        let full = history(PT * 8, 55);
+        let mut dq = DeferredQueue::default();
+        let mut ref_dq: Vec<(PrefixKey, Option<usize>, PublishedCheckpoint)> = Vec::new();
+        let parents: Vec<PrefixKey> = (1..=8u64)
+            .map(|p| full.key_at(p * PT).unwrap())
+            .collect();
+        let children: Vec<PublishedCheckpoint> = (0..32u32)
+            .map(|i| {
+                let mut h = history(PT * 2, 100 + i);
+                h.append(&[7000 + i; 16], &[]).unwrap();
+                published(&h, PT * 2 + 16, Some(PT), 0, i + 1)
+            })
+            .collect();
+        for _ in 0..300 {
+            let op = next_u64() % 10;
+            if op < 6 {
+                let parent = parents[(next_u64() as usize) % parents.len()];
+                let cp = children[(next_u64() as usize) % children.len()].clone();
+                let rank = ((next_u64() & 1) == 0).then_some((next_u64() % 4) as usize);
+                dq.push(parent, rank, cp.clone());
+                ref_dq.push((parent, rank, cp));
+            } else if op < 9 {
+                let parent = parents[(next_u64() as usize) % parents.len()];
+                let got = dq.take_for_parent(&parent);
+                let mut want = Vec::new();
+                ref_dq.retain(|(p, r, cp)| {
+                    if *p == parent {
+                        want.push((*r, cp.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                assert_eq!(got.len(), want.len());
+                for ((gr, gcp), (wr, wcp)) in got.iter().zip(&want) {
+                    assert_eq!(gr, wr);
+                    assert_eq!(gcp.key, wcp.key);
+                    assert_eq!(gcp.id, wcp.id);
+                }
+            } else {
+                dq.clear();
+                ref_dq.clear();
+            }
+            assert_eq!(dq.len(), ref_dq.len());
+            assert_eq!(dq.is_empty(), ref_dq.is_empty());
+            for cp in &children {
+                assert_eq!(
+                    dq.contains_key(&cp.key),
+                    ref_dq.iter().any(|(_, _, c)| c.key == cp.key)
+                );
+            }
+            let mut got_parents: Vec<PrefixKey> = dq.waited_parents().collect();
+            got_parents.sort_unstable_by_key(|x| (x.consumed_tokens, x.digest));
+            let mut want_parents: Vec<PrefixKey> = ref_dq.iter().map(|(p, _, _)| *p).collect();
+            want_parents.sort_unstable_by_key(|x| (x.consumed_tokens, x.digest));
+            want_parents.dedup();
+            assert_eq!(got_parents, want_parents);
+        }
+
+        // 4. FinishingQueue deduplication, O(1) contains, and descending sort parity.
+        let mut fq = FinishingQueue::default();
+        let mut ref_fq: Vec<PrefixKey> = Vec::new();
+        for &k in keys.iter().take(24) {
+            fq.push(k);
+            fq.push(k); // duplicate push ignored
+            if !ref_fq.contains(&k) {
+                ref_fq.push(k);
+            }
+            assert!(fq.contains(&k));
+        }
+        let taken = fq.take_sorted_desc();
+        ref_fq.sort_unstable_by_key(|k| std::cmp::Reverse(k.consumed_tokens));
+        assert_eq!(taken.len(), ref_fq.len());
+        for (a, b) in taken.iter().zip(&ref_fq) {
+            assert_eq!(a.consumed_tokens, b.consumed_tokens);
+        }
+        assert!(!fq.contains(&keys[0]));
+        fq.restore(taken[..6].to_vec());
+        for k in &taken[..6] {
+            assert!(fq.contains(k));
+        }
+        for k in &taken[6..] {
+            assert!(!fq.contains(k));
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for Selene MemoryStore high-concurrency scaling"]
+    fn bench_selene_memory_high_concurrency_scaling() {
+        // Scenario 1: refresh_same_page_descendants with 2,048 persisted records spread
+        // across 64 distinct pages (mirroring concurrent multi-turn conversations).
+        const SESSIONS: usize = 512;
+        const EXTRA_PERSISTED: usize = 1024;
+        let mut core = store_core(128_000, 512, false);
+        let mut parent_keys = Vec::with_capacity(SESSIONS);
+        let mut leaf_keys = Vec::with_capacity(SESSIONS);
+        let mut next_id = 1u32;
+        for s in 0..SESSIONS {
+            let page_idx = 2 + (s as u64 % 64);
+            let base_tok = page_idx * PT;
+            let mut h = history(base_tok + 32, 10_000 + s as u32);
+            h.append(&[50_000 + s as u32; 24], &[]).unwrap();
+            let p_cp = published(&h, base_tok + 4, None, 0, next_id);
+            next_id += 1;
+            let c_cp = published(&h, base_tok + 20, Some(base_tok + 4), 0, next_id);
+            next_id += 1;
+            core.store(&p_cp).unwrap();
+            finish(&mut core);
+            core.store(&c_cp).unwrap();
+            finish(&mut core);
+            let p_has_desc = core.has_descendant_row(&p_cp.key);
+            let p_node = core.index.node(&p_cp.key).unwrap();
+            let ph = PoolHandover {
+                capture_role: p_node.location.capture_role,
+                row: p_node.row,
+                forked: p_node.children() >= 2,
+                descendant_row: p_has_desc,
+            };
+            let c_has_desc = core.has_descendant_row(&c_cp.key);
+            let c_node = core.index.node(&c_cp.key).unwrap();
+            let ch = PoolHandover {
+                capture_role: c_node.location.capture_role,
+                row: c_node.row,
+                forked: c_node.children() >= 2,
+                descendant_row: c_has_desc,
+            };
+            core.announced.insert(p_cp.key);
+            core.announced.insert(c_cp.key);
+            core.update_clean_slots(&p_cp.key, |c| {
+                c.persisted_in_pool.insert(p_cp.key, ph);
+            });
+            core.update_clean_slots(&c_cp.key, |c| {
+                c.persisted_in_pool.insert(c_cp.key, ch);
+            });
+            parent_keys.push(p_cp.key);
+            leaf_keys.push(c_cp.key);
+        }
+        // Add 1,024 additional persisted records on distinct pages to reach 2,048 persisted records.
+        let mut extra_keys = Vec::with_capacity(EXTRA_PERSISTED);
+        for e in 0..EXTRA_PERSISTED {
+            let page_idx = 66 + (e as u64 % 32);
+            let h = history(page_idx * PT, 80_000 + e as u32);
+            let cp = published(&h, page_idx * PT, None, 0, next_id);
+            next_id += 1;
+            core.store(&cp).unwrap();
+            finish(&mut core);
+            let node = core.index.node(&cp.key).unwrap();
+            let eh = PoolHandover {
+                capture_role: node.location.capture_role,
+                row: node.row,
+                forked: node.children() >= 2,
+                descendant_row: false,
+            };
+            core.announced.insert(cp.key);
+            core.update_clean_slots(&cp.key, |c| {
+                c.persisted_in_pool.insert(cp.key, eh);
+            });
+            extra_keys.push(cp.key);
+        }
+        assert_eq!(core.persisted_in_pool.len(), SESSIONS * 2 + EXTRA_PERSISTED);
+
+        let t_refresh = Instant::now();
+        for _ in 0..16 {
+            for &pk in &parent_keys {
+                core.refresh_same_page_descendants(&pk);
+            }
+        }
+        let refresh_ms = t_refresh.elapsed().as_secs_f64() * 1e3;
+        let refresh_dropped = core.persisted_in_pool.len() as u64;
+
+        // Scenario 2: DeferredQueue scale — 256 in-flight parents, 1,024 deferred children,
+        // 4,096 deferred_key/known probes, then full parent completion wakeup cascade.
+        let mut core2 = store_core(16_384, 512, false);
+        let mut deferred_parents = Vec::with_capacity(256);
+        let mut deferred_children = Vec::with_capacity(1024);
+        let mut id2 = 1u32;
+        for p in 0..256usize {
+            let base = history(PT, 200_000 + p as u32);
+            let p_cp = published(&base, PT, None, 0, id2);
+            id2 += 1;
+            deferred_parents.push(p_cp);
+            for k in 0..4usize {
+                let mut ch = base.clone();
+                ch.append(&[(300_000 + p * 8 + k) as u32; 64], &[]).unwrap();
+                let c_cp = published(&ch, PT * 2, Some(PT), 10 + k as u32, id2);
+                id2 += 1;
+                deferred_children.push(c_cp);
+            }
+        }
+        let t_deferred = Instant::now();
+        for p_cp in &deferred_parents {
+            assert!(core2.store(p_cp).unwrap());
+        }
+        for c_cp in &deferred_children {
+            assert!(core2.store(c_cp).unwrap());
+        }
+        let mut deferred_hits = 0u64;
+        for _ in 0..4 {
+            for c_cp in &deferred_children {
+                deferred_hits += u64::from(core2.deferred_key(&c_cp.key));
+                deferred_hits += u64::from(core2.known(&c_cp.key));
+            }
+        }
+        let events = finish(&mut core2);
+        let deferred_ms = t_deferred.elapsed().as_secs_f64() * 1e3;
+        let deferred_chk = (events.len() as u64)
+            ^ (deferred_hits << 16)
+            ^ ((core2.index.len() as u64) << 32);
+
+        // Scenario 3: count_unprofitable_drain_skips + stats + batch remove_records with 64 finishing entries.
+        for k in extra_keys.iter().take(64) {
+            core.finishing.push(*k);
+        }
+        for k in extra_keys.iter().skip(64).take(64) {
+            core.held.insert(*k, 1);
+        }
+        let t_drain = Instant::now();
+        let mut drain_chk = 0u64;
+        for _ in 0..32 {
+            core.count_unprofitable_drain_skips();
+            let st = core.stats();
+            drain_chk = drain_chk.wrapping_add(
+                st.memory_records as u64 + st.retirement_pinned_bytes + st.spill_skipped_unprofitable[1],
+            );
+        }
+        let remaining = core.remove_records(&leaf_keys);
+        drain_chk = drain_chk.wrapping_add(remaining.len() as u64 + core.index.len() as u64);
+        let drain_ms = t_drain.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "SELENE_MEMORY_BENCH refresh_ms={refresh_ms:.3} deferred_ms={deferred_ms:.3} drain_ms={drain_ms:.3} chk=({refresh_dropped},{deferred_chk},{drain_chk})"
+        );
     }
 }
