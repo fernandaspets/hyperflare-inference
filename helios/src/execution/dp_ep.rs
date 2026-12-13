@@ -45,6 +45,16 @@ impl Hasher for FastDpEpHasher {
     }
 
     #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = dp_ep_mix64(self.0 ^ i.wrapping_add(0x9e37_79b9_7f4a_7c15));
     }
@@ -52,9 +62,15 @@ impl Hasher for FastDpEpHasher {
 
 type FastPrefixWorkMap = HashMap<u64, (usize, usize), BuildHasherDefault<FastDpEpHasher>>;
 
+/// Maximum retained capacity for thread-local `ROUTER_FINGERPRINTS_SCRATCH` so an
+/// occasional very long prompt does not permanently pin megabytes per HTTP worker thread.
+const ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP: usize = 4_096;
+
 thread_local! {
     static NARROW_BURST_PREFIX_SCRATCH: RefCell<FastPrefixWorkMap> =
         RefCell::new(FastPrefixWorkMap::default());
+    static ROUTER_FINGERPRINTS_SCRATCH: RefCell<Vec<(usize, u64)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Zero-`unsafe` stack-backed buffer for small `Copy` per-rank wave election
@@ -597,19 +613,153 @@ struct PendingSplitOutcome {
     all_steady: bool,
 }
 
+type SplitBucketKey = (usize, usize, usize, usize);
+
+#[derive(Clone, Copy)]
+enum SplitLinearFallback {
+    /// Linear least-squares fit (`intercept + slope * packed`) across >= 2 calibrated rungs.
+    Line { intercept: f64, slope: f64 },
+    /// Single-point scaling from one calibrated rung `(packed, median_us)`.
+    Single { packed: usize, median_us: f64 },
+    /// Uncalibrated analytic prior `12_000 + 300 * packed`.
+    Prior,
+}
+
+impl SplitLinearFallback {
+    fn from_rungs(rungs: &[(usize, SplitRungTiming)]) -> Self {
+        let mut count = 0usize;
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        let mut last = (0usize, 0.0f64);
+        for &(p, ref stats) in rungs {
+            if let Some(med) = stats.median_wall_us() {
+                count += 1;
+                sum_x += p as f64;
+                sum_y += med as f64;
+                last = (p, med as f64);
+            }
+        }
+        if count >= 2 {
+            let mx = sum_x / count as f64;
+            let my = sum_y / count as f64;
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for &(p, ref stats) in rungs {
+                if let Some(med) = stats.median_wall_us() {
+                    let dx = p as f64 - mx;
+                    num += dx * (med as f64 - my);
+                    den += dx * dx;
+                }
+            }
+            if den > 1e-9 {
+                let slope = (num / den).max(1.0);
+                let intercept = my - slope * mx;
+                return Self::Line { intercept, slope };
+            }
+        }
+        if count == 1 && last.0 > 0 {
+            return Self::Single {
+                packed: last.0,
+                median_us: last.1,
+            };
+        }
+        Self::Prior
+    }
+
+    #[inline]
+    fn estimate(self, packed: usize) -> f64 {
+        match self {
+            Self::Line { intercept, slope } => (intercept + slope * packed as f64).max(100.0),
+            Self::Single {
+                packed: last_p,
+                median_us,
+            } => {
+                let scale = 0.6 + 0.4 * (packed as f64 / last_p as f64);
+                (median_us * scale).max(100.0)
+            }
+            Self::Prior => 12_000.0 + 300.0 * packed as f64,
+        }
+    }
+}
+
+/// Consolidated per-`(batch, token_capacity, draft_tokens, load_bucket)` controller state.
+///
+/// Storing all rungs (typically 2..=12, sorted ascending by `packed`) alongside the bucket's
+/// rate, refresh counter, and last prediction turns ~35 per-wave `BTreeMap` traversals into
+/// a single hash lookup and preserves exact ascending-`packed` floating-point reduction order.
+#[derive(Debug, Default)]
+struct SplitBucketState {
+    rungs: Vec<(usize, SplitRungTiming)>,
+    rate: Option<SplitWorldRate>,
+    steps_since_refresh: u64,
+    /// `(step_key, packed, raw_expected_emitted)` from the most recent `elect()`, consumed only
+    /// when the exact matching non-chained `(wave_step == step_key, packed)` steady outcome commits.
+    last_elected_prediction: Option<(u64, usize, f64)>,
+}
+
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+impl SplitBucketState {
+    #[inline]
+    fn find_rung(&self, packed: usize) -> std::result::Result<usize, usize> {
+        self.rungs.binary_search_by_key(&packed, |&(p, _)| p)
+    }
+
+    #[inline]
+    fn get_rung(&self, packed: usize) -> Option<&SplitRungTiming> {
+        self.find_rung(packed).ok().map(|idx| &self.rungs[idx].1)
+    }
+
+    #[inline]
+    fn get_rung_mut(&mut self, packed: usize) -> Option<&mut SplitRungTiming> {
+        self.find_rung(packed)
+            .ok()
+            .map(|idx| &mut self.rungs[idx].1)
+    }
+
+    #[inline]
+    fn get_or_insert_rung_index(&mut self, packed: usize) -> usize {
+        match self.find_rung(packed) {
+            Ok(idx) => idx,
+            Err(pos) => {
+                self.rungs.insert(pos, (packed, SplitRungTiming::default()));
+                pos
+            }
+        }
+    }
+
+    fn best_rung_rate(&self) -> f64 {
+        let mut best = 0.0f64;
+        for &(_, ref stats) in &self.rungs {
+            if stats.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
+                && let Some(rate) = stats.realized_rate()
+                && rate > best
+            {
+                best = rate;
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn lambda_for(&self, fleet_lanes: usize) -> f64 {
+        if let Some(rate) = self.rate {
+            return rate.rate();
+        }
+        let approx_tok = (fleet_lanes.max(1) as f64) * 3.5;
+        let approx_us = 12_000.0 + 1_500.0 * (fleet_lanes.max(1) as f64);
+        approx_tok / approx_us
+    }
+}
+
 /// World-shared load-bucketed timing and causal joint-filtration Dinkelbach controller
 /// for lockstep wide DP-EP split verification.
 #[derive(Debug)]
 pub(crate) struct DpEpSplitWorldController {
     world_size: usize,
-    rungs: BTreeMap<(usize, usize, usize, usize, usize), SplitRungTiming>,
-    rates: BTreeMap<(usize, usize, usize, usize), SplitWorldRate>,
-    steps_since_refresh: BTreeMap<(usize, usize, usize, usize), u64>,
-    /// `(step_key, packed, raw_expected_emitted)` from the most recent `elect()` in each
-    /// `(batch, token_capacity, draft_tokens, load_bucket)`, consumed only when the exact
-    /// matching non-chained `(wave_step == step_key, packed)` steady outcome commits.
-    last_elected_prediction: BTreeMap<(usize, usize, usize, usize), (u64, usize, f64)>,
-    pending_outcomes: BTreeMap<u64, PendingSplitOutcome>,
+    buckets: HashMap<SplitBucketKey, SplitBucketState, BuildHasherDefault<FastDpEpHasher>>,
+    /// Reusable flat buffer for active in-flight wave-step outcomes (usually 0..=2 entries),
+    /// avoiding per-wave `BTreeMap` node allocations and frees.
+    pending_outcomes: Vec<(u64, PendingSplitOutcome)>,
 }
 
 #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -617,11 +767,8 @@ impl DpEpSplitWorldController {
     pub fn new(world_size: usize) -> Self {
         Self {
             world_size: world_size.max(1),
-            rungs: BTreeMap::new(),
-            rates: BTreeMap::new(),
-            steps_since_refresh: BTreeMap::new(),
-            last_elected_prediction: BTreeMap::new(),
-            pending_outcomes: BTreeMap::new(),
+            buckets: HashMap::with_hasher(BuildHasherDefault::default()),
+            pending_outcomes: Vec::with_capacity(8),
         }
     }
 
@@ -634,30 +781,39 @@ impl DpEpSplitWorldController {
         let seq = outcome.wave_step & !CHAINED_TAG_BIT;
         let floor = seq.saturating_sub(4);
         // Prune only within the same wave-step tag space so bit-63 chained wave outcomes
-        // never evict in-flight non-chained midpoint outcomes. Skip `retain` completely
-        // when no stale entries exist in `[tag, tag | floor)` (steady-state fast path).
-        if floor > 0 && self.pending_outcomes.range(tag..(tag | floor)).next().is_some() {
-            self.pending_outcomes.retain(|&step, _| {
+        // never evict in-flight non-chained midpoint outcomes.
+        if floor > 0 && !self.pending_outcomes.is_empty() {
+            self.pending_outcomes.retain(|&(step, _)| {
                 (step & CHAINED_TAG_BIT) != tag || (step & !CHAINED_TAG_BIT) >= floor
             });
         }
 
-        let world_size = self.world_size;
-        let entry = self
+        let idx = if let Some(pos) = self
             .pending_outcomes
-            .entry(outcome.wave_step)
-            .or_insert_with(|| PendingSplitOutcome {
-                batch: outcome.batch,
-                token_capacity: outcome.token_capacity,
-                draft_tokens: outcome.draft_tokens,
-                packed: outcome.packed,
-                reported_ranks: ReportedRanks::new(world_size),
-                count: 0,
-                fleet_lanes: 0,
-                fleet_emitted: 0,
-                max_wall_us: 0,
-                all_steady: true,
-            });
+            .iter()
+            .position(|&(step, _)| step == outcome.wave_step)
+        {
+            pos
+        } else {
+            let pos = self.pending_outcomes.len();
+            self.pending_outcomes.push((
+                outcome.wave_step,
+                PendingSplitOutcome {
+                    batch: outcome.batch,
+                    token_capacity: outcome.token_capacity,
+                    draft_tokens: outcome.draft_tokens,
+                    packed: outcome.packed,
+                    reported_ranks: ReportedRanks::new(self.world_size),
+                    count: 0,
+                    fleet_lanes: 0,
+                    fleet_emitted: 0,
+                    max_wall_us: 0,
+                    all_steady: true,
+                },
+            ));
+            pos
+        };
+        let entry = &mut self.pending_outcomes[idx].1;
         if entry.batch != outcome.batch
             || entry.token_capacity != outcome.token_capacity
             || entry.draft_tokens != outcome.draft_tokens
@@ -675,32 +831,9 @@ impl DpEpSplitWorldController {
         entry.all_steady &= outcome.steady;
 
         if entry.count == self.world_size {
-            let done = self.pending_outcomes.remove(&outcome.wave_step).unwrap();
-            self.commit_fleet_outcome(outcome.wave_step, done);
+            let (wave_step, done) = self.pending_outcomes.swap_remove(idx);
+            self.commit_fleet_outcome(wave_step, done);
         }
-    }
-
-    fn best_rung_rate(
-        &self,
-        batch: usize,
-        token_capacity: usize,
-        draft_tokens: usize,
-        load_bucket: usize,
-    ) -> f64 {
-        let mut best = 0.0f64;
-        for (&(_, _, _, _, lb), stats) in self.rungs.range(
-            (batch, token_capacity, draft_tokens, 0, 0)
-                ..=(batch, token_capacity, draft_tokens, usize::MAX, usize::MAX),
-        ) {
-            if lb == load_bucket
-                && stats.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
-                && let Some(rate) = stats.realized_rate()
-                && rate > best
-            {
-                best = rate;
-            }
-        }
-        best
     }
 
     fn commit_fleet_outcome(&mut self, wave_step: u64, done: PendingSplitOutcome) {
@@ -709,28 +842,24 @@ impl DpEpSplitWorldController {
             return;
         }
         let bucket_key = (done.batch, done.token_capacity, done.draft_tokens, lb);
+        let bucket = self.buckets.entry(bucket_key).or_default();
         // Chained wide waves carry bit 63 set (`CHAINED_SPLIT_WAVE_STEP_TAG`) and never call
         // `elect()`; leave any midpoint prediction untouched and require exact `wave_step` +
         // `packed` equality before consuming a midpoint prediction.
         let pred_emitted = if (wave_step & (1u64 << 63)) != 0 {
             None
         } else {
-            self.last_elected_prediction
-                .remove(&bucket_key)
+            bucket
+                .last_elected_prediction
+                .take()
                 .filter(|&(step, p, _)| step == wave_step && p == done.packed)
                 .map(|(_, _, pred)| pred)
         };
-        let rung_key = (
-            done.batch,
-            done.token_capacity,
-            done.draft_tokens,
-            done.packed,
-            lb,
-        );
+        let rung_idx = bucket.get_or_insert_rung_index(done.packed);
         let was_refresh_probe;
         let check_backoff;
         {
-            let stats = self.rungs.entry(rung_key).or_default();
+            let stats = &mut bucket.rungs[rung_idx].1;
             stats.total_attempts = stats.total_attempts.saturating_add(1);
             was_refresh_probe = stats.pending_refresh_probe;
             stats.pending_refresh_probe = false;
@@ -758,9 +887,9 @@ impl DpEpSplitWorldController {
                         );
                     }
                 }
-                self.rates
-                    .entry(bucket_key)
-                    .or_insert(SplitWorldRate {
+                bucket
+                    .rate
+                    .get_or_insert(SplitWorldRate {
                         tokens: done.fleet_emitted as f64 * 4.0,
                         micros: done.max_wall_us as f64 * 4.0,
                     })
@@ -772,104 +901,21 @@ impl DpEpSplitWorldController {
             }
         }
         if check_backoff {
-            let best_rate =
-                self.best_rung_rate(done.batch, done.token_capacity, done.draft_tokens, lb);
-            if let Some(stats) = self.rungs.get_mut(&rung_key) {
-                let dominated = best_rate > 0.0
-                    && stats
-                        .realized_rate()
-                        .is_some_and(|r| r < SPLIT_DOMINATED_RUNG_RATE_RATIO * best_rate);
-                if !dominated {
-                    stats.refresh_backoff_shift = 0;
-                } else if was_refresh_probe {
-                    stats.refresh_backoff_shift = stats
-                        .refresh_backoff_shift
-                        .saturating_add(1)
-                        .min(SPLIT_MAX_REFRESH_BACKOFF_SHIFT);
-                }
+            let best_rate = bucket.best_rung_rate();
+            let stats = &mut bucket.rungs[rung_idx].1;
+            let dominated = best_rate > 0.0
+                && stats
+                    .realized_rate()
+                    .is_some_and(|r| r < SPLIT_DOMINATED_RUNG_RATE_RATIO * best_rate);
+            if !dominated {
+                stats.refresh_backoff_shift = 0;
+            } else if was_refresh_probe {
+                stats.refresh_backoff_shift = stats
+                    .refresh_backoff_shift
+                    .saturating_add(1)
+                    .min(SPLIT_MAX_REFRESH_BACKOFF_SHIFT);
             }
         }
-    }
-
-    fn estimated_total_us(
-        &self,
-        batch: usize,
-        token_capacity: usize,
-        draft_tokens: usize,
-        packed: usize,
-        load_bucket: usize,
-    ) -> f64 {
-        if let Some(med) = self
-            .rungs
-            .get(&(batch, token_capacity, draft_tokens, packed, load_bucket))
-            .and_then(SplitRungTiming::median_wall_us)
-        {
-            return med.max(1) as f64;
-        }
-        let mut count = 0usize;
-        let mut sum_x = 0.0f64;
-        let mut sum_y = 0.0f64;
-        let mut last = (0usize, 0.0f64);
-        for (&(b, w, d, p, lb), stats) in &self.rungs {
-            if b == batch
-                && w == token_capacity
-                && d == draft_tokens
-                && lb == load_bucket
-                && let Some(med) = stats.median_wall_us()
-            {
-                count += 1;
-                sum_x += p as f64;
-                sum_y += med as f64;
-                last = (p, med as f64);
-            }
-        }
-        if count >= 2 {
-            let mx = sum_x / count as f64;
-            let my = sum_y / count as f64;
-            let mut num = 0.0f64;
-            let mut den = 0.0f64;
-            for (&(b, w, d, p, lb), stats) in &self.rungs {
-                if b == batch
-                    && w == token_capacity
-                    && d == draft_tokens
-                    && lb == load_bucket
-                    && let Some(med) = stats.median_wall_us()
-                {
-                    let dx = p as f64 - mx;
-                    num += dx * (med as f64 - my);
-                    den += dx * dx;
-                }
-            }
-            if den > 1e-9 {
-                let slope = (num / den).max(1.0);
-                let intercept = my - slope * mx;
-                return (intercept + slope * packed as f64).max(100.0);
-            }
-        }
-        if count == 1 && last.0 > 0 {
-            let scale = 0.6 + 0.4 * (packed as f64 / last.0 as f64);
-            return (last.1 * scale).max(100.0);
-        }
-        12_000.0 + 300.0 * packed as f64
-    }
-
-    fn lambda_for(
-        &self,
-        batch: usize,
-        token_capacity: usize,
-        draft_tokens: usize,
-        load_bucket: usize,
-        fleet_lanes: usize,
-    ) -> f64 {
-        if let Some(rate) = self
-            .rates
-            .get(&(batch, token_capacity, draft_tokens, load_bucket))
-        {
-            return rate.rate();
-        }
-        let approx_tok = (fleet_lanes.max(1) as f64) * 3.5;
-        let approx_us = 12_000.0 + 1_500.0 * (fleet_lanes.max(1) as f64);
-        approx_tok / approx_us
     }
 
     /// Elects the fleet-optimal Phase-2 `packed_token_capacity` across all `W` ranks using
@@ -954,32 +1000,34 @@ impl DpEpSplitWorldController {
                 .map(|b| b.expected_at[u])
                 .sum()
         };
-        let finish = |this: &mut Self, u: usize, periodic_refresh: bool| -> usize {
+        let finish = |bucket: &mut SplitBucketState, u: usize, periodic_refresh: bool| -> usize {
             let p = packeds[u];
             let raw_expected = fleet_expected(u);
-            let entry = this
-                .rungs
-                .entry((batch, token_capacity, draft_tokens, p, load_bucket))
-                .or_default();
+            let idx = bucket.get_or_insert_rung_index(p);
+            let entry = &mut bucket.rungs[idx].1;
             entry.last_used_step = entry.last_used_step.max(step_key);
             entry.pending_refresh_probe = periodic_refresh;
-            this.last_elected_prediction.insert(
-                (batch, token_capacity, draft_tokens, load_bucket),
-                (step_key, p, raw_expected),
-            );
+            bucket.last_elected_prediction = Some((step_key, p, raw_expected));
             p
         };
 
+        let bucket = self
+            .buckets
+            .entry((batch, token_capacity, draft_tokens, load_bucket))
+            .or_default();
+
         if kept_len == 1 {
-            return finish(self, kept[0], false);
+            return finish(bucket, kept[0], false);
         }
 
         // 1. Causal active probing widest -> narrowest so lambda anchors on the widest rung
         //    immediately and every eligible rung collects 2 steady samples without trapping.
         for &u in kept[..kept_len].iter().rev() {
-            let key = (batch, token_capacity, draft_tokens, packeds[u], load_bucket);
-            if self.rungs.get(&key).is_none_or(SplitRungTiming::needs_probe) {
-                return finish(self, u, false);
+            if bucket
+                .get_rung(packeds[u])
+                .is_none_or(SplitRungTiming::needs_probe)
+            {
+                return finish(bucket, u, false);
             }
         }
 
@@ -989,24 +1037,15 @@ impl DpEpSplitWorldController {
         //    Heavily dominated rungs (`rung_rate < 0.85 * best_rung_rate`, confirmed by a periodic
         //    refresh) back off exponentially (`64 -> 128 -> 256` steps) using only
         //    completed prior outcomes, resetting immediately if `best_rung_rate` drops into range.
-        let counter = self
-            .steps_since_refresh
-            .entry((batch, token_capacity, draft_tokens, load_bucket))
-            .or_insert(0);
-        *counter = counter.saturating_add(1);
-        if *counter >= SPLIT_REFRESH_INTERVAL_STEPS {
-            *counter = 0;
+        bucket.steps_since_refresh = bucket.steps_since_refresh.saturating_add(1);
+        if bucket.steps_since_refresh >= SPLIT_REFRESH_INTERVAL_STEPS {
+            bucket.steps_since_refresh = 0;
             // Scope reference best rate to active `kept[..kept_len]` rungs so an excluded rung's
             // frozen rate never backs off currently eligible rungs.
             let mut best_rate = 0.0f64;
             for &u in &kept[..kept_len] {
-                if let Some(st) = self.rungs.get(&(
-                    batch,
-                    token_capacity,
-                    draft_tokens,
-                    packeds[u],
-                    load_bucket,
-                )) && st.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
+                if let Some(st) = bucket.get_rung(packeds[u])
+                    && st.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
                     && let Some(rate) = st.realized_rate()
                     && rate > best_rate
                 {
@@ -1017,8 +1056,7 @@ impl DpEpSplitWorldController {
             let mut stalest_due: Option<(usize, u64, usize)> = None;
             for &u in &kept[..kept_len] {
                 let p = packeds[u];
-                let key = (batch, token_capacity, draft_tokens, p, load_bucket);
-                let (last, shift) = if let Some(st) = self.rungs.get_mut(&key) {
+                let (last, shift) = if let Some(st) = bucket.get_rung_mut(p) {
                     let eff = st.effective_backoff_shift(best_rate);
                     if eff == 0 && st.refresh_backoff_shift != 0 {
                         st.refresh_backoff_shift = 0;
@@ -1052,7 +1090,7 @@ impl DpEpSplitWorldController {
                 _ => stalest_due.map(|(u, _, _)| u),
             };
             if let Some(u) = probe_u {
-                return finish(self, u, true);
+                return finish(bucket, u, true);
             }
         }
 
@@ -1061,26 +1099,22 @@ impl DpEpSplitWorldController {
         //    `actual / predicted` yield ratio (anchored strictly on the
         //    `\mathcal{F}_{P_u}`-measurable forecast `exp_u + raw_delta` so un-admitted
         //    future confidences in `expected_at[v]` are never inspected).
-        let lambda = self.lambda_for(batch, token_capacity, draft_tokens, load_bucket, fleet_lanes);
+        let lambda = bucket.lambda_for(fleet_lanes);
         let mut rung_us = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
         let mut yield_scales = [1.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        let mut linear_fallback: Option<SplitLinearFallback> = None;
         for (k, &u) in kept.iter().enumerate().take(kept_len) {
-            rung_us[k] = self.estimated_total_us(
-                batch,
-                token_capacity,
-                draft_tokens,
-                packeds[u],
-                load_bucket,
-            );
-            if let Some(stats) = self.rungs.get(&(
-                batch,
-                token_capacity,
-                draft_tokens,
-                packeds[u],
-                load_bucket,
-            )) {
+            let p = packeds[u];
+            if let Some(stats) = bucket.get_rung(p) {
                 yield_scales[k] = stats.yield_scale();
+                if let Some(med) = stats.median_wall_us() {
+                    rung_us[k] = med.max(1) as f64;
+                    continue;
+                }
             }
+            let fb = *linear_fallback
+                .get_or_insert_with(|| SplitLinearFallback::from_rungs(&bucket.rungs));
+            rung_us[k] = fb.estimate(p);
         }
         let mut chosen_k = 0usize;
         for k in 0..kept_len {
@@ -1116,7 +1150,48 @@ impl DpEpSplitWorldController {
                 break;
             }
         }
-        finish(self, kept[chosen_k], false)
+        finish(bucket, kept[chosen_k], false)
+    }
+
+    #[cfg(test)]
+    fn steps_since_refresh_for(&self, key: SplitBucketKey) -> Option<u64> {
+        self.buckets.get(&key).map(|b| b.steps_since_refresh)
+    }
+
+    #[cfg(test)]
+    fn clear_steps_since_refresh(&mut self) {
+        for bucket in self.buckets.values_mut() {
+            bucket.steps_since_refresh = 0;
+        }
+    }
+
+    #[cfg(test)]
+    fn rung_stats(&self, key: (usize, usize, usize, usize, usize)) -> &SplitRungTiming {
+        let (b, w, d, p, lb) = key;
+        self.buckets[&(b, w, d, lb)].get_rung(p).unwrap()
+    }
+
+    #[cfg(test)]
+    fn rung_stats_mut(
+        &mut self,
+        key: (usize, usize, usize, usize, usize),
+    ) -> Option<&mut SplitRungTiming> {
+        let (b, w, d, p, lb) = key;
+        self.buckets.get_mut(&(b, w, d, lb))?.get_rung_mut(p)
+    }
+
+    #[cfg(test)]
+    fn has_last_elected_prediction(&self, key: SplitBucketKey) -> bool {
+        self.buckets
+            .get(&key)
+            .is_some_and(|b| b.last_elected_prediction.is_some())
+    }
+
+    #[cfg(test)]
+    fn has_pending_outcome(&self, wave_step: u64) -> bool {
+        self.pending_outcomes
+            .iter()
+            .any(|&(step, _)| step == wave_step)
     }
 }
 
@@ -1716,60 +1791,27 @@ impl DpEpCatalog {
     }
 }
 
-/// Compact rank membership set with zero heap allocation for `world_size <= 64`.
-#[derive(Clone, Debug)]
-enum RankMask {
+/// Borrowed rank membership view returned by [`PrefixDirectory::get_ranks`]: inline `u64`
+/// bitmask for `world_size <= 64`, or slice into the overflow bitset for `world_size > 64`.
+#[derive(Clone, Copy, Debug)]
+enum RankMaskRef<'a> {
     Inline(u64),
-    Wide(Vec<u64>),
+    Wide(&'a [u64]),
 }
 
-impl RankMask {
-    fn empty(world_size: usize) -> Self {
-        if world_size <= 64 {
-            Self::Inline(0)
-        } else {
-            Self::Wide(vec![0; world_size.div_ceil(64)])
-        }
-    }
-
-    fn insert(&mut self, rank: usize) {
+impl<'a> RankMaskRef<'a> {
+    #[inline]
+    fn contains(self, rank: usize) -> bool {
         match self {
-            Self::Inline(bits) => *bits |= 1u64 << rank,
-            Self::Wide(words) => words[rank / 64] |= 1u64 << (rank % 64),
+            Self::Inline(bits) => rank < 64 && (bits & (1u64 << rank)) != 0,
+            Self::Wide(words) => words
+                .get(rank / 64)
+                .is_some_and(|&w| (w & (1u64 << (rank % 64))) != 0),
         }
     }
 
-    fn set_all(&mut self, world_size: usize) {
-        match self {
-            Self::Inline(bits) => {
-                *bits = if world_size == 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << world_size) - 1
-                };
-            }
-            Self::Wide(words) => {
-                for word in words.iter_mut() {
-                    *word = u64::MAX;
-                }
-                let rem = world_size % 64;
-                if rem != 0
-                    && let Some(last) = words.last_mut()
-                {
-                    *last = (1u64 << rem) - 1;
-                }
-            }
-        }
-    }
-
-    fn contains(&self, rank: usize) -> bool {
-        match self {
-            Self::Inline(bits) => (*bits & (1u64 << rank)) != 0,
-            Self::Wide(words) => (words[rank / 64] & (1u64 << (rank % 64))) != 0,
-        }
-    }
-
-    fn len(&self) -> usize {
+    #[inline]
+    fn len(self) -> usize {
         match self {
             Self::Inline(bits) => bits.count_ones() as usize,
             Self::Wide(words) => words.iter().map(|w| w.count_ones() as usize).sum(),
@@ -1777,54 +1819,96 @@ impl RankMask {
     }
 }
 
+#[inline]
+fn inline_all_ranks_mask(world_size: usize) -> u64 {
+    debug_assert!(world_size <= 64);
+    if world_size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << world_size) - 1
+    }
+}
+
 /// Computes chained `XxHash3_64` fingerprints at every [`ROUTER_PREFIX_BLOCK_TOKENS`] boundary
-/// plus the exact prompt length, returning `(fingerprints, full_prompt_hash)`.
-fn prefix_fingerprints(tokens: &[u32]) -> (Vec<(usize, u64)>, u64) {
+/// plus the exact prompt length into `out`, returning `full_prompt_hash`.
+///
+/// Uses [`XxHash3_64::oneshot_with_seed`] over a stack-allocated `[u8; 8 + 64 * 4]` frame
+/// rather than `XxHash3_64::with_seed` (which allocates a boxed `RawHasherCore` per block),
+/// producing bit-identical digests with zero per-block heap allocations.
+fn prefix_fingerprints_into(tokens: &[u32], out: &mut Vec<(usize, u64)>) -> u64 {
     let full_blocks = tokens.len() / ROUTER_PREFIX_BLOCK_TOKENS;
     let rem = tokens.len() % ROUTER_PREFIX_BLOCK_TOKENS;
-    let mut out = Vec::with_capacity(full_blocks + usize::from(rem > 0));
+    let needed = full_blocks + usize::from(rem > 0);
+    out.clear();
+    if out.capacity() < needed {
+        out.reserve(needed);
+    }
+    if tokens.is_empty() {
+        return XxHash3_64::oneshot_with_seed(0, &0u64.to_le_bytes());
+    }
+    const FRAME_LEN: usize = 8 + ROUTER_PREFIX_BLOCK_TOKENS * 4;
+    let mut frame = [0u8; FRAME_LEN];
     let mut prev = 0u64;
-    let mut block_bytes = [0u8; ROUTER_PREFIX_BLOCK_TOKENS * 4];
     for (idx, chunk) in tokens.chunks_exact(ROUTER_PREFIX_BLOCK_TOKENS).enumerate() {
-        for (dst, &tok) in block_bytes.chunks_exact_mut(4).zip(chunk) {
+        let len = (idx + 1) * ROUTER_PREFIX_BLOCK_TOKENS;
+        frame[..8].copy_from_slice(&(len as u64).to_le_bytes());
+        for (dst, &tok) in frame[8..].chunks_exact_mut(4).zip(chunk) {
             dst.copy_from_slice(&tok.to_le_bytes());
         }
-        let len = (idx + 1) * ROUTER_PREFIX_BLOCK_TOKENS;
-        let mut h = XxHash3_64::with_seed(prev);
-        h.write(&(len as u64).to_le_bytes());
-        h.write(&block_bytes);
-        prev = h.finish();
+        prev = XxHash3_64::oneshot_with_seed(prev, &frame);
         out.push((len, prev));
     }
     if rem > 0 {
         let tail = &tokens[full_blocks * ROUTER_PREFIX_BLOCK_TOKENS..];
-        let mut h = XxHash3_64::with_seed(prev);
-        h.write(&(tokens.len() as u64).to_le_bytes());
+        frame[..8].copy_from_slice(&(tokens.len() as u64).to_le_bytes());
         let byte_len = rem * 4;
-        for (dst, &tok) in block_bytes[..byte_len].chunks_exact_mut(4).zip(tail) {
+        for (dst, &tok) in frame[8..8 + byte_len].chunks_exact_mut(4).zip(tail) {
             dst.copy_from_slice(&tok.to_le_bytes());
         }
-        h.write(&block_bytes[..byte_len]);
-        let full_hash = h.finish();
+        let full_hash = XxHash3_64::oneshot_with_seed(prev, &frame[..8 + byte_len]);
         out.push((tokens.len(), full_hash));
-        (out, full_hash)
-    } else if tokens.is_empty() {
-        let mut h = XxHash3_64::with_seed(0);
-        h.write(&0u64.to_le_bytes());
-        (out, h.finish())
+        full_hash
     } else {
-        (out, prev)
+        prev
     }
+}
+
+/// Runs `f(fingerprints, full_hash)` backed by a reusable thread-local scratch buffer
+/// (falling back to a local `Vec` on re-entrant borrows).
+#[inline]
+fn with_prefix_fingerprints<R>(
+    tokens: &[u32],
+    f: impl FnOnce(&[(usize, u64)], u64) -> R,
+) -> R {
+    ROUTER_FINGERPRINTS_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let full_hash = prefix_fingerprints_into(tokens, &mut guard);
+            let res = f(&guard, full_hash);
+            guard.clear();
+            if guard.capacity() > ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP {
+                guard.shrink_to(ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP);
+            }
+            res
+        } else {
+            let mut local = Vec::new();
+            let full_hash = prefix_fingerprints_into(tokens, &mut local);
+            f(&local, full_hash)
+        }
+    })
 }
 
 const DIR_NONE: u32 = u32::MAX;
 const DIR_TIER_PROBATIONARY: u8 = 0;
 const DIR_TIER_PROTECTED: u8 = 1;
 
+/// Compact 32-byte SLRU directory slot (half a 64-byte cache line; down from 64 bytes).
+///
+/// For all `world_size <= 64` deployments, rank membership fits inline in `ranks_inline`.
+/// Larger deployments store overflow rank bitsets lazily in `PrefixDirectory::wide_ranks`,
+/// while tier tags sit in the parallel `PrefixDirectory::tiers` byte array.
 struct PrefixDirSlot {
     key: (usize, u64),
-    ranks: RankMask,
-    tier: u8,
+    ranks_inline: u64,
     prev: u32,
     next: u32,
 }
@@ -1888,6 +1972,8 @@ impl std::hash::BuildHasher for PrehashedDirBuildHasher {
 struct PrefixDirectory {
     index: HashMap<(usize, u64), u32, PrehashedDirBuildHasher>,
     slots: Vec<PrefixDirSlot>,
+    tiers: Vec<u8>,
+    wide_ranks: HashMap<u32, Box<[u64]>, BuildHasherDefault<FastDpEpHasher>>,
     free_list: Vec<u32>,
     /// MRU head and LRU tail per tier (`[probationary, protected]`).
     head: [u32; 2],
@@ -1900,6 +1986,8 @@ impl PrefixDirectory {
         Self {
             index: HashMap::with_hasher(PrehashedDirBuildHasher::default()),
             slots: Vec::new(),
+            tiers: Vec::new(),
+            wide_ranks: HashMap::with_hasher(BuildHasherDefault::default()),
             free_list: Vec::new(),
             head: [DIR_NONE; 2],
             tail: [DIR_NONE; 2],
@@ -1914,14 +2002,22 @@ impl PrefixDirectory {
     }
 
     #[inline]
-    fn get_ranks(&self, key: &(usize, u64)) -> Option<&RankMask> {
+    fn get_ranks(&self, key: &(usize, u64)) -> Option<RankMaskRef<'_>> {
         let &idx = self.index.get(key)?;
-        Some(&self.slots[idx as usize].ranks)
+        if self.wide_ranks.is_empty() {
+            Some(RankMaskRef::Inline(self.slots[idx as usize].ranks_inline))
+        } else if let Some(words) = self.wide_ranks.get(&idx) {
+            Some(RankMaskRef::Wide(words))
+        } else {
+            Some(RankMaskRef::Inline(self.slots[idx as usize].ranks_inline))
+        }
     }
 
     fn clear(&mut self) {
         self.index.clear();
         self.slots.clear();
+        self.tiers.clear();
+        self.wide_ranks.clear();
         self.free_list.clear();
         self.head = [DIR_NONE; 2];
         self.tail = [DIR_NONE; 2];
@@ -1929,9 +2025,39 @@ impl PrefixDirectory {
     }
 
     #[inline]
+    fn apply_rank_update(&mut self, idx: u32, world_size: usize, rank: Option<usize>) {
+        if world_size <= 64 {
+            let bits = &mut self.slots[idx as usize].ranks_inline;
+            match rank {
+                Some(r) => *bits |= 1u64 << r,
+                None => *bits = inline_all_ranks_mask(world_size),
+            }
+        } else {
+            let words = self
+                .wide_ranks
+                .entry(idx)
+                .or_insert_with(|| vec![0u64; world_size.div_ceil(64)].into_boxed_slice());
+            match rank {
+                Some(r) => words[r / 64] |= 1u64 << (r % 64),
+                None => {
+                    for word in words.iter_mut() {
+                        *word = u64::MAX;
+                    }
+                    let rem = world_size % 64;
+                    if rem != 0
+                        && let Some(last) = words.last_mut()
+                    {
+                        *last = (1u64 << rem) - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn unlink(&mut self, idx: u32) {
+        let tier = self.tiers[idx as usize] as usize;
         let slot = &self.slots[idx as usize];
-        let tier = slot.tier as usize;
         let prev = slot.prev;
         let next = slot.next;
         if prev != DIR_NONE {
@@ -1944,8 +2070,9 @@ impl PrefixDirectory {
         } else {
             self.tail[tier] = prev;
         }
-        self.slots[idx as usize].prev = DIR_NONE;
-        self.slots[idx as usize].next = DIR_NONE;
+        let slot = &mut self.slots[idx as usize];
+        slot.prev = DIR_NONE;
+        slot.next = DIR_NONE;
         self.tier_len[tier] = self.tier_len[tier].saturating_sub(1);
     }
 
@@ -1953,9 +2080,9 @@ impl PrefixDirectory {
     fn push_front(&mut self, tier: u8, idx: u32) {
         let t = tier as usize;
         let old_head = self.head[t];
+        self.tiers[idx as usize] = tier;
         {
             let slot = &mut self.slots[idx as usize];
-            slot.tier = tier;
             slot.prev = DIR_NONE;
             slot.next = old_head;
         }
@@ -1996,6 +2123,9 @@ impl PrefixDirectory {
         self.unlink(victim);
         let key = self.slots[victim as usize].key;
         self.index.remove(&key);
+        if !self.wide_ranks.is_empty() {
+            self.wide_ranks.remove(&victim);
+        }
         self.free_list.push(victim);
         true
     }
@@ -2023,28 +2153,28 @@ impl PrefixDirectory {
         }
     }
 
-    fn touch_or_insert(
+    #[inline]
+    fn touch_or_insert_nonzero(
         &mut self,
         world_size: usize,
         key: (usize, u64),
         rank: Option<usize>,
         max_entries: usize,
+        protected_cap: usize,
     ) {
-        if max_entries == 0 {
-            self.clear();
-            return;
-        }
         if let Some(&idx) = self.index.get(&key) {
-            {
-                let slot = &mut self.slots[idx as usize];
-                match rank {
-                    Some(r) => slot.ranks.insert(r),
-                    None => slot.ranks.set_all(world_size),
-                }
+            self.apply_rank_update(idx, world_size, rank);
+            let was_protected = self.tiers[idx as usize] == DIR_TIER_PROTECTED;
+            if idx != self.head[DIR_TIER_PROTECTED as usize] {
+                self.unlink(idx);
+                self.push_front(DIR_TIER_PROTECTED, idx);
             }
-            self.unlink(idx);
-            self.push_front(DIR_TIER_PROTECTED, idx);
-            self.trim_to_cap(max_entries);
+            if !was_protected
+                || self.index.len() > max_entries
+                || self.tier_len[DIR_TIER_PROTECTED as usize] > protected_cap
+            {
+                self.trim_to_cap(max_entries);
+            }
             return;
         }
 
@@ -2057,31 +2187,37 @@ impl PrefixDirectory {
                 break;
             }
         }
-        let mut ranks = RankMask::empty(world_size);
-        match rank {
-            Some(r) => ranks.insert(r),
-            None => ranks.set_all(world_size),
-        }
+        let ranks_inline = if world_size <= 64 {
+            match rank {
+                Some(r) => 1u64 << r,
+                None => inline_all_ranks_mask(world_size),
+            }
+        } else {
+            0
+        };
         let idx = if let Some(reused) = self.free_list.pop() {
             self.slots[reused as usize] = PrefixDirSlot {
                 key,
-                ranks,
-                tier: DIR_TIER_PROBATIONARY,
+                ranks_inline,
                 prev: DIR_NONE,
                 next: DIR_NONE,
             };
+            self.tiers[reused as usize] = DIR_TIER_PROBATIONARY;
             reused
         } else {
             let new_idx = self.slots.len() as u32;
             self.slots.push(PrefixDirSlot {
                 key,
-                ranks,
-                tier: DIR_TIER_PROBATIONARY,
+                ranks_inline,
                 prev: DIR_NONE,
                 next: DIR_NONE,
             });
+            self.tiers.push(DIR_TIER_PROBATIONARY);
             new_idx
         };
+        if world_size > 64 {
+            self.apply_rank_update(idx, world_size, rank);
+        }
         self.index.insert(key, idx);
         self.push_front(DIR_TIER_PROBATIONARY, idx);
     }
@@ -2093,8 +2229,13 @@ impl PrefixDirectory {
         rank: usize,
         max_entries: usize,
     ) {
+        if max_entries == 0 {
+            self.clear();
+            return;
+        }
+        let protected_cap = (max_entries * 3) / 4;
         for &key in fingerprints {
-            self.touch_or_insert(world_size, key, Some(rank), max_entries);
+            self.touch_or_insert_nonzero(world_size, key, Some(rank), max_entries, protected_cap);
         }
     }
 
@@ -2104,8 +2245,13 @@ impl PrefixDirectory {
         fingerprints: &[(usize, u64)],
         max_entries: usize,
     ) {
+        if max_entries == 0 {
+            self.clear();
+            return;
+        }
+        let protected_cap = (max_entries * 3) / 4;
         for &key in fingerprints {
-            self.touch_or_insert(world_size, key, None, max_entries);
+            self.touch_or_insert_nonzero(world_size, key, None, max_entries, protected_cap);
         }
     }
 }
@@ -2392,7 +2538,25 @@ impl DpRouter {
     }
 
     fn reserve_rank(&self, prompt_tokens: &[u32], count: usize, record_all: bool) -> (usize, u64) {
-        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
+        with_prefix_fingerprints(prompt_tokens, |fingerprints, full_hash| {
+            self.reserve_rank_with_fingerprints(
+                prompt_tokens.len(),
+                fingerprints,
+                full_hash,
+                count,
+                record_all,
+            )
+        })
+    }
+
+    fn reserve_rank_with_fingerprints(
+        &self,
+        prompt_len: usize,
+        fingerprints: &[(usize, u64)],
+        full_hash: u64,
+        count: usize,
+        record_all: bool,
+    ) -> (usize, u64) {
         let tie_rank = (full_hash as usize) % self.world_size;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let min_load = *state.loads.iter().min().unwrap();
@@ -2561,7 +2725,7 @@ impl DpRouter {
                 // backlog, and active KV cache length. For heavy fresh cold arrivals
                 // (>= 2,048 uncached tokens) when KV pressure is uniform, spread across ranks
                 // within `cold_load_slack` by fewest in-flight uncached prefill chunks.
-                let uncached_fresh = prompt_tokens.len().saturating_sub(alt_len) as u64;
+                let uncached_fresh = prompt_len.saturating_sub(alt_len) as u64;
                 let is_heavy_cold =
                     !record_all && uncached_fresh >= ROUTER_COLD_PREFILL_CHUNK_TOKENS;
                 let cold_load_slack = if is_heavy_cold && min_load >= 16 {
@@ -2645,7 +2809,7 @@ impl DpRouter {
         let uncached_tokens = if record_all {
             0
         } else {
-            prompt_tokens.len().saturating_sub(matched_len) as u64
+            prompt_len.saturating_sub(matched_len) as u64
         };
         state.loads[chosen] = state.loads[chosen].saturating_add(count);
         state.inflight_uncached_tokens[chosen] = state.inflight_uncached_tokens[chosen]
@@ -2654,9 +2818,9 @@ impl DpRouter {
             state.assigned_fresh[chosen] = state.assigned_fresh[chosen].saturating_add(1);
         }
         if record_all {
-            state.record_all_ranks(self.world_size, &fingerprints);
+            state.record_all_ranks(self.world_size, fingerprints);
         } else {
-            state.record_rank(self.world_size, &fingerprints, chosen);
+            state.record_rank(self.world_size, fingerprints, chosen);
         }
         (chosen, uncached_tokens)
     }
@@ -2748,63 +2912,64 @@ impl DpRouter {
     /// after Narrow checkpoints actually publish, preventing aborted/escalated Narrow
     /// admissions or dropped shadow replicas from poisoning Wide prefix affinity.
     fn reserve_narrow_owner_only(&self, prompt_tokens: &[u32], count: usize) -> usize {
-        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
-        let tie_rank = (full_hash as usize) % self.world_size;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let min_load = *state.loads.iter().min().unwrap();
-        let max_affinity_load = min_load.saturating_add(ROUTER_MAX_SKEW);
+        with_prefix_fingerprints(prompt_tokens, |fingerprints, full_hash| {
+            let tie_rank = (full_hash as usize) % self.world_size;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let min_load = *state.loads.iter().min().unwrap();
+            let max_affinity_load = min_load.saturating_add(ROUTER_MAX_SKEW);
 
-        let mut chosen: Option<usize> = None;
-        for &key in fingerprints.iter().rev() {
-            let Some(ranks) = state.directory.get_ranks(&key) else {
-                continue;
-            };
-            if ranks.len() >= self.world_size {
-                break;
-            }
-            let mut best: Option<(usize, usize)> = None;
-            for offset in 0..self.world_size {
-                let candidate = (tie_rank + offset) % self.world_size;
-                if !ranks.contains(candidate) {
+            let mut chosen: Option<usize> = None;
+            for &key in fingerprints.iter().rev() {
+                let Some(ranks) = state.directory.get_ranks(&key) else {
                     continue;
+                };
+                if ranks.len() >= self.world_size {
+                    break;
                 }
-                let load = state.loads[candidate];
-                if load <= max_affinity_load
-                    && load.saturating_add(count) <= self.max_active_per_rank
-                    && best.is_none_or(|(_, best_load)| load < best_load)
-                {
-                    best = Some((candidate, load));
+                let mut best: Option<(usize, usize)> = None;
+                for offset in 0..self.world_size {
+                    let candidate = (tie_rank + offset) % self.world_size;
+                    if !ranks.contains(candidate) {
+                        continue;
+                    }
+                    let load = state.loads[candidate];
+                    if load <= max_affinity_load
+                        && load.saturating_add(count) <= self.max_active_per_rank
+                        && best.is_none_or(|(_, best_load)| load < best_load)
+                    {
+                        best = Some((candidate, load));
+                    }
+                }
+                if let Some((rank, _)) = best {
+                    chosen = Some(rank);
+                    break;
                 }
             }
-            if let Some((rank, _)) = best {
-                chosen = Some(rank);
-                break;
-            }
-        }
 
-        let chosen = chosen.unwrap_or_else(|| {
-            let mut best_with_headroom: Option<(usize, usize)> = None;
-            let mut best_any: Option<(usize, usize)> = None;
-            for offset in 0..self.world_size {
-                let candidate = (tie_rank + offset) % self.world_size;
-                let load = state.loads[candidate];
-                if load.saturating_add(count) <= self.max_active_per_rank
-                    && best_with_headroom.is_none_or(|(_, best_load)| load < best_load)
-                {
-                    best_with_headroom = Some((candidate, load));
+            let chosen = chosen.unwrap_or_else(|| {
+                let mut best_with_headroom: Option<(usize, usize)> = None;
+                let mut best_any: Option<(usize, usize)> = None;
+                for offset in 0..self.world_size {
+                    let candidate = (tie_rank + offset) % self.world_size;
+                    let load = state.loads[candidate];
+                    if load.saturating_add(count) <= self.max_active_per_rank
+                        && best_with_headroom.is_none_or(|(_, best_load)| load < best_load)
+                    {
+                        best_with_headroom = Some((candidate, load));
+                    }
+                    if best_any.is_none_or(|(_, best_load)| load < best_load) {
+                        best_any = Some((candidate, load));
+                    }
                 }
-                if best_any.is_none_or(|(_, best_load)| load < best_load) {
-                    best_any = Some((candidate, load));
-                }
-            }
-            best_with_headroom.or(best_any).unwrap().0
-        });
+                best_with_headroom.or(best_any).unwrap().0
+            });
 
-        // Narrow admission executes the same prefill in lockstep across every rank
-        // (shadow replicas run without router load guards), so per-rank differential
-        // uncached prefill backlog is zero, matching `route_replicated`.
-        state.loads[chosen] = state.loads[chosen].saturating_add(count);
-        chosen
+            // Narrow admission executes the same prefill in lockstep across every rank
+            // (shadow replicas run without router load guards), so per-rank differential
+            // uncached prefill backlog is zero, matching `route_replicated`.
+            state.loads[chosen] = state.loads[chosen].saturating_add(count);
+            chosen
+        })
     }
 
     /// Routes one request for tentative Narrow admission without recording phantom
@@ -2850,47 +3015,56 @@ impl DpRouter {
         candidate_ranks: &[usize],
         prompt_tokens: &[u32],
     ) -> (usize, RankLoadGuard) {
-        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
-        let tie_rank = (full_hash as usize) % self.world_size;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut best_with_headroom: Option<(usize, usize, usize)> = None;
-        let mut best_any: Option<(usize, usize, usize)> = None;
-        for &candidate in candidate_ranks {
-            if candidate >= self.world_size {
-                continue;
-            }
-            let load = state.loads[candidate];
-            let tie_dist = (candidate + self.world_size - tie_rank) % self.world_size;
-            let key = (load, tie_dist);
-            if load.saturating_add(1) <= self.max_active_per_rank
-                && best_with_headroom.is_none_or(|(_, bl, bt)| key < (bl, bt))
-            {
-                best_with_headroom = Some((candidate, load, tie_dist));
-            }
-            if best_any.is_none_or(|(_, bl, bt)| key < (bl, bt)) {
-                best_any = Some((candidate, load, tie_dist));
-            }
-        }
-        let Some((chosen, _, _)) = best_with_headroom.or(best_any) else {
-            drop(state);
-            return self.route(prompt_tokens);
-        };
-        let matched_len = fingerprints
-            .iter()
-            .rev()
-            .find_map(|key| {
-                state
-                    .directory
-                    .get_ranks(key)
-                    .filter(|ranks| ranks.contains(chosen))
-                    .map(|_| key.0)
-            })
-            .unwrap_or(0);
-        let uncached_tokens = prompt_tokens.len().saturating_sub(matched_len) as u64;
-        state.loads[chosen] = state.loads[chosen].saturating_add(1);
-        state.inflight_uncached_tokens[chosen] = state.inflight_uncached_tokens[chosen]
-            .saturating_add(uncached_tokens);
-        state.record_rank(self.world_size, &fingerprints, chosen);
+        let (chosen, uncached_tokens) =
+            with_prefix_fingerprints(prompt_tokens, |fingerprints, full_hash| {
+                let tie_rank = (full_hash as usize) % self.world_size;
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut best_with_headroom: Option<(usize, usize, usize)> = None;
+                let mut best_any: Option<(usize, usize, usize)> = None;
+                for &candidate in candidate_ranks {
+                    if candidate >= self.world_size {
+                        continue;
+                    }
+                    let load = state.loads[candidate];
+                    let tie_dist = (candidate + self.world_size - tie_rank) % self.world_size;
+                    let key = (load, tie_dist);
+                    if load.saturating_add(1) <= self.max_active_per_rank
+                        && best_with_headroom.is_none_or(|(_, bl, bt)| key < (bl, bt))
+                    {
+                        best_with_headroom = Some((candidate, load, tie_dist));
+                    }
+                    if best_any.is_none_or(|(_, bl, bt)| key < (bl, bt)) {
+                        best_any = Some((candidate, load, tie_dist));
+                    }
+                }
+                let Some((chosen, _, _)) = best_with_headroom.or(best_any) else {
+                    drop(state);
+                    return self.reserve_rank_with_fingerprints(
+                        prompt_tokens.len(),
+                        fingerprints,
+                        full_hash,
+                        1,
+                        false,
+                    );
+                };
+                let matched_len = fingerprints
+                    .iter()
+                    .rev()
+                    .find_map(|key| {
+                        state
+                            .directory
+                            .get_ranks(key)
+                            .filter(|ranks| ranks.contains(chosen))
+                            .map(|_| key.0)
+                    })
+                    .unwrap_or(0);
+                let uncached_tokens = prompt_tokens.len().saturating_sub(matched_len) as u64;
+                state.loads[chosen] = state.loads[chosen].saturating_add(1);
+                state.inflight_uncached_tokens[chosen] = state.inflight_uncached_tokens[chosen]
+                    .saturating_add(uncached_tokens);
+                state.record_rank(self.world_size, fingerprints, chosen);
+                (chosen, uncached_tokens)
+            });
         (
             chosen,
             RankLoadGuard {
@@ -2907,9 +3081,10 @@ impl DpRouter {
         if rank >= self.world_size || prompt_tokens.is_empty() {
             return;
         }
-        let (fingerprints, _) = prefix_fingerprints(prompt_tokens);
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.record_rank(self.world_size, &fingerprints, rank);
+        with_prefix_fingerprints(prompt_tokens, |fingerprints, _| {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.record_rank(self.world_size, fingerprints, rank);
+        });
     }
 
     /// Records verified fleet-wide prefix residency across all `W` ranks in the advisory
@@ -2919,9 +3094,10 @@ impl DpRouter {
         if prompt_tokens.is_empty() {
             return;
         }
-        let (fingerprints, _) = prefix_fingerprints(prompt_tokens);
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.record_all_ranks(self.world_size, &fingerprints);
+        with_prefix_fingerprints(prompt_tokens, |fingerprints, _| {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.record_all_ranks(self.world_size, fingerprints);
+        });
     }
 
     fn release(&self, rank: usize, uncached_tokens: u64) {
@@ -4747,6 +4923,7 @@ struct CoordState {
     narrow_generation: u64,
     narrow_arrived: usize,
     narrow_statuses: Vec<Option<NarrowRankStatus>>,
+    narrow_statuses_scratch: Vec<NarrowRankStatus>,
     narrow_decision: Option<(u64, NarrowCycleDecision)>,
     prefix_generation: u64,
     prefix_arrived: usize,
@@ -4766,7 +4943,8 @@ struct CoordState {
     midpoint_verify_choices: Vec<Option<DpEpVerifyEntry>>,
     midpoint_causal_bids: Vec<Option<DpEpSplitMidpointBid>>,
     midpoint_bids_scratch: Vec<DpEpSplitMidpointBid>,
-    midpoint_wide_actions: Option<(u64, usize, Vec<DpEpSplitVerifyAction>)>,
+    midpoint_wide_meta: Option<(u64, usize)>,
+    midpoint_wide_actions: Vec<DpEpSplitVerifyAction>,
     midpoint_narrow_choice: Option<NarrowSplitVerifyAgreement>,
     midpoint_narrow_agreed: Option<NarrowSplitVerifyAgreement>,
 }
@@ -4825,6 +5003,7 @@ impl DpEpCoordinator {
                 narrow_generation: 0,
                 narrow_arrived: 0,
                 narrow_statuses: vec![None; w],
+                narrow_statuses_scratch: Vec::with_capacity(w),
                 narrow_decision: None,
                 prefix_generation: 0,
                 prefix_arrived: 0,
@@ -4843,7 +5022,8 @@ impl DpEpCoordinator {
                 midpoint_verify_choices: vec![None; w],
                 midpoint_causal_bids: vec![None; w],
                 midpoint_bids_scratch: Vec::with_capacity(w),
-                midpoint_wide_actions: None,
+                midpoint_wide_meta: None,
+                midpoint_wide_actions: Vec::with_capacity(w),
                 midpoint_narrow_choice: None,
                 midpoint_narrow_agreed: None,
             })),
@@ -5398,11 +5578,11 @@ impl DpEpCoordinator {
         state.narrow_statuses[rank] = Some(status);
         state.narrow_arrived += 1;
         if state.narrow_arrived == self.catalog.world_size {
-            let mut statuses: Vec<NarrowRankStatus> = state
-                .narrow_statuses
-                .iter_mut()
-                .map(|slot| slot.take().unwrap())
-                .collect();
+            let mut statuses = std::mem::take(&mut state.narrow_statuses_scratch);
+            statuses.clear();
+            for slot in &mut state.narrow_statuses {
+                statuses.push(slot.take().unwrap());
+            }
             let expected_counts = (
                 statuses[0].active_count,
                 statuses[0].parked_count,
@@ -5411,15 +5591,14 @@ impl DpEpCoordinator {
             if let Some((bad_rank, bad)) = statuses.iter().enumerate().find(|(_, s)| {
                 (s.active_count, s.parked_count, s.pending_count) != expected_counts
             }) {
-                return Err(self.fail_narrow_cycle(
-                    &mut state,
-                    generation,
-                    format!(
-                        "DP-EP narrow rank {bad_rank} queue counts {:?} diverged from rank 0 {:?}",
-                        (bad.active_count, bad.parked_count, bad.pending_count),
-                        expected_counts
-                    ),
-                ));
+                let msg = format!(
+                    "DP-EP narrow rank {bad_rank} queue counts {:?} diverged from rank 0 {:?}",
+                    (bad.active_count, bad.parked_count, bad.pending_count),
+                    expected_counts
+                );
+                statuses.clear();
+                state.narrow_statuses_scratch = statuses;
+                return Err(self.fail_narrow_cycle(&mut state, generation, msg));
             }
             let expected_fingerprint = statuses[0].queue_fingerprint;
             if let Some((bad_rank, bad)) = statuses
@@ -5427,14 +5606,13 @@ impl DpEpCoordinator {
                 .enumerate()
                 .find(|(_, s)| s.queue_fingerprint != expected_fingerprint)
             {
-                return Err(self.fail_narrow_cycle(
-                    &mut state,
-                    generation,
-                    format!(
-                        "DP-EP narrow rank {bad_rank} queue fingerprint {:#018x} diverged from rank 0 {:#018x}",
-                        bad.queue_fingerprint, expected_fingerprint
-                    ),
-                ));
+                let msg = format!(
+                    "DP-EP narrow rank {bad_rank} queue fingerprint {:#018x} diverged from rank 0 {:#018x}",
+                    bad.queue_fingerprint, expected_fingerprint
+                );
+                statuses.clear();
+                state.narrow_statuses_scratch = statuses;
+                return Err(self.fail_narrow_cycle(&mut state, generation, msg));
             }
             let expected_newest_decode = statuses[0].newest_decode_slot;
             if let Some((bad_rank, bad)) = statuses
@@ -5442,14 +5620,13 @@ impl DpEpCoordinator {
                 .enumerate()
                 .find(|(_, s)| s.newest_decode_slot != expected_newest_decode)
             {
-                return Err(self.fail_narrow_cycle(
-                    &mut state,
-                    generation,
-                    format!(
-                        "DP-EP narrow rank {bad_rank} newest preemptable decode slot {:?} diverged from rank 0 {:?}",
-                        bad.newest_decode_slot, expected_newest_decode
-                    ),
-                ));
+                let msg = format!(
+                    "DP-EP narrow rank {bad_rank} newest preemptable decode slot {:?} diverged from rank 0 {:?}",
+                    bad.newest_decode_slot, expected_newest_decode
+                );
+                statuses.clear();
+                state.narrow_statuses_scratch = statuses;
+                return Err(self.fail_narrow_cycle(&mut state, generation, msg));
             }
             let cancels = statuses
                 .iter()
@@ -5463,6 +5640,8 @@ impl DpEpCoordinator {
                 Some(NarrowPressureAction::FinishEarly(pressure.finish_early_mask))
             } else if pressure.starved {
                 let Some(slot) = expected_newest_decode else {
+                    statuses.clear();
+                    state.narrow_statuses_scratch = statuses;
                     return Err(self.fail_narrow_cycle(
                         &mut state,
                         generation,
@@ -5482,11 +5661,15 @@ impl DpEpCoordinator {
             let heavy_prefill_burst = prefill_chunk_size > 0
                 && statuses.iter().any(|s| !s.owned_prefill_work.is_empty())
                 && {
-                    let per_rank_work: Vec<&[NarrowOwnedPrefillWork]> = statuses
-                        .iter()
-                        .map(|s| s.owned_prefill_work.as_slice())
-                        .collect();
-                    should_escalate_narrow_prefill_burst(&per_rank_work, prefill_chunk_size)
+                    let mut per_rank_work: SmallCopyBuf<&[NarrowOwnedPrefillWork], 16> =
+                        SmallCopyBuf::new(&[]);
+                    for s in &statuses {
+                        per_rank_work.push(s.owned_prefill_work.as_slice());
+                    }
+                    should_escalate_narrow_prefill_burst(
+                        per_rank_work.as_slice(),
+                        prefill_chunk_size,
+                    )
                 };
             let surviving = NarrowSurvivingCounts {
                 active: expected_counts
@@ -5501,6 +5684,8 @@ impl DpEpCoordinator {
                 heavy_prefill_burst,
             };
             let rank0_step = statuses[0].proposed_step.take().unwrap_or(NarrowStep::Idle);
+            statuses.clear();
+            state.narrow_statuses_scratch = statuses;
             let decision = if stop.load(Ordering::Acquire) {
                 NarrowCycleDecision::Stop
             } else {
@@ -5685,12 +5870,7 @@ impl DpEpCoordinator {
         state.commit_entries[rank] = Some(local);
         state.commit_arrived += 1;
         if state.commit_arrived == self.catalog.world_size {
-            let entries: Vec<std::result::Result<NarrowCommittedAdmission, crate::Error>> = state
-                .commit_entries
-                .iter_mut()
-                .map(|slot| slot.take().unwrap())
-                .collect();
-            let fatal = entries.iter().find_map(|entry| match entry {
+            let fatal = state.commit_entries.iter().find_map(|slot| match slot.as_ref().unwrap() {
                 Err(err)
                     if !matches!(err, crate::Error::Admission(crate::AdmissionError::Capacity(_))) =>
                 {
@@ -5700,16 +5880,23 @@ impl DpEpCoordinator {
             });
             let consensus = if let Some(err) = fatal {
                 NarrowCommitConsensus::Rejected(err)
-            } else if entries.iter().any(Result::is_err) {
+            } else if state
+                .commit_entries
+                .iter()
+                .any(|slot| slot.as_ref().unwrap().is_err())
+            {
                 NarrowCommitConsensus::CapacityDeferred
             } else {
-                let first = *entries[0].as_ref().unwrap();
-                if let Some((bad_rank, bad)) = entries
+                let first = *state.commit_entries[0].as_ref().unwrap().as_ref().unwrap();
+                if let Some((bad_rank, bad)) = state
+                    .commit_entries
                     .iter()
                     .enumerate()
                     .skip(1)
-                    .find_map(|(r, e)| {
-                        e.as_ref()
+                    .find_map(|(r, slot)| {
+                        slot.as_ref()
+                            .unwrap()
+                            .as_ref()
                             .ok()
                             .filter(|c| c.slot != first.slot)
                             .map(|c| (r, *c))
@@ -5719,8 +5906,8 @@ impl DpEpCoordinator {
                         "DP-EP narrow rank {bad_rank} committed slot {} instead of rank 0 slot {}",
                         bad.slot, first.slot
                     ))
-                } else if entries.iter().skip(1).any(|e| {
-                    let c = e.as_ref().unwrap();
+                } else if state.commit_entries.iter().skip(1).any(|slot| {
+                    let c = slot.as_ref().unwrap().as_ref().unwrap();
                     c.is_restore != first.is_restore || c.consumed_tokens != first.consumed_tokens
                 }) {
                     NarrowCommitConsensus::RetryCold
@@ -5728,6 +5915,9 @@ impl DpEpCoordinator {
                     NarrowCommitConsensus::Committed(first)
                 }
             };
+            for slot in &mut state.commit_entries {
+                *slot = None;
+            }
             state.commit_consensus = Some(consensus.clone());
             state.commit_arrived = 0;
             state.commit_generation = generation.wrapping_add(1);
@@ -5882,7 +6072,8 @@ impl DpEpCoordinator {
             state.midpoint_arrived_ranks.fill(false);
             state.midpoint_arrived = 0;
             state.midpoint_verify_choices.fill(None);
-            state.midpoint_wide_actions = None;
+            state.midpoint_wide_meta = None;
+            state.midpoint_wide_actions.clear();
             state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
@@ -5894,19 +6085,18 @@ impl DpEpCoordinator {
         state.midpoint_verify_choices[rank] = rank_choice;
         state.midpoint_arrived += 1;
         if state.midpoint_arrived == self.catalog.world_size {
-            let choices: Vec<Option<DpEpVerifyEntry>> = state
-                .midpoint_verify_choices
-                .iter_mut()
-                .map(Option::take)
-                .collect();
+            let mut choices: SmallCopyBuf<Option<DpEpVerifyEntry>, 16> = SmallCopyBuf::new(None);
+            for slot in &mut state.midpoint_verify_choices {
+                choices.push(slot.take());
+            }
+            let choices = choices.as_slice();
             let can_hetero = self.catalog.hetero_enabled()
                 && self.catalog.zero_live_full_main.is_some()
                 && choices.iter().flatten().all(|entry| {
                     let info = self.catalog.graph(entry.graph_index);
                     info.collective_class == CollectiveClass::FullMainOnly && info.single_strip
                 });
-            let hetero_actions = if can_hetero {
-                let zero_graph = self.catalog.zero_live_full_main.unwrap();
+            let use_hetero = if can_hetero {
                 // Zero-live idle ranks contribute 0 live tokens to the EP all-to-all wire budget;
                 // each active SplitVerify rank sends at most its verifier `packed_token_capacity`.
                 let total_tokens: usize = choices
@@ -5914,21 +6104,22 @@ impl DpEpCoordinator {
                     .flatten()
                     .map(|entry| entry.packed_token_capacity)
                     .fold(0usize, usize::saturating_add);
-                (total_tokens <= self.catalog.ep_hetero_recv_tokens).then(|| {
-                    choices
-                        .iter()
-                        .map(|choice| match choice {
-                            Some(entry) => DpEpSplitVerifyAction::Verify(*entry),
-                            None => DpEpSplitVerifyAction::ZeroLive {
-                                graph_index: zero_graph,
-                            },
-                        })
-                        .collect::<Vec<_>>()
-                })
+                total_tokens <= self.catalog.ep_hetero_recv_tokens
             } else {
-                None
+                false
             };
-            let actions: Vec<DpEpSplitVerifyAction> = hetero_actions.unwrap_or_else(|| {
+            state.midpoint_wide_actions.clear();
+            if use_hetero {
+                let zero_graph = self.catalog.zero_live_full_main.unwrap();
+                for choice in choices {
+                    state.midpoint_wide_actions.push(match choice {
+                        Some(entry) => DpEpSplitVerifyAction::Verify(*entry),
+                        None => DpEpSplitVerifyAction::ZeroLive {
+                            graph_index: zero_graph,
+                        },
+                    });
+                }
+            } else {
                 let max_demand = choices
                     .iter()
                     .flatten()
@@ -5936,20 +6127,19 @@ impl DpEpCoordinator {
                     .max()
                     .unwrap_or(0);
                 let agreed = ladder.verifier_for_demand(max_demand);
-                choices
-                    .iter()
-                    .map(|choice| match choice {
+                for choice in choices {
+                    state.midpoint_wide_actions.push(match choice {
                         Some(_) => DpEpSplitVerifyAction::Verify(agreed),
                         None => DpEpSplitVerifyAction::ZeroLive {
                             graph_index: agreed.graph_index,
                         },
-                    })
-                    .collect()
-            });
-            let mine = actions[rank];
+                    });
+                }
+            }
+            let mine = state.midpoint_wide_actions[rank];
             state.midpoint_arrived_ranks.fill(false);
             state.midpoint_arrived = 0;
-            state.midpoint_wide_actions = Some((generation, 0, actions));
+            state.midpoint_wide_meta = Some((generation, 0));
             state.midpoint_generation = generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
@@ -5962,7 +6152,7 @@ impl DpEpCoordinator {
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }
-        Ok(state.midpoint_wide_actions.as_ref().unwrap().2[rank])
+        Ok(state.midpoint_wide_actions[rank])
     }
 
     /// Synchronizes all `W` ranks at the Wide split speculative midpoint using per-rank causal
@@ -6031,25 +6221,23 @@ impl DpEpCoordinator {
             } else {
                 agreed.graph_index
             };
-            let actions: Vec<DpEpSplitVerifyAction> = bids
-                .iter()
-                .map(|b| {
-                    if b.submitted_lanes > 0 {
-                        DpEpSplitVerifyAction::Verify(agreed)
-                    } else {
-                        DpEpSplitVerifyAction::ZeroLive {
-                            graph_index: idle_graph,
-                        }
+            state.midpoint_wide_actions.clear();
+            for b in &bids {
+                state.midpoint_wide_actions.push(if b.submitted_lanes > 0 {
+                    DpEpSplitVerifyAction::Verify(agreed)
+                } else {
+                    DpEpSplitVerifyAction::ZeroLive {
+                        graph_index: idle_graph,
                     }
-                })
-                .collect();
+                });
+            }
             bids.clear();
             state.midpoint_bids_scratch = bids;
-            let mine = actions[rank];
+            let mine = state.midpoint_wide_actions[rank];
             let agreed_packed = agreed.packed_token_capacity;
             state.midpoint_arrived_ranks.fill(false);
             state.midpoint_arrived = 0;
-            state.midpoint_wide_actions = Some((generation, agreed_packed, actions));
+            state.midpoint_wide_meta = Some((generation, agreed_packed));
             state.midpoint_generation = generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
@@ -6062,8 +6250,8 @@ impl DpEpCoordinator {
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }
-        let (step, agreed_packed, ref actions) = *state.midpoint_wide_actions.as_ref().unwrap();
-        Ok((step, agreed_packed, actions[rank]))
+        let (step, agreed_packed) = state.midpoint_wide_meta.unwrap();
+        Ok((step, agreed_packed, state.midpoint_wide_actions[rank]))
     }
 
     /// Feeds one rank's completed Wide split round timing and token yield into the world-shared
@@ -12355,7 +12543,7 @@ mod tests {
             );
         }
         assert_eq!(
-            world.steps_since_refresh.get(&(64, 8, 7, 4)).copied(),
+            world.steps_since_refresh_for((64, 8, 7, 4)),
             Some(0),
             "refresh counter must reset on the 64-step tick even when all rungs are backed off"
         );
@@ -12485,7 +12673,7 @@ mod tests {
             }
         }
         assert_eq!(
-            world.rungs[&(16, 8, 7, 47, 4)].refresh_backoff_shift,
+            world.rung_stats((16, 8, 7, 47, 4)).refresh_backoff_shift,
             0,
             "Dinkelbach exploitation must never increment refresh_backoff_shift"
         );
@@ -12493,21 +12681,18 @@ mod tests {
         // When P=47 is the stalest rung overall (last = 1) and backed off (shift = 2, interval =
         // 256), a due un-backed-off sibling P=78 (last = 5, age >= 64) must still be refreshed.
         world
-            .rungs
-            .get_mut(&(16, 8, 7, 47, 4))
+            .rung_stats_mut((16, 8, 7, 47, 4))
             .unwrap()
             .refresh_backoff_shift = 2;
         world
-            .rungs
-            .get_mut(&(16, 8, 7, 47, 4))
+            .rung_stats_mut((16, 8, 7, 47, 4))
             .unwrap()
             .last_used_step = 1;
         world
-            .rungs
-            .get_mut(&(16, 8, 7, 78, 4))
+            .rung_stats_mut((16, 8, 7, 78, 4))
             .unwrap()
             .last_used_step = 5;
-        world.steps_since_refresh.clear();
+        world.clear_steps_since_refresh();
         for s in 11..(11 + SPLIT_REFRESH_INTERVAL_STEPS - 1) {
             assert_eq!(world.elect(&high_bids, s), 128);
         }
@@ -12521,8 +12706,7 @@ mod tests {
         // If P=47 is still backed off (age < 256) and P=78 is fresh (age < 64), the next 64-step
         // tick must NOT falsely probe active P=128 or fresh P=78.
         world
-            .rungs
-            .get_mut(&(16, 8, 7, 78, 4))
+            .rung_stats_mut((16, 8, 7, 78, 4))
             .unwrap()
             .last_used_step = tick_step + 40;
         for s in (tick_step + 1)..=(tick_step + SPLIT_REFRESH_INTERVAL_STEPS) {
@@ -13161,11 +13345,11 @@ mod tests {
             );
         }
         assert!(
-            (world.rungs[&rung_key].yield_scale() - 1.0).abs() < 1e-12,
+            (world.rung_stats(rung_key).yield_scale() - 1.0).abs() < 1e-12,
             "chained outcome must not consume midpoint yield prediction"
         );
         assert!(
-            world.last_elected_prediction.contains_key(&(64, 8, 7, lb)),
+            world.has_last_elected_prediction((64, 8, 7, lb)),
             "chained outcome must leave midpoint prediction intact"
         );
 
@@ -13187,7 +13371,7 @@ mod tests {
             );
         }
         assert!(
-            (world.rungs[&rung_key].yield_scale() - 1.0).abs() < 1e-12,
+            (world.rung_stats(rung_key).yield_scale() - 1.0).abs() < 1e-12,
             "mismatched wave_step must not consume stale yield prediction"
         );
 
@@ -13245,9 +13429,9 @@ mod tests {
             },
         );
         assert!(
-            world.rungs[&rung_key_128].yield_scale() < 0.90,
+            world.rung_stats(rung_key_128).yield_scale() < 0.90,
             "exact wave_step match must survive interleaved chained outcomes and update yield calibration, got {}",
-            world.rungs[&rung_key_128].yield_scale()
+            world.rung_stats(rung_key_128).yield_scale()
         );
     }
 
@@ -13310,7 +13494,7 @@ mod tests {
         let high_future: [DpEpSplitMidpointBid; 4] =
             std::array::from_fn(|_| make_bid(500.0, 500.0));
         let d_low = world.elect(&low_future, step);
-        world.steps_since_refresh.clear();
+        world.clear_steps_since_refresh();
         let d_high = world.elect(&high_future, step + 1);
         assert_eq!(d_low, 78);
         assert_eq!(d_high, 78);
@@ -13405,7 +13589,7 @@ mod tests {
         }
         step += 1;
 
-        let stats_192 = world.rungs[&(32, 8, 7, 192, 4)];
+        let stats_192 = *world.rung_stats((32, 8, 7, 192, 4));
         // 80/20 blend: (105_140 + 4 * 102_910 + 2) / 5 = 103_356 us (well below 105_140 us).
         assert_eq!(stats_192.median_wall_us(), Some(103_356));
         // Immediately on the very next exploitation round, 192 wins:
@@ -13489,7 +13673,7 @@ mod tests {
             }
         }
         assert_eq!(
-            world.rungs[&(128, 8, 7, 768, 4)].refresh_backoff_shift,
+            world.rung_stats((128, 8, 7, 768, 4)).refresh_backoff_shift,
             SPLIT_MAX_REFRESH_BACKOFF_SHIFT
         );
         assert_eq!(SPLIT_MAX_REFRESH_BACKOFF_SHIFT, 2);
@@ -14902,16 +15086,16 @@ mod tests {
             assert_eq!(ctrl.pending_outcomes.len(), 2);
             // Wave 10 (floor=6) prunes non-chained wave 1, keeps chained wave (bit63 | 2).
             ctrl.record_outcome(0, mk_out(10));
-            assert!(!ctrl.pending_outcomes.contains_key(&1));
-            assert!(ctrl.pending_outcomes.contains_key(&((1u64 << 63) | 2)));
-            assert!(ctrl.pending_outcomes.contains_key(&10));
+            assert!(!ctrl.has_pending_outcome(1));
+            assert!(ctrl.has_pending_outcome((1u64 << 63) | 2));
+            assert!(ctrl.has_pending_outcome(10));
             // Complete wave 10 across all ranks (including duplicate rank-0 arrival ignored).
             ctrl.record_outcome(0, mk_out(10));
             for r in 1..world {
                 ctrl.record_outcome(r, mk_out(10));
             }
-            assert!(!ctrl.pending_outcomes.contains_key(&10));
-            assert!(ctrl.pending_outcomes.contains_key(&((1u64 << 63) | 2)));
+            assert!(!ctrl.has_pending_outcome(10));
+            assert!(ctrl.has_pending_outcome((1u64 << 63) | 2));
         }
 
         // 3. `SmallCopyBuf` inline-to-heap spill + retain parity.
@@ -15050,9 +15234,864 @@ mod tests {
             }
         }
         let out_ns = t_out.elapsed().as_secs_f64() * 1e9 / OUT_ITERS as f64;
-        let out_chk = ctrl.rungs.values().map(|s| s.total_attempts).sum::<u64>();
+        let out_chk = ctrl
+            .buckets
+            .values()
+            .flat_map(|b| b.rungs.iter())
+            .map(|(_, s)| s.total_attempts)
+            .sum::<u64>();
         println!(
             "BENCH_DP_EP_WAVE_AND_OUTCOME hetero_pair_ns={wave_ns:.1} record_4ranks_ns={out_ns:.1} chk=({wave_chk},{out_chk})"
+        );
+    }
+
+    /// Reference pre-change streaming `XxHash3_64::with_seed` fingerprinter for bit-exact
+    /// differential verification and A/B benchmarking.
+    fn ref_prefix_fingerprints_streaming(tokens: &[u32]) -> (Vec<(usize, u64)>, u64) {
+        let full_blocks = tokens.len() / ROUTER_PREFIX_BLOCK_TOKENS;
+        let rem = tokens.len() % ROUTER_PREFIX_BLOCK_TOKENS;
+        let mut out = Vec::with_capacity(full_blocks + usize::from(rem > 0));
+        let mut prev = 0u64;
+        let mut block_bytes = [0u8; ROUTER_PREFIX_BLOCK_TOKENS * 4];
+        for (idx, chunk) in tokens.chunks_exact(ROUTER_PREFIX_BLOCK_TOKENS).enumerate() {
+            for (dst, &tok) in block_bytes.chunks_exact_mut(4).zip(chunk) {
+                dst.copy_from_slice(&tok.to_le_bytes());
+            }
+            let len = (idx + 1) * ROUTER_PREFIX_BLOCK_TOKENS;
+            let mut h = XxHash3_64::with_seed(prev);
+            h.write(&(len as u64).to_le_bytes());
+            h.write(&block_bytes);
+            prev = h.finish();
+            out.push((len, prev));
+        }
+        if rem > 0 {
+            let tail = &tokens[full_blocks * ROUTER_PREFIX_BLOCK_TOKENS..];
+            let mut h = XxHash3_64::with_seed(prev);
+            h.write(&(tokens.len() as u64).to_le_bytes());
+            let byte_len = rem * 4;
+            for (dst, &tok) in block_bytes[..byte_len].chunks_exact_mut(4).zip(tail) {
+                dst.copy_from_slice(&tok.to_le_bytes());
+            }
+            h.write(&block_bytes[..byte_len]);
+            let full_hash = h.finish();
+            out.push((tokens.len(), full_hash));
+            (out, full_hash)
+        } else if tokens.is_empty() {
+            let mut h = XxHash3_64::with_seed(0);
+            h.write(&0u64.to_le_bytes());
+            (out, h.finish())
+        } else {
+            (out, prev)
+        }
+    }
+
+    #[test]
+    fn prefix_fingerprints_oneshot_matches_streaming_xxh3_bit_for_bit() {
+        let mut scratch = Vec::new();
+        for &len in &[
+            0usize, 1, 2, 17, 63, 64, 65, 127, 128, 129, 255, 256, 513, 4096, 8197,
+        ] {
+            let tokens: Vec<u32> = (0..len)
+                .map(|i| ((i as u32).wrapping_mul(2654435761)) ^ 0x5a5a_1234)
+                .collect();
+            let (ref_fps, ref_full) = ref_prefix_fingerprints_streaming(&tokens);
+            let got_full = prefix_fingerprints_into(&tokens, &mut scratch);
+            assert_eq!(got_full, ref_full, "full hash mismatch at len={len}");
+            assert_eq!(scratch, ref_fps, "fingerprint vector mismatch at len={len}");
+
+            with_prefix_fingerprints(&tokens, |fps, full| {
+                assert_eq!(full, ref_full, "scratch full hash mismatch at len={len}");
+                assert_eq!(fps, ref_fps.as_slice(), "scratch slice mismatch at len={len}");
+            });
+        }
+        // Verify oversized scratch buffer shrinks back to the configured cap on drop.
+        let huge: Vec<u32> = vec![7u32; (ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP + 32) * 64];
+        with_prefix_fingerprints(&huge, |fps, _| {
+            assert_eq!(fps.len(), ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP + 32);
+        });
+        ROUTER_FINGERPRINTS_SCRATCH.with(|cell| {
+            let g = cell.borrow();
+            assert!(g.is_empty());
+            assert!(g.capacity() <= ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP);
+        });
+    }
+
+    #[test]
+    fn prefix_directory_compact_32b_slot_and_wide_world_parity() {
+        // Compact layout guard: 32 bytes (exact half cache line, down from 64 bytes).
+        assert_eq!(std::mem::size_of::<PrefixDirSlot>(), 32);
+
+        // Exercise protected-hit MRU head no-op, promotion/demotion, and wide_ranks overflow
+        // cleanup across `world_size = 4`, `64`, and `72` (> 64 ranks).
+        for &world_size in &[4usize, 64, 72] {
+            let mut dir = PrefixDirectory::new();
+            let cap = 8usize; // protected_cap = 6, probationary = 2
+            let keys: Vec<(usize, u64)> = (1..=12).map(|i| (i * 64, i as u64 * 17 + 3)).collect();
+
+            // First insert enters probationary.
+            dir.record_rank(world_size, &keys[..4], 0, cap);
+            assert_eq!(dir.len(), 4);
+            assert_eq!(dir.tier_len[DIR_TIER_PROBATIONARY as usize], 4);
+            assert_eq!(dir.tier_len[DIR_TIER_PROTECTED as usize], 0);
+            assert_eq!(dir.wide_ranks.is_empty(), world_size <= 64);
+
+            // Second touch promotes to protected; repeated touch of MRU head is a clean no-op
+            // that still updates the rank bitmask.
+            dir.record_rank(world_size, &keys[..4], world_size - 1, cap);
+            assert_eq!(dir.tier_len[DIR_TIER_PROTECTED as usize], 4);
+            let head_key = keys[3];
+            dir.record_rank(world_size, &[head_key], 1, cap);
+            let ranks = dir.get_ranks(&head_key).unwrap();
+            assert!(ranks.contains(0));
+            assert!(ranks.contains(1));
+            assert!(ranks.contains(world_size - 1));
+            assert_eq!(ranks.len(), 3);
+
+            // Record all ranks on a new entry and verify exact rank count == world_size.
+            dir.record_all_ranks(world_size, &[keys[4]], cap);
+            let all_ranks = dir.get_ranks(&keys[4]).unwrap();
+            assert_eq!(all_ranks.len(), world_size);
+            assert!(all_ranks.contains(0));
+            assert!(all_ranks.contains(world_size - 1));
+
+            // Flood beyond cap to force eviction + slot reuse; verify no stale wide_ranks leak.
+            dir.record_rank(world_size, &keys[5..], 2, cap);
+            assert!(dir.len() <= cap);
+            let reused_key = keys[11];
+            let reused_ranks = dir.get_ranks(&reused_key).unwrap();
+            assert!(reused_ranks.contains(2));
+            assert_eq!(reused_ranks.len(), 1);
+            assert!(!reused_ranks.contains(world_size - 1));
+            if world_size > 64 {
+                assert_eq!(dir.wide_ranks.len(), dir.len());
+            } else {
+                assert!(dir.wide_ranks.is_empty());
+            }
+        }
+    }
+
+    /// Reference pre-change `BTreeMap`-backed split controller for differential parity and
+    /// release A/B benchmarking.
+    struct ReferenceBTreeSplitController {
+        world_size: usize,
+        rungs: BTreeMap<(usize, usize, usize, usize, usize), SplitRungTiming>,
+        rates: BTreeMap<(usize, usize, usize, usize), SplitWorldRate>,
+        steps_since_refresh: BTreeMap<(usize, usize, usize, usize), u64>,
+        last_elected_prediction: BTreeMap<(usize, usize, usize, usize), (u64, usize, f64)>,
+        pending_outcomes: BTreeMap<u64, PendingSplitOutcome>,
+    }
+
+    impl ReferenceBTreeSplitController {
+        fn new(world_size: usize) -> Self {
+            Self {
+                world_size: world_size.max(1),
+                rungs: BTreeMap::new(),
+                rates: BTreeMap::new(),
+                steps_since_refresh: BTreeMap::new(),
+                last_elected_prediction: BTreeMap::new(),
+                pending_outcomes: BTreeMap::new(),
+            }
+        }
+
+        fn record_outcome(&mut self, rank: usize, outcome: DpEpSplitRankOutcome) {
+            if rank >= self.world_size || outcome.batch == 0 || outcome.packed == 0 {
+                return;
+            }
+            const CHAINED_TAG_BIT: u64 = 1u64 << 63;
+            let tag = outcome.wave_step & CHAINED_TAG_BIT;
+            let seq = outcome.wave_step & !CHAINED_TAG_BIT;
+            let floor = seq.saturating_sub(4);
+            if floor > 0 && self.pending_outcomes.range(tag..(tag | floor)).next().is_some() {
+                self.pending_outcomes.retain(|&step, _| {
+                    (step & CHAINED_TAG_BIT) != tag || (step & !CHAINED_TAG_BIT) >= floor
+                });
+            }
+            let world_size = self.world_size;
+            let entry = self
+                .pending_outcomes
+                .entry(outcome.wave_step)
+                .or_insert_with(|| PendingSplitOutcome {
+                    batch: outcome.batch,
+                    token_capacity: outcome.token_capacity,
+                    draft_tokens: outcome.draft_tokens,
+                    packed: outcome.packed,
+                    reported_ranks: ReportedRanks::new(world_size),
+                    count: 0,
+                    fleet_lanes: 0,
+                    fleet_emitted: 0,
+                    max_wall_us: 0,
+                    all_steady: true,
+                });
+            if entry.batch != outcome.batch
+                || entry.token_capacity != outcome.token_capacity
+                || entry.draft_tokens != outcome.draft_tokens
+                || entry.packed != outcome.packed
+            {
+                return;
+            }
+            if !entry.reported_ranks.mark(rank) {
+                return;
+            }
+            entry.count += 1;
+            entry.fleet_lanes = entry.fleet_lanes.saturating_add(outcome.submitted_lanes);
+            entry.fleet_emitted = entry.fleet_emitted.saturating_add(outcome.emitted_tokens);
+            entry.max_wall_us = entry.max_wall_us.max(outcome.wall_us);
+            entry.all_steady &= outcome.steady;
+            if entry.count == self.world_size {
+                let done = self.pending_outcomes.remove(&outcome.wave_step).unwrap();
+                self.commit_fleet_outcome(outcome.wave_step, done);
+            }
+        }
+
+        fn best_rung_rate(&self, b: usize, w: usize, d: usize, lb: usize) -> f64 {
+            let mut best = 0.0f64;
+            for (&(_, _, _, _, rlb), stats) in
+                self.rungs.range((b, w, d, 0, 0)..=(b, w, d, usize::MAX, usize::MAX))
+            {
+                if rlb == lb
+                    && stats.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
+                    && let Some(rate) = stats.realized_rate()
+                    && rate > best
+                {
+                    best = rate;
+                }
+            }
+            best
+        }
+
+        fn commit_fleet_outcome(&mut self, wave_step: u64, done: PendingSplitOutcome) {
+            let lb = spec_load_bucket(done.fleet_lanes, done.batch, self.world_size);
+            if lb == 0 || done.batch == 0 || done.packed == 0 {
+                return;
+            }
+            let bucket_key = (done.batch, done.token_capacity, done.draft_tokens, lb);
+            let pred_emitted = if (wave_step & (1u64 << 63)) != 0 {
+                None
+            } else {
+                self.last_elected_prediction
+                    .remove(&bucket_key)
+                    .filter(|&(step, p, _)| step == wave_step && p == done.packed)
+                    .map(|(_, _, pred)| pred)
+            };
+            let rung_key = (done.batch, done.token_capacity, done.draft_tokens, done.packed, lb);
+            let was_refresh_probe;
+            let check_backoff;
+            {
+                let stats = self.rungs.entry(rung_key).or_default();
+                stats.total_attempts = stats.total_attempts.saturating_add(1);
+                was_refresh_probe = stats.pending_refresh_probe;
+                stats.pending_refresh_probe = false;
+                if done.all_steady && done.max_wall_us > 0 {
+                    if was_refresh_probe {
+                        stats.refresh_wall(done.max_wall_us);
+                        stats.rate_tokens = done.fleet_emitted as f64;
+                        stats.rate_micros = done.max_wall_us as f64;
+                        if let Some(pred) = pred_emitted {
+                            stats.observe_yield_with_decay(
+                                done.fleet_emitted as f64,
+                                pred,
+                                SPLIT_REFRESH_YIELD_CAL_DECAY,
+                            );
+                        }
+                    } else {
+                        stats.push_wall(done.max_wall_us);
+                        stats.rate_tokens = stats.rate_tokens * 0.5 + done.fleet_emitted as f64;
+                        stats.rate_micros = stats.rate_micros * 0.5 + done.max_wall_us as f64;
+                        if let Some(pred) = pred_emitted {
+                            stats.observe_yield_with_decay(
+                                done.fleet_emitted as f64,
+                                pred,
+                                SPLIT_YIELD_CAL_DECAY,
+                            );
+                        }
+                    }
+                    self.rates
+                        .entry(bucket_key)
+                        .or_insert(SplitWorldRate {
+                            tokens: done.fleet_emitted as f64 * 4.0,
+                            micros: done.max_wall_us as f64 * 4.0,
+                        })
+                        .observe(done.fleet_emitted, done.max_wall_us);
+                    check_backoff = stats.steady_samples > SPLIT_COST_PROBE_SAMPLES as u64
+                        && (was_refresh_probe || stats.refresh_backoff_shift > 0);
+                } else {
+                    check_backoff = false;
+                }
+            }
+            if check_backoff {
+                let best_rate =
+                    self.best_rung_rate(done.batch, done.token_capacity, done.draft_tokens, lb);
+                if let Some(stats) = self.rungs.get_mut(&rung_key) {
+                    let dominated = best_rate > 0.0
+                        && stats
+                            .realized_rate()
+                            .is_some_and(|r| r < SPLIT_DOMINATED_RUNG_RATE_RATIO * best_rate);
+                    if !dominated {
+                        stats.refresh_backoff_shift = 0;
+                    } else if was_refresh_probe {
+                        stats.refresh_backoff_shift = stats
+                            .refresh_backoff_shift
+                            .saturating_add(1)
+                            .min(SPLIT_MAX_REFRESH_BACKOFF_SHIFT);
+                    }
+                }
+            }
+        }
+
+        fn estimated_total_us(
+            &self,
+            batch: usize,
+            token_capacity: usize,
+            draft_tokens: usize,
+            packed: usize,
+            load_bucket: usize,
+        ) -> f64 {
+            if let Some(med) = self
+                .rungs
+                .get(&(batch, token_capacity, draft_tokens, packed, load_bucket))
+                .and_then(SplitRungTiming::median_wall_us)
+            {
+                return med.max(1) as f64;
+            }
+            let mut count = 0usize;
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut last = (0usize, 0.0f64);
+            for (&(b, w, d, p, lb), stats) in &self.rungs {
+                if b == batch
+                    && w == token_capacity
+                    && d == draft_tokens
+                    && lb == load_bucket
+                    && let Some(med) = stats.median_wall_us()
+                {
+                    count += 1;
+                    sum_x += p as f64;
+                    sum_y += med as f64;
+                    last = (p, med as f64);
+                }
+            }
+            if count >= 2 {
+                let mx = sum_x / count as f64;
+                let my = sum_y / count as f64;
+                let mut num = 0.0f64;
+                let mut den = 0.0f64;
+                for (&(b, w, d, p, lb), stats) in &self.rungs {
+                    if b == batch
+                        && w == token_capacity
+                        && d == draft_tokens
+                        && lb == load_bucket
+                        && let Some(med) = stats.median_wall_us()
+                    {
+                        let dx = p as f64 - mx;
+                        num += dx * (med as f64 - my);
+                        den += dx * dx;
+                    }
+                }
+                if den > 1e-9 {
+                    let slope = (num / den).max(1.0);
+                    let intercept = my - slope * mx;
+                    return (intercept + slope * packed as f64).max(100.0);
+                }
+            }
+            if count == 1 && last.0 > 0 {
+                let scale = 0.6 + 0.4 * (packed as f64 / last.0 as f64);
+                return (last.1 * scale).max(100.0);
+            }
+            12_000.0 + 300.0 * packed as f64
+        }
+
+        fn lambda_for(
+            &self,
+            batch: usize,
+            token_capacity: usize,
+            draft_tokens: usize,
+            load_bucket: usize,
+            fleet_lanes: usize,
+        ) -> f64 {
+            if let Some(rate) = self
+                .rates
+                .get(&(batch, token_capacity, draft_tokens, load_bucket))
+            {
+                return rate.rate();
+            }
+            let approx_tok = (fleet_lanes.max(1) as f64) * 3.5;
+            let approx_us = 12_000.0 + 1_500.0 * (fleet_lanes.max(1) as f64);
+            approx_tok / approx_us
+        }
+
+        fn elect(&mut self, bids: &[DpEpSplitMidpointBid], step_key: u64) -> usize {
+            let Some(first) = bids.first() else {
+                return 1;
+            };
+            let (batch, token_capacity, draft_tokens, max_packed) = (
+                first.batch,
+                first.token_capacity,
+                first.draft_tokens,
+                first.max_packed,
+            );
+            if batch == 0
+                || max_packed == 0
+                || bids.iter().any(|b| {
+                    !b.eligible
+                        || b.batch != batch
+                        || b.token_capacity != token_capacity
+                        || b.draft_tokens != draft_tokens
+                        || b.max_packed != max_packed
+                })
+            {
+                return max_packed.max(1);
+            }
+            let mut shared_rungs: Option<(usize, [usize; MAX_DP_EP_SPLIT_RUNGS])> = None;
+            let mut fleet_lanes = 0usize;
+            let mut max_rank_lanes = 0usize;
+            let mut max_rank_ceiling = 0usize;
+            let mut min_packed = 0usize;
+            for b in bids {
+                if b.submitted_lanes == 0 {
+                    continue;
+                }
+                fleet_lanes = fleet_lanes.saturating_add(b.submitted_lanes);
+                max_rank_lanes = max_rank_lanes.max(b.submitted_lanes);
+                max_rank_ceiling = max_rank_ceiling.max(b.total_ceiling);
+                min_packed = min_packed.max(b.first_draft_floor);
+                if b.rung_count == 0 || b.rung_count > MAX_DP_EP_SPLIT_RUNGS {
+                    return max_packed;
+                }
+                match shared_rungs {
+                    None => shared_rungs = Some((b.rung_count, b.packeds)),
+                    Some((n, p)) if n == b.rung_count && p[..n] == b.packeds[..n] => {}
+                    Some(_) => return max_packed,
+                }
+            }
+            let Some((rung_count, packeds)) = shared_rungs else {
+                return max_packed;
+            };
+            if fleet_lanes == 0 || max_rank_lanes == 0 {
+                return max_packed;
+            }
+            let load_bucket = spec_load_bucket(fleet_lanes, batch, bids.len());
+            if load_bucket == 0 {
+                return max_packed;
+            }
+            let mut kept = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+            let mut kept_len = 0usize;
+            for (u, &p) in packeds.iter().enumerate().take(rung_count) {
+                if p < max_rank_lanes || p > max_packed {
+                    continue;
+                }
+                if p != max_packed && p < min_packed {
+                    continue;
+                }
+                if kept_len > 0 && packeds[kept[kept_len - 1]] >= max_rank_ceiling {
+                    break;
+                }
+                kept[kept_len] = u;
+                kept_len += 1;
+            }
+            if kept_len == 0 {
+                return max_packed;
+            }
+            let fleet_expected = |u: usize| -> f64 {
+                bids.iter()
+                    .filter(|b| b.submitted_lanes > 0)
+                    .map(|b| b.expected_at[u])
+                    .sum()
+            };
+            let finish = |this: &mut Self, u: usize, periodic_refresh: bool| -> usize {
+                let p = packeds[u];
+                let raw_expected = fleet_expected(u);
+                let entry = this
+                    .rungs
+                    .entry((batch, token_capacity, draft_tokens, p, load_bucket))
+                    .or_default();
+                entry.last_used_step = entry.last_used_step.max(step_key);
+                entry.pending_refresh_probe = periodic_refresh;
+                this.last_elected_prediction.insert(
+                    (batch, token_capacity, draft_tokens, load_bucket),
+                    (step_key, p, raw_expected),
+                );
+                p
+            };
+            if kept_len == 1 {
+                return finish(self, kept[0], false);
+            }
+            for &u in kept[..kept_len].iter().rev() {
+                let key = (batch, token_capacity, draft_tokens, packeds[u], load_bucket);
+                if self.rungs.get(&key).is_none_or(SplitRungTiming::needs_probe) {
+                    return finish(self, u, false);
+                }
+            }
+            let counter = self
+                .steps_since_refresh
+                .entry((batch, token_capacity, draft_tokens, load_bucket))
+                .or_insert(0);
+            *counter = counter.saturating_add(1);
+            if *counter >= SPLIT_REFRESH_INTERVAL_STEPS {
+                *counter = 0;
+                let mut best_rate = 0.0f64;
+                for &u in &kept[..kept_len] {
+                    if let Some(st) = self.rungs.get(&(
+                        batch,
+                        token_capacity,
+                        draft_tokens,
+                        packeds[u],
+                        load_bucket,
+                    )) && st.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
+                        && let Some(rate) = st.realized_rate()
+                        && rate > best_rate
+                    {
+                        best_rate = rate;
+                    }
+                }
+                let mut stalest_overall: Option<(usize, u64, usize, u8, u64)> = None;
+                let mut stalest_due: Option<(usize, u64, usize)> = None;
+                for &u in &kept[..kept_len] {
+                    let p = packeds[u];
+                    let key = (batch, token_capacity, draft_tokens, p, load_bucket);
+                    let (last, shift) = if let Some(st) = self.rungs.get_mut(&key) {
+                        let eff = st.effective_backoff_shift(best_rate);
+                        if eff == 0 && st.refresh_backoff_shift != 0 {
+                            st.refresh_backoff_shift = 0;
+                        }
+                        (st.last_used_step, eff)
+                    } else {
+                        (0, 0)
+                    };
+                    let age = step_key.saturating_sub(last);
+                    let interval = SPLIT_REFRESH_INTERVAL_STEPS << shift;
+                    if stalest_overall.is_none_or(|(_, bl, bp, _, _)| {
+                        (last, std::cmp::Reverse(p)) < (bl, std::cmp::Reverse(bp))
+                    }) {
+                        stalest_overall = Some((u, last, p, shift, age));
+                    }
+                    if age >= interval
+                        && stalest_due.is_none_or(|(_, bl, bp)| {
+                            (last, std::cmp::Reverse(p)) < (bl, std::cmp::Reverse(bp))
+                        })
+                    {
+                        stalest_due = Some((u, last, p));
+                    }
+                }
+                let probe_u = match stalest_overall {
+                    Some((u, _, _, 0, _)) => Some(u),
+                    Some((u, _, _, shift, age))
+                        if age >= (SPLIT_REFRESH_INTERVAL_STEPS << shift) =>
+                    {
+                        Some(u)
+                    }
+                    _ => stalest_due.map(|(u, _, _)| u),
+                };
+                if let Some(u) = probe_u {
+                    return finish(self, u, true);
+                }
+            }
+            let lambda =
+                self.lambda_for(batch, token_capacity, draft_tokens, load_bucket, fleet_lanes);
+            let mut rung_us = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
+            let mut yield_scales = [1.0f64; MAX_DP_EP_SPLIT_RUNGS];
+            for (k, &u) in kept.iter().enumerate().take(kept_len) {
+                rung_us[k] = self.estimated_total_us(
+                    batch,
+                    token_capacity,
+                    draft_tokens,
+                    packeds[u],
+                    load_bucket,
+                );
+                if let Some(stats) = self.rungs.get(&(
+                    batch,
+                    token_capacity,
+                    draft_tokens,
+                    packeds[u],
+                    load_bucket,
+                )) {
+                    yield_scales[k] = stats.yield_scale();
+                }
+            }
+            let mut chosen_k = 0usize;
+            for k in 0..kept_len {
+                chosen_k = k;
+                if k + 1 >= kept_len {
+                    break;
+                }
+                let u = kept[k];
+                let p_u = packeds[u];
+                if p_u >= max_rank_ceiling {
+                    break;
+                }
+                let t_u = rung_us[k];
+                let exp_u = fleet_expected(u);
+                let bias_u = exp_u * (yield_scales[k] - 1.0);
+                let mut upgrade = false;
+                for (v_idx, &v) in kept.iter().enumerate().take(kept_len).skip(k + 1) {
+                    let t_v = rung_us[v_idx];
+                    let idx = dp_ep_split_pair_index(u, v);
+                    let raw_delta: f64 = bids
+                        .iter()
+                        .filter(|b| b.submitted_lanes > 0)
+                        .map(|b| b.delta_e[idx])
+                        .sum();
+                    let bias_v = (exp_u + raw_delta) * (yield_scales[v_idx] - 1.0);
+                    let delta_e = (raw_delta + (bias_v - bias_u)).max(0.0);
+                    if delta_e - lambda * (t_v - t_u) > 0.0 {
+                        upgrade = true;
+                        break;
+                    }
+                }
+                if !upgrade {
+                    break;
+                }
+            }
+            finish(self, kept[chosen_k], false)
+        }
+    }
+
+    #[test]
+    fn split_world_controller_flat_bucket_matches_btreemap_reference_across_regimes() {
+        let mut opt = DpEpSplitWorldController::new(4);
+        let mut reference = ReferenceBTreeSplitController::new(4);
+        let packeds_6 = [64usize, 96, 128, 192, 256, 384];
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            rng = dp_ep_mix64(rng.wrapping_add(0x9e37_79b9_7f4a_7c15));
+            rng
+        };
+
+        for step in 1..=400u64 {
+            let batch = if step % 3 == 0 { 32 } else { 64 };
+            let lanes = if batch == 32 {
+                16 + (next_u64() as usize % 17)
+            } else {
+                32 + (next_u64() as usize % 33)
+            };
+            let max_p = if batch == 32 { 256 } else { 384 };
+            let rc = if batch == 32 { 5 } else { 6 };
+            let bids: [DpEpSplitMidpointBid; 4] = std::array::from_fn(|r| {
+                let mut b = DpEpSplitMidpointBid::idle(batch, 8, 7, max_p);
+                b.submitted_lanes = lanes;
+                b.total_ceiling = max_p;
+                b.first_draft_floor = 64;
+                b.rung_count = rc;
+                b.packeds[..rc].copy_from_slice(&packeds_6[..rc]);
+                let mut base = 30.0 + (r as f64) * 2.0;
+                for u in 0..rc {
+                    base += ((next_u64() % 20) as f64) * 0.75;
+                    b.expected_at[u] = base;
+                }
+                for u in 0..rc {
+                    for v in (u + 1)..rc {
+                        b.delta_e[dp_ep_split_pair_index(u, v)] =
+                            (b.expected_at[v] - b.expected_at[u]).max(0.0);
+                    }
+                }
+                b
+            });
+            let got = opt.elect(&bids, step);
+            let exp = reference.elect(&bids, step);
+            assert_eq!(got, exp, "elected rung diverged at step {step}");
+
+            let wall_us = 12_000 + (got as u64) * 140 + (next_u64() % 1_500);
+            let emitted = (got / 2) + (next_u64() as usize % 12);
+            // Deliver ranks out of order and periodically interleave a bit-63 chained wave.
+            let order = [(step as usize) % 4, (step as usize + 2) % 4, (step as usize + 1) % 4, (step as usize + 3) % 4];
+            for (idx, &r) in order.iter().enumerate() {
+                let out = DpEpSplitRankOutcome {
+                    wave_step: step,
+                    batch,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: got,
+                    submitted_lanes: lanes,
+                    emitted_tokens: emitted,
+                    wall_us,
+                    steady: step % 19 != 0,
+                };
+                opt.record_outcome(r, out);
+                reference.record_outcome(r, out);
+                if idx == 1 && step % 7 == 0 {
+                    for cr in 0..4 {
+                        let chained = DpEpSplitRankOutcome {
+                            wave_step: (1u64 << 63) | step,
+                            batch,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: max_p,
+                            submitted_lanes: lanes,
+                            emitted_tokens: max_p / 2,
+                            wall_us: 40_000,
+                            steady: true,
+                        };
+                        opt.record_outcome(cr, chained);
+                        reference.record_outcome(cr, chained);
+                    }
+                }
+            }
+        }
+        // Every rung's median wall time and yield scale must match bit-for-bit.
+        for (&(b, w, d, p, lb), ref_stats) in &reference.rungs {
+            let opt_stats = opt.rung_stats((b, w, d, p, lb));
+            assert_eq!(opt_stats.median_wall_us(), ref_stats.median_wall_us());
+            assert_eq!(
+                opt_stats.yield_scale().to_bits(),
+                ref_stats.yield_scale().to_bits()
+            );
+            assert_eq!(
+                opt_stats.refresh_backoff_shift,
+                ref_stats.refresh_backoff_shift
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "off-card CPU A/B microbenchmark; run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_dp_ep_oneshot_xxh3_and_flat_split_controller_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. 32,768-token prompt fingerprinting (512 blocks): streaming `XxHash3_64::with_seed`
+        //    vs zero-alloc `prefix_fingerprints_into` (`XxHash3_64::oneshot_with_seed` + scratch).
+        let prompt_32k: Vec<u32> = (0..32_768u32)
+            .map(|i| i.wrapping_mul(1_664_525).wrapping_add(1_013_904_223))
+            .collect();
+        const FP_ITERS: usize = 2_000;
+        let mut fp_base_ms = [0.0f64; 3];
+        let mut fp_opt_ms = [0.0f64; 3];
+        let mut fp_opt_chk = 0u64;
+        let mut scratch = Vec::new();
+        for run in 0..3 {
+            let mut bchk = 0u64;
+            let t0 = Instant::now();
+            for _ in 0..FP_ITERS {
+                let (fps, full) = ref_prefix_fingerprints_streaming(black_box(&prompt_32k));
+                bchk ^= full ^ (fps.len() as u64);
+            }
+            fp_base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut ochk = 0u64;
+            let t1 = Instant::now();
+            for _ in 0..FP_ITERS {
+                let full = prefix_fingerprints_into(black_box(&prompt_32k), &mut scratch);
+                ochk ^= full ^ (scratch.len() as u64);
+            }
+            fp_opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+            fp_opt_chk = ochk;
+            assert_eq!(fp_opt_chk, bchk);
+        }
+        fp_base_ms.sort_by(f64::total_cmp);
+        fp_opt_ms.sort_by(f64::total_cmp);
+
+        // 2. `DpEpSplitWorldController` 50,000-wave midpoint `elect` + 4-rank `record_outcome`
+        //    (8 candidate rungs across 2 load buckets): reference `BTreeMap` vs flat bucket table.
+        let packeds_8 = [64usize, 96, 128, 160, 192, 256, 320, 384];
+        let make_bids = |lanes: usize| -> [DpEpSplitMidpointBid; 4] {
+            std::array::from_fn(|r| {
+                let mut b = DpEpSplitMidpointBid::idle(64, 8, 7, 384);
+                b.submitted_lanes = lanes;
+                b.total_ceiling = 384;
+                b.first_draft_floor = 64;
+                b.rung_count = 8;
+                b.packeds[..8].copy_from_slice(&packeds_8);
+                for u in 0..8 {
+                    b.expected_at[u] = 40.0 + (u as f64) * 14.0 + (r as f64);
+                }
+                for u in 0..8 {
+                    for v in (u + 1)..8 {
+                        b.delta_e[dp_ep_split_pair_index(u, v)] = (v - u) as f64 * 14.0;
+                    }
+                }
+                b
+            })
+        };
+        let bids_full = make_bids(64);
+        let bids_half = make_bids(32);
+        const SPLIT_WAVES: u64 = 50_000;
+        let mut sp_base_ms = [0.0f64; 3];
+        let mut sp_opt_ms = [0.0f64; 3];
+        let mut sp_opt_chk = 0u64;
+        for run in 0..3 {
+            let mut rctrl = ReferenceBTreeSplitController::new(4);
+            let mut bchk = 0u64;
+            let t0 = Instant::now();
+            for step in 1..=SPLIT_WAVES {
+                let bids = if (step & 1) == 0 { &bids_full } else { &bids_half };
+                let lanes = bids[0].submitted_lanes;
+                let p = rctrl.elect(black_box(bids), step);
+                bchk = bchk.wrapping_add(p as u64);
+                for r in 0..4 {
+                    rctrl.record_outcome(
+                        r,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 64,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: p,
+                            submitted_lanes: lanes,
+                            emitted_tokens: p / 2,
+                            wall_us: 12_000 + (p as u64) * 120,
+                            steady: true,
+                        },
+                    );
+                }
+            }
+            sp_base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut octrl = DpEpSplitWorldController::new(4);
+            let mut ochk = 0u64;
+            let t1 = Instant::now();
+            for step in 1..=SPLIT_WAVES {
+                let bids = if (step & 1) == 0 { &bids_full } else { &bids_half };
+                let lanes = bids[0].submitted_lanes;
+                let p = octrl.elect(black_box(bids), step);
+                ochk = ochk.wrapping_add(p as u64);
+                for r in 0..4 {
+                    octrl.record_outcome(
+                        r,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 64,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: p,
+                            submitted_lanes: lanes,
+                            emitted_tokens: p / 2,
+                            wall_us: 12_000 + (p as u64) * 120,
+                            steady: true,
+                        },
+                    );
+                }
+            }
+            sp_opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+            sp_opt_chk = ochk;
+            assert_eq!(sp_opt_chk, bchk);
+        }
+        sp_base_ms.sort_by(f64::total_cmp);
+        sp_opt_ms.sort_by(f64::total_cmp);
+
+        println!(
+            "BENCH_DP_EP_FINGERPRINT_32K base_med_ms={:.2} ({:.2},{:.2},{:.2}) opt_med_ms={:.2} ({:.2},{:.2},{:.2}) speedup={:.2}x chk={}",
+            fp_base_ms[1],
+            fp_base_ms[0],
+            fp_base_ms[1],
+            fp_base_ms[2],
+            fp_opt_ms[1],
+            fp_opt_ms[0],
+            fp_opt_ms[1],
+            fp_opt_ms[2],
+            fp_base_ms[1] / fp_opt_ms[1],
+            fp_opt_chk
+        );
+        println!(
+            "BENCH_DP_EP_SPLIT_CTRL_50K base_med_ms={:.2} ({:.2},{:.2},{:.2}) opt_med_ms={:.2} ({:.2},{:.2},{:.2}) speedup={:.2}x chk={}",
+            sp_base_ms[1],
+            sp_base_ms[0],
+            sp_base_ms[1],
+            sp_base_ms[2],
+            sp_opt_ms[1],
+            sp_opt_ms[0],
+            sp_opt_ms[1],
+            sp_opt_ms[2],
+            sp_base_ms[1] / sp_opt_ms[1],
+            sp_opt_chk
         );
     }
 }
