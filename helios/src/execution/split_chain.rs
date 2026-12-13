@@ -453,9 +453,10 @@ impl DpEpSplitChain {
         }
     }
 
-    /// Clears settled Wide tracking and transient resolved-wave state across
-    /// `ReturnToNarrow -> TransitionToWide` transitions so stale Wide entries and wave caches do
-    /// not persist across idle Narrow regimes. Lifetime counters (`midpoint_waves`,
+    /// Clears settled Wide tracking and resets transient wave-resolution cache fields across
+    /// `ReturnToNarrow -> TransitionToWide` transitions so stale Wide stability entries do not
+    /// persist across idle Narrow regimes (`wide_wave_seq` itself is monotonic, so clearing
+    /// `resolved_*` is hygiene rather than a rewind guard). Lifetime counters (`midpoint_waves`,
     /// `chained_waves`, `masked_deferred_waves`, `disagreement_fallbacks`) remain monotonic.
     pub(crate) fn clear_settled(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
