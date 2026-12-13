@@ -12,7 +12,231 @@
 
 use crate::Key;
 use flare_selene::shared::Tier;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::RandomState};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::OnceLock;
+
+/// Per-process random seed for [`PoolBuildHasher`], preventing cross-session
+/// hash-flooding while avoiding SipHash overhead on fixed-width BLAKE2b digests
+/// and `SourceId`/`(Key, Tier)` lookups.
+fn process_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        let mut hasher = RandomState::new().build_hasher();
+        0x9E37_79B9_7F4A_7C15u64.hash(&mut hasher);
+        hasher.finish() | 1
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PoolBuildHasher {
+    seed: u64,
+}
+
+impl Default for PoolBuildHasher {
+    fn default() -> Self {
+        Self {
+            seed: process_hash_seed(),
+        }
+    }
+}
+
+impl BuildHasher for PoolBuildHasher {
+    type Hasher = PoolHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        PoolHasher { state: self.seed }
+    }
+}
+
+pub(super) struct PoolHasher {
+    state: u64,
+}
+
+impl PoolHasher {
+    #[inline(always)]
+    fn mix_u64(&mut self, word: u64) {
+        let mut z = self.state ^ word;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        self.state = z ^ (z >> 31);
+    }
+}
+
+impl Hasher for PoolHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline(always)]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            self.mix_u64(word);
+            bytes = &bytes[8..];
+        }
+        if !bytes.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..bytes.len()].copy_from_slice(bytes);
+            self.mix_u64(u64::from_le_bytes(tail));
+            self.mix_u64(bytes.len() as u64);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.mix_u64(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix_u64(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix_u64(i);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix_u64(i as u64);
+    }
+}
+
+pub(super) type PoolMap<K, V> = HashMap<K, V, PoolBuildHasher>;
+pub(super) type PoolSet<K> = HashSet<K, PoolBuildHasher>;
+pub(super) type SourceEntries = PoolMap<(Key, Tier), Entry>;
+
+/// Promote sorted-vector bucket storage to `BTreeSet` above this size so high-fanout
+/// root buckets keep `O(log N)` insert/remove while typical 1..32-entry buckets avoid
+/// heap B-tree node allocations and pointer chasing.
+const SMALL_BUCKET_PROMOTE: usize = 32;
+/// Hysteresis threshold for demoting a `Large` bucket back to contiguous sorted `Small`.
+const LARGE_BUCKET_DEMOTE: usize = 16;
+
+enum BucketEntries {
+    One(EntryRef),
+    Small(Vec<EntryRef>),
+    Large(BTreeSet<EntryRef>),
+}
+
+impl BucketEntries {
+    #[inline]
+    fn single(item: EntryRef) -> Self {
+        Self::One(item)
+    }
+
+    fn insert(&mut self, item: EntryRef) {
+        match self {
+            Self::One(existing) => {
+                if *existing == item {
+                    return;
+                }
+                let mut vec = Vec::with_capacity(4);
+                if item < *existing {
+                    vec.push(item);
+                    vec.push(*existing);
+                } else {
+                    vec.push(*existing);
+                    vec.push(item);
+                }
+                *self = Self::Small(vec);
+            }
+            Self::Small(vec) => {
+                if let Err(pos) = vec.binary_search(&item) {
+                    vec.insert(pos, item);
+                    if vec.len() > SMALL_BUCKET_PROMOTE {
+                        let set: BTreeSet<EntryRef> = vec.drain(..).collect();
+                        *self = Self::Large(set);
+                    }
+                }
+            }
+            Self::Large(set) => {
+                set.insert(item);
+            }
+        }
+    }
+
+    /// Removes `item` and returns `true` when the bucket becomes empty and should
+    /// be dropped from `ScopeIndex::buckets`.
+    fn remove_is_empty(&mut self, item: &EntryRef) -> bool {
+        match self {
+            Self::One(existing) => existing == item,
+            Self::Small(vec) => {
+                if let Ok(pos) = vec.binary_search(item) {
+                    vec.remove(pos);
+                    if vec.len() == 1 {
+                        *self = Self::One(vec[0]);
+                    } else if vec.is_empty() {
+                        return true;
+                    }
+                }
+                false
+            }
+            Self::Large(set) => {
+                set.remove(item);
+                if set.is_empty() {
+                    return true;
+                }
+                if set.len() <= LARGE_BUCKET_DEMOTE {
+                    let vec: Vec<EntryRef> = set.iter().copied().collect();
+                    *self = if vec.len() == 1 {
+                        Self::One(vec[0])
+                    } else {
+                        Self::Small(vec)
+                    };
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> BucketIter<'_> {
+        match self {
+            Self::One(item) => BucketIter::One(Some(*item)),
+            Self::Small(vec) => BucketIter::Small(vec.iter()),
+            Self::Large(set) => BucketIter::Large(set.iter()),
+        }
+    }
+}
+
+enum BucketIter<'a> {
+    Empty,
+    One(Option<EntryRef>),
+    Small(std::slice::Iter<'a, EntryRef>),
+    Large(std::collections::btree_set::Iter<'a, EntryRef>),
+}
+
+impl Iterator for BucketIter<'_> {
+    type Item = EntryRef;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(item) => item.take(),
+            Self::Small(iter) => iter.next().copied(),
+            Self::Large(iter) => iter.next().copied(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(item) => {
+                let n = usize::from(item.is_some());
+                (n, Some(n))
+            }
+            Self::Small(iter) => iter.size_hint(),
+            Self::Large(iter) => iter.size_hint(),
+        }
+    }
+}
 
 pub type InstanceId = [u8; 16];
 pub type Bucket = [u8; 16];
@@ -43,8 +267,8 @@ pub type EntryRef = (SourceId, Key, Tier);
 
 #[derive(Default)]
 pub struct ScopeIndex {
-    sources: HashMap<SourceId, HashMap<(Key, Tier), Entry>>,
-    buckets: HashMap<Bucket, BTreeSet<EntryRef>>,
+    sources: PoolMap<SourceId, SourceEntries>,
+    buckets: PoolMap<Bucket, BucketEntries>,
     entries: usize,
 }
 
@@ -57,6 +281,10 @@ impl ScopeIndex {
         self.sources.get(&source).map_or(0, HashMap::len)
     }
 
+    pub(super) fn source_entries(&self, source: SourceId) -> Option<&SourceEntries> {
+        self.sources.get(&source)
+    }
+
     pub fn get(&self, source: SourceId, key: Key, tier: Tier) -> Option<&Entry> {
         self.sources.get(&source)?.get(&(key, tier))
     }
@@ -65,23 +293,19 @@ impl ScopeIndex {
     pub fn upsert(&mut self, source: SourceId, entry: Entry) {
         let set = self.sources.entry(source).or_default();
         let slot = (entry.key, entry.tier);
-        if let Some(existing) = set.get(&slot) {
-            if existing.bucket != entry.bucket {
-                if let Some(bucket) = self.buckets.get_mut(&existing.bucket) {
-                    bucket.remove(&(source, slot.0, slot.1));
-                    if bucket.is_empty() {
-                        self.buckets.remove(&existing.bucket);
-                    }
-                }
+        let new_bucket = entry.bucket;
+        if let Some(existing) = set.get_mut(&slot) {
+            let old_bucket = existing.bucket;
+            *existing = entry;
+            if old_bucket == new_bucket {
+                return;
             }
+            Self::drop_bucket_key(&mut self.buckets, old_bucket, (source, slot.0, slot.1));
         } else {
+            set.insert(slot, entry);
             self.entries += 1;
         }
-        self.buckets
-            .entry(entry.bucket)
-            .or_default()
-            .insert((source, slot.0, slot.1));
-        set.insert(slot, entry);
+        Self::insert_bucket_key(&mut self.buckets, new_bucket, (source, slot.0, slot.1));
     }
 
     /// Remove one content key and tier.
@@ -95,7 +319,11 @@ impl ScopeIndex {
         if set.is_empty() {
             self.sources.remove(&source);
         }
-        self.drop_bucket(source, &removed);
+        Self::drop_bucket_key(
+            &mut self.buckets,
+            removed.bucket,
+            (source, removed.key, removed.tier),
+        );
         self.entries -= 1;
         true
     }
@@ -106,7 +334,11 @@ impl ScopeIndex {
             return 0;
         };
         for entry in set.values() {
-            self.drop_bucket(source, entry);
+            Self::drop_bucket_key(
+                &mut self.buckets,
+                entry.bucket,
+                (source, entry.key, entry.tier),
+            );
         }
         self.entries -= set.len();
         set.len()
@@ -115,22 +347,50 @@ impl ScopeIndex {
     /// Replaces every entry of one source with `entries`, as one step.
     pub fn replace(&mut self, source: SourceId, entries: impl IntoIterator<Item = Entry>) {
         self.clear(source);
-        for entry in entries {
+        let iter = entries.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.sources.entry(source).or_insert_with(|| {
+                PoolMap::with_capacity_and_hasher(lower, PoolBuildHasher::default())
+            });
+        }
+        for entry in iter {
             self.upsert(source, entry);
         }
     }
 
-    /// The entries whose bucket is `bucket`, in a stable order.
+    /// The entries whose bucket is `bucket`, in a stable ascending `EntryRef` order.
     pub fn in_bucket(&self, bucket: &Bucket) -> impl Iterator<Item = EntryRef> + '_ {
-        self.buckets.get(bucket).into_iter().flatten().copied()
+        match self.buckets.get(bucket) {
+            Some(entries) => entries.iter(),
+            None => BucketIter::Empty,
+        }
     }
 
-    fn drop_bucket(&mut self, source: SourceId, entry: &Entry) {
-        if let Some(bucket) = self.buckets.get_mut(&entry.bucket) {
-            bucket.remove(&(source, entry.key, entry.tier));
-            if bucket.is_empty() {
-                self.buckets.remove(&entry.bucket);
+    #[inline]
+    fn insert_bucket_key(
+        buckets: &mut PoolMap<Bucket, BucketEntries>,
+        bucket: Bucket,
+        entry_ref: EntryRef,
+    ) {
+        match buckets.get_mut(&bucket) {
+            Some(existing) => existing.insert(entry_ref),
+            None => {
+                buckets.insert(bucket, BucketEntries::single(entry_ref));
             }
+        }
+    }
+
+    #[inline]
+    fn drop_bucket_key(
+        buckets: &mut PoolMap<Bucket, BucketEntries>,
+        bucket: Bucket,
+        entry_ref: EntryRef,
+    ) {
+        if let Some(existing) = buckets.get_mut(&bucket)
+            && existing.remove_is_empty(&entry_ref)
+        {
+            buckets.remove(&bucket);
         }
     }
 }
@@ -153,6 +413,96 @@ pub struct ChainWalk {
     pub pages: u64,
 }
 
+/// Borrowed chain-walk result populated into caller-owned scratch storage,
+/// avoiding per-hop `Entry` / `required_profiles` cloning and repeated
+/// `SourceId` lookups during candidate evaluation.
+pub(super) struct BorrowedChainSummary {
+    pub skip_pages: u32,
+    pub pages: u64,
+    /// True iff every node emitted into `out_nodes` was found in `Tier::Dram`
+    /// (relevant when `source == SourceId::Manager && endpoint.tier == Tier::Dram`).
+    pub all_dram: bool,
+}
+
+/// Core borrowed parent-chain walk shared by [`walk_chain`] and lookup candidate
+/// evaluation. Populates `out_nodes` in root-to-endpoint order.
+pub(super) fn walk_chain_borrowed<'a>(
+    source_map: Option<&'a SourceEntries>,
+    source: SourceId,
+    endpoint: &'a Entry,
+    page_tokens: u64,
+    start_page: u64,
+    max_nodes: usize,
+    out_nodes: &mut Vec<&'a Entry>,
+) -> Option<BorrowedChainSummary> {
+    out_nodes.clear();
+    if page_tokens == 0 || max_nodes == 0 {
+        return None;
+    }
+    let end_of = |key: Key| key.consumed_tokens / page_tokens;
+    out_nodes.push(endpoint);
+    let endpoint_end = end_of(endpoint.key);
+    let mut current: &'a Entry = endpoint;
+    let mut steps = 1usize;
+    let mut all_dram = endpoint.tier == Tier::Dram;
+    loop {
+        let end = end_of(current.key);
+        let first = end.checked_sub(u64::from(current.tail_pages))?;
+        if first <= start_page {
+            break;
+        }
+        let parent_key = current.parent?;
+        if parent_key.consumed_tokens == 0
+            || parent_key.consumed_tokens >= current.key.consumed_tokens
+            || steps >= max_nodes
+        {
+            return None;
+        }
+        let map = source_map?;
+        let (parent, parent_tier) = if let Some(p) = map.get(&(parent_key, endpoint.tier)) {
+            (p, endpoint.tier)
+        } else if source == SourceId::Manager {
+            let fallback_tier = if endpoint.tier == Tier::Dram {
+                Tier::Nvme
+            } else {
+                Tier::Dram
+            };
+            (map.get(&(parent_key, fallback_tier))?, fallback_tier)
+        } else {
+            return None;
+        };
+        // The parent must end exactly where this node starts.
+        if end_of(parent.key) != first || out_nodes.len() >= max_nodes {
+            return None;
+        }
+        steps += 1;
+        // A checkpoint that ends in the page its parent ended in holds no page of its
+        // own, and a record with no page and no row is not part of a claim.
+        if parent.tail_pages > 0 {
+            if parent_tier != Tier::Dram {
+                all_dram = false;
+            }
+            out_nodes.push(parent);
+        }
+        current = parent;
+    }
+    out_nodes.reverse();
+    let first_node_start = {
+        let node = out_nodes[0];
+        end_of(node.key).checked_sub(u64::from(node.tail_pages))?
+    };
+    // The physical start cannot precede the chain's own beginning.
+    let start = start_page.max(first_node_start);
+    if start > endpoint_end {
+        return None;
+    }
+    Some(BorrowedChainSummary {
+        skip_pages: u32::try_from(start - first_node_start).ok()?,
+        pages: endpoint_end - start,
+        all_dram,
+    })
+}
+
 /// Walks parents from `endpoint` (an entry of `source` at `tier`) back to the
 /// node containing page `start_page`. Returns `None` when the chain has a hole,
 /// is inconsistent, or exceeds `max_nodes`.
@@ -168,77 +518,30 @@ pub fn walk_chain(
     start_page: u64,
     max_nodes: usize,
 ) -> Option<ChainWalk> {
-    if page_tokens == 0 || max_nodes == 0 {
-        return None;
-    }
-    let end_of = |key: Key| key.consumed_tokens / page_tokens;
-    let mut nodes = vec![ChainStep {
-        packed: endpoint.packed,
-        required_profiles: endpoint.required_profiles.clone(),
-        key: endpoint.key,
-        tail_pages: endpoint.tail_pages,
-        row: endpoint.row,
-    }];
-    let endpoint_end = end_of(endpoint.key);
-    let mut current = endpoint.clone();
-    let mut steps = 1usize;
-    loop {
-        let end = end_of(current.key);
-        let first = end.checked_sub(u64::from(current.tail_pages))?;
-        if first <= start_page {
-            break;
-        }
-        let parent_key = current.parent?;
-        if parent_key.consumed_tokens == 0
-            || parent_key.consumed_tokens >= current.key.consumed_tokens
-            || steps >= max_nodes
-        {
-            return None;
-        }
-        let parent = index.get(source, parent_key, endpoint.tier).or_else(|| {
-            // The manager reads a chain record by record from its own memory or disk.
-            if source != SourceId::Manager {
-                return None;
-            }
-            let tier = if endpoint.tier == Tier::Dram {
-                Tier::Nvme
-            } else {
-                Tier::Dram
-            };
-            index.get(source, parent_key, tier)
-        })?;
-        // The parent must end exactly where this node starts.
-        if end_of(parent.key) != first || nodes.len() >= max_nodes {
-            return None;
-        }
-        steps += 1;
-        // A checkpoint that ends in the page its parent ended in holds no page of its
-        // own, and a record with no page and no row is not part of a claim.
-        if parent.tail_pages > 0 {
-            nodes.push(ChainStep {
-                packed: parent.packed,
-                required_profiles: parent.required_profiles.clone(),
-                key: parent.key,
-                tail_pages: parent.tail_pages,
-                row: parent.row,
-            });
-        }
-        current = parent.clone();
-    }
-    nodes.reverse();
-    let first_node_start = {
-        let node = &nodes[0];
-        end_of(node.key).checked_sub(u64::from(node.tail_pages))?
-    };
-    // The physical start cannot precede the chain's own beginning.
-    let start = start_page.max(first_node_start);
-    if start > endpoint_end {
-        return None;
-    }
+    let mut borrowed = Vec::with_capacity(8);
+    let summary = walk_chain_borrowed(
+        index.source_entries(source),
+        source,
+        endpoint,
+        page_tokens,
+        start_page,
+        max_nodes,
+        &mut borrowed,
+    )?;
+    let nodes = borrowed
+        .into_iter()
+        .map(|node| ChainStep {
+            packed: node.packed,
+            required_profiles: node.required_profiles.clone(),
+            key: node.key,
+            tail_pages: node.tail_pages,
+            row: node.row,
+        })
+        .collect();
     Some(ChainWalk {
         nodes,
-        skip_pages: u32::try_from(start - first_node_start).ok()?,
-        pages: endpoint_end - start,
+        skip_pages: summary.skip_pages,
+        pages: summary.pages,
     })
 }
 
@@ -425,5 +728,269 @@ mod tests {
         index.upsert(SOURCE, tip.clone());
         assert!(walk_chain(&index, SOURCE, &tip, 64, 0, 3).is_none());
         assert!(walk_chain(&index, SOURCE, &tip, 64, 0, 4).is_some());
+    }
+
+    #[test]
+    fn pool_hasher_preserves_prior_state_for_composite_keys_and_tail_lengths() {
+        let builder = PoolBuildHasher::default();
+        let digest = [0x42u8; 16];
+        let mut seen = BTreeSet::new();
+        for prefix in 0..64u64 {
+            let mut h = builder.build_hasher();
+            (prefix, digest).hash(&mut h);
+            seen.insert(h.finish());
+        }
+        assert_eq!(
+            seen.len(),
+            64,
+            "composite keys with identical trailing digest must yield 64 distinct hashes"
+        );
+
+        let mut tail_hashes = BTreeSet::new();
+        for len in 1..=7usize {
+            let mut h = builder.build_hasher();
+            h.write(&vec![0u8; len]);
+            tail_hashes.insert(h.finish());
+        }
+        assert_eq!(
+            tail_hashes.len(),
+            7,
+            "zero-byte slices of distinct short lengths must yield distinct hashes"
+        );
+    }
+
+    #[test]
+    fn bucket_entries_transitions_one_small_large_and_demote_preserve_strict_order() {
+        let mut bucket = BucketEntries::single((SOURCE, key(64, 0), Tier::Dram));
+        let mut ref_set = BTreeSet::new();
+        ref_set.insert((SOURCE, key(64, 0), Tier::Dram));
+
+        // Grow past SMALL_BUCKET_PROMOTE (32) into Large.
+        for i in 1..=48u64 {
+            let item = (
+                SOURCE,
+                key(64 * (i + 1), (i as u8).wrapping_mul(37)),
+                Tier::Dram,
+            );
+            bucket.insert(item);
+            ref_set.insert(item);
+            let got: Vec<EntryRef> = bucket.iter().collect();
+            let want: Vec<EntryRef> = ref_set.iter().copied().collect();
+            assert_eq!(got, want, "order mismatch after insert {i}");
+        }
+        assert!(matches!(bucket, BucketEntries::Large(_)));
+
+        // Duplicate insert in Large is a no-op.
+        let dup = *ref_set.iter().next().unwrap();
+        bucket.insert(dup);
+        assert_eq!(bucket.iter().count(), ref_set.len());
+
+        // Shrink past LARGE_BUCKET_DEMOTE (16) back into Small, then One, then empty.
+        let items: Vec<EntryRef> = ref_set.iter().copied().collect();
+        for (idx, item) in items.iter().enumerate() {
+            let became_empty = bucket.remove_is_empty(item);
+            ref_set.remove(item);
+            assert_eq!(became_empty, ref_set.is_empty(), "empty mismatch at {idx}");
+            if !became_empty {
+                let got: Vec<EntryRef> = bucket.iter().collect();
+                let want: Vec<EntryRef> = ref_set.iter().copied().collect();
+                assert_eq!(got, want, "order mismatch after remove {idx}");
+                if ref_set.len() == LARGE_BUCKET_DEMOTE {
+                    assert!(matches!(bucket, BucketEntries::Small(_)));
+                }
+                if ref_set.len() == 1 {
+                    assert!(matches!(bucket, BucketEntries::One(_)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scope_index_and_walk_chain_differential_parity_matches_reference() {
+        #[derive(Default)]
+        struct RefIndex {
+            sources: HashMap<SourceId, HashMap<(Key, Tier), Entry>>,
+            buckets: HashMap<Bucket, BTreeSet<EntryRef>>,
+            entries: usize,
+        }
+        impl RefIndex {
+            fn get(&self, source: SourceId, key: Key, tier: Tier) -> Option<&Entry> {
+                self.sources.get(&source)?.get(&(key, tier))
+            }
+            fn upsert(&mut self, source: SourceId, entry: Entry) {
+                let set = self.sources.entry(source).or_default();
+                let slot = (entry.key, entry.tier);
+                if let Some(existing) = set.get(&slot) {
+                    if existing.bucket != entry.bucket {
+                        if let Some(b) = self.buckets.get_mut(&existing.bucket) {
+                            b.remove(&(source, slot.0, slot.1));
+                            if b.is_empty() {
+                                self.buckets.remove(&existing.bucket);
+                            }
+                        }
+                    }
+                } else {
+                    self.entries += 1;
+                }
+                self.buckets
+                    .entry(entry.bucket)
+                    .or_default()
+                    .insert((source, slot.0, slot.1));
+                set.insert(slot, entry);
+            }
+            fn remove(&mut self, source: SourceId, key: Key, tier: Tier) -> bool {
+                let Some(set) = self.sources.get_mut(&source) else {
+                    return false;
+                };
+                let Some(removed) = set.remove(&(key, tier)) else {
+                    return false;
+                };
+                if set.is_empty() {
+                    self.sources.remove(&source);
+                }
+                if let Some(b) = self.buckets.get_mut(&removed.bucket) {
+                    b.remove(&(source, removed.key, removed.tier));
+                    if b.is_empty() {
+                        self.buckets.remove(&removed.bucket);
+                    }
+                }
+                self.entries -= 1;
+                true
+            }
+            fn clear(&mut self, source: SourceId) -> usize {
+                let Some(set) = self.sources.remove(&source) else {
+                    return 0;
+                };
+                for e in set.values() {
+                    if let Some(b) = self.buckets.get_mut(&e.bucket) {
+                        b.remove(&(source, e.key, e.tier));
+                        if b.is_empty() {
+                            self.buckets.remove(&e.bucket);
+                        }
+                    }
+                }
+                self.entries -= set.len();
+                set.len()
+            }
+            fn in_bucket(&self, bucket: &Bucket) -> Vec<EntryRef> {
+                self.buckets
+                    .get(bucket)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect()
+            }
+        }
+
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let sources = [
+            SourceId::Manager,
+            SourceId::Instance([1; 16]),
+            SourceId::Instance([2; 16]),
+            SourceId::Instance([3; 16]),
+        ];
+        let tiers = [Tier::Gpu, Tier::Dram, Tier::Nvme];
+        let buckets: Vec<Bucket> = (0..12u8).map(|b| [b; 16]).collect();
+
+        let mut opt = ScopeIndex::default();
+        let mut ref_idx = RefIndex::default();
+
+        for step in 0..1500usize {
+            let src = sources[(next() as usize) % sources.len()];
+            let tier = tiers[(next() as usize) % tiers.len()];
+            let op = (next() >> 8) % 10;
+            if op < 6 {
+                // Upsert into a chain of depth 1..=4.
+                let level = 1 + ((next() >> 16) as u64 % 4);
+                let tag = ((next() >> 24) as u8) % 8;
+                let k = key(level * 128, tag);
+                let parent = (level > 1).then(|| key((level - 1) * 128, tag));
+                let mut e = entry(
+                    k.consumed_tokens,
+                    tag,
+                    parent.map(|p| (p.consumed_tokens, tag)),
+                    2,
+                    tier,
+                );
+                e.bucket = buckets[(next() >> 32) as usize % buckets.len()];
+                e.bytes = step as u64;
+                opt.upsert(src, e.clone());
+                ref_idx.upsert(src, e);
+            } else if op < 8 {
+                let level = 1 + ((next() >> 16) as u64 % 4);
+                let tag = ((next() >> 24) as u8) % 8;
+                let k = key(level * 128, tag);
+                assert_eq!(opt.remove(src, k, tier), ref_idx.remove(src, k, tier));
+            } else if op == 8 {
+                assert_eq!(opt.clear(src), ref_idx.clear(src));
+            } else {
+                let batch_len = (next() >> 16) as usize % 5;
+                let mut batch = Vec::with_capacity(batch_len);
+                for j in 0..batch_len {
+                    let parent = (j > 0).then(|| (128 * j as u64, (j - 1) as u8));
+                    let mut e = entry(128 * (j as u64 + 1), j as u8, parent, 2, tier);
+                    e.bucket = buckets[j % buckets.len()];
+                    batch.push(e);
+                }
+                opt.replace(src, batch.clone());
+                ref_idx.clear(src);
+                for e in batch {
+                    ref_idx.upsert(src, e);
+                }
+            }
+
+            assert_eq!(opt.len(), ref_idx.entries, "len mismatch at step {step}");
+            if step % 25 == 0 {
+                for &s in &sources {
+                    assert_eq!(
+                        opt.source_len(s),
+                        ref_idx.sources.get(&s).map_or(0, HashMap::len)
+                    );
+                }
+                for b in &buckets {
+                    let got: Vec<EntryRef> = opt.in_bucket(b).collect();
+                    let want = ref_idx.in_bucket(b);
+                    assert_eq!(got, want, "bucket {b:?} mismatch at step {step}");
+                    for (s, k, t) in got {
+                        let got_e = opt.get(s, k, t);
+                        let want_e = ref_idx.get(s, k, t);
+                        assert_eq!(got_e, want_e);
+                        if let Some(ep) = got_e {
+                            let w_opt = walk_chain(&opt, s, ep, 64, 0, 16);
+                            let mut scratch = Vec::new();
+                            let w_bor = walk_chain_borrowed(
+                                opt.source_entries(s),
+                                s,
+                                ep,
+                                64,
+                                0,
+                                16,
+                                &mut scratch,
+                            );
+                            assert_eq!(w_opt.is_some(), w_bor.is_some());
+                            if let (Some(w), Some(summary)) = (w_opt, w_bor) {
+                                assert_eq!(w.pages, summary.pages);
+                                assert_eq!(w.skip_pages, summary.skip_pages);
+                                assert_eq!(w.nodes.len(), scratch.len());
+                                if s == SourceId::Manager && ep.tier == Tier::Dram {
+                                    let expected_all_dram = w
+                                        .nodes
+                                        .iter()
+                                        .all(|n| opt.get(s, n.key, Tier::Dram).is_some());
+                                    assert_eq!(summary.all_dram, expected_all_dram);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
