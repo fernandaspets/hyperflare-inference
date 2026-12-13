@@ -12,13 +12,28 @@ use std::hash::{BuildHasher, Hasher};
 
 const MAX_COMPACTED_ANCESTORS_PER_NODE: usize = 256;
 
-/// Zero-`unsafe` SplitMix64 hasher for internal `CheckpointId` maps and sets.
-#[derive(Default)]
+/// Zero-`unsafe`, per-process seeded SplitMix64 hasher for internal `CheckpointId` maps and sets.
 struct FastCheckpointHasher {
     state: u64,
 }
 
 impl FastCheckpointHasher {
+    #[inline]
+    fn process_seed() -> u64 {
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *SEED.get_or_init(|| {
+            use std::collections::hash_map::RandomState;
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        })
+    }
+
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
     #[inline]
     fn mix64(mut x: u64) -> u64 {
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -60,15 +75,26 @@ impl Hasher for FastCheckpointHasher {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug)]
-struct FastCheckpointBuildHasher;
+#[derive(Clone, Copy, Debug)]
+struct FastCheckpointBuildHasher {
+    seed: u64,
+}
+
+impl Default for FastCheckpointBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            seed: FastCheckpointHasher::process_seed(),
+        }
+    }
+}
 
 impl BuildHasher for FastCheckpointBuildHasher {
     type Hasher = FastCheckpointHasher;
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        FastCheckpointHasher::default()
+        FastCheckpointHasher::new(self.seed)
     }
 }
 
@@ -213,6 +239,13 @@ impl RequestScheduler {
                         .is_ok_and(|node| node.ready() && node.child_count() > 1)
                     {
                         self.record_publication(id);
+                        // Invariant (#349 rev=8776 Note 6): `record_publication` may
+                        // `retain` out IDs that are no longer live in `self.cache`, so
+                        // `queued_publications` can remain a superset of live IDs in
+                        // `self.publications`. That superset is strictly equivalent here:
+                        // any ID absent from `self.cache` is already rejected by
+                        // `publication_parent_is` (and by `publication()`), so skipping it
+                        // via `queued.contains(&child)` can never drop a live publication.
                         if let Some(queued) = queued_publications.as_mut() {
                             queued.insert(id);
                         }
@@ -221,7 +254,7 @@ impl RequestScheduler {
                         let queued = queued_publications.get_or_insert_with(|| {
                             let mut set = FastCheckpointSet::with_capacity_and_hasher(
                                 self.publications.len(),
-                                FastCheckpointBuildHasher,
+                                FastCheckpointBuildHasher::default(),
                             );
                             set.extend(self.publications.iter().copied());
                             set
