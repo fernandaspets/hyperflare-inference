@@ -50,8 +50,14 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Zero-`unsafe` state-folding SplitMix64 hasher for private `PrefixKey` and
-/// `u64` page-bucket maps inside `selene::memory`.
+/// Zero-`unsafe` fixed-seed SplitMix64 state-folding hasher for private
+/// `PrefixKey` and `u64` page-bucket maps inside `selene::memory`.
+///
+/// Security precondition: this unkeyed hasher gives up SipHash collision-flooding
+/// resistance and is sound only while `PrefixKey.digest` remains a 16-byte
+/// BLAKE2b output derived from internal token histories (no peer can steer
+/// digests into colliding hash buckets) and `u64` page buckets remain internal
+/// pool coordinates.
 #[derive(Default)]
 struct FastKeyHasher(u64);
 
@@ -224,7 +230,8 @@ impl PersistedPoolIndex {
     }
 
     #[inline]
-    fn keys_on_page(&self, page: u64) -> &[PrefixKey] {
+    fn keys_on_same_page(&self, consumed_tokens: u64) -> &[PrefixKey] {
+        let page = consumed_tokens / self.page_tokens;
         self.by_page
             .get(&page)
             .map_or(&[], PageKeyBucket::as_slice)
@@ -237,19 +244,55 @@ impl PersistedPoolIndex {
 
     #[cfg(any(debug_assertions, test))]
     fn assert_page_index_consistent(&self) {
-        let indexed_total: usize = self.by_page.values().map(|b| b.as_slice().len()).sum();
+        let mut indexed_total = 0usize;
+        for (&page, bucket) in &self.by_page {
+            let slice = bucket.as_slice();
+            assert!(
+                !slice.is_empty(),
+                "persisted_in_pool page bucket {page} must not be empty"
+            );
+            indexed_total += slice.len();
+            if slice.len() <= 8 {
+                for (i, key) in slice.iter().enumerate() {
+                    assert_eq!(
+                        key.consumed_tokens / self.page_tokens,
+                        page,
+                        "persisted_in_pool key {key:?} indexed under wrong page {page}"
+                    );
+                    assert!(
+                        self.entries.contains_key(key),
+                        "persisted_in_pool bucket {page} holds phantom key {key:?}"
+                    );
+                    assert!(
+                        !slice[..i].contains(key),
+                        "persisted_in_pool bucket {page} holds duplicate key {key:?}"
+                    );
+                }
+            } else {
+                let mut seen =
+                    FastKeySet::with_capacity_and_hasher(slice.len(), BuildHasherDefault::default());
+                for key in slice {
+                    assert_eq!(
+                        key.consumed_tokens / self.page_tokens,
+                        page,
+                        "persisted_in_pool key {key:?} indexed under wrong page {page}"
+                    );
+                    assert!(
+                        self.entries.contains_key(key),
+                        "persisted_in_pool bucket {page} holds phantom key {key:?}"
+                    );
+                    assert!(
+                        seen.insert(*key),
+                        "persisted_in_pool bucket {page} holds duplicate key {key:?}"
+                    );
+                }
+            }
+        }
         assert_eq!(
             indexed_total,
             self.entries.len(),
             "persisted_in_pool page index drifted from entries"
         );
-        for key in self.entries.keys() {
-            let page = key.consumed_tokens / self.page_tokens;
-            assert!(
-                self.keys_on_page(page).contains(key),
-                "persisted_in_pool key {key:?} missing from page bucket {page}"
-            );
-        }
     }
 }
 
@@ -1882,14 +1925,13 @@ impl Core {
         }
     }
 
-    fn refresh_same_page_descendants(&mut self, key: &PrefixKey) {
+    fn refresh_same_page_descendants(&mut self, key: &PrefixKey) -> usize {
         if self.persisted_in_pool.is_empty() {
-            return;
+            return 0;
         }
-        let page = key.consumed_tokens / self.layout.page_tokens;
-        let bucket = self.persisted_in_pool.keys_on_page(page);
+        let bucket = self.persisted_in_pool.keys_on_same_page(key.consumed_tokens);
         if bucket.is_empty() {
-            return;
+            return 0;
         }
         let mut inline = [PrefixKey {
             consumed_tokens: 0,
@@ -1913,6 +1955,7 @@ impl Core {
         for descendant in &overflow {
             self.refresh_handover(descendant);
         }
+        inline_len + overflow.len()
     }
 
     fn promote_role(&mut self, key: &PrefixKey, role: crate::CaptureRole) {
@@ -9751,7 +9794,7 @@ mod tests {
             assert_eq!(idx.is_empty(), ref_map.is_empty());
             idx.assert_page_index_consistent();
             for page in 0..16u64 {
-                let mut got: Vec<PrefixKey> = idx.keys_on_page(page).to_vec();
+                let mut got: Vec<PrefixKey> = idx.keys_on_same_page(page * PT).to_vec();
                 got.sort_unstable_by_key(|x| (x.consumed_tokens, x.digest));
                 let mut want: Vec<PrefixKey> = ref_map
                     .keys()
@@ -9761,6 +9804,25 @@ mod tests {
                 want.sort_unstable_by_key(|x| (x.consumed_tokens, x.digest));
                 assert_eq!(got, want, "page bucket {page} diverged");
             }
+        }
+        // Zero `page_tokens` clamps to 1 uniformly on both insert and `keys_on_same_page`.
+        {
+            let mut clamped = PersistedPoolIndex::new(0);
+            let k = PrefixKey {
+                consumed_tokens: 7,
+                digest: [7u8; 16],
+            };
+            clamped.insert(
+                k,
+                PoolHandover {
+                    capture_role: crate::CaptureRole::Message,
+                    row: false,
+                    forked: false,
+                    descendant_row: false,
+                },
+            );
+            assert_eq!(clamped.keys_on_same_page(7), &[k]);
+            clamped.assert_page_index_consistent();
         }
 
         // 3. DeferredQueue differential parity vs Vec<(PrefixKey, Option<usize>, PublishedCheckpoint)>.
@@ -9823,10 +9885,22 @@ mod tests {
             assert_eq!(got_parents, want_parents);
         }
 
-        // 4. FinishingQueue deduplication, O(1) contains, and descending sort parity.
+        // 4. FinishingQueue deduplication, O(1) contains, exact key+digest parity
+        //    (including ties with equal `consumed_tokens` and distinct digests),
+        //    and post-`restore` contents parity against an independent Vec reference.
         let mut fq = FinishingQueue::default();
         let mut ref_fq: Vec<PrefixKey> = Vec::new();
-        for &k in keys.iter().take(24) {
+        let mut tied_keys: Vec<PrefixKey> = keys.iter().take(24).copied().collect();
+        // Inject explicit equal-`consumed_tokens` / distinct-digest keys to test tie preservation.
+        for tie_idx in 0..4u8 {
+            let mut digest = [0xA0u8; 16];
+            digest[0] = tie_idx;
+            tied_keys.push(PrefixKey {
+                consumed_tokens: keys[0].consumed_tokens,
+                digest,
+            });
+        }
+        for &k in &tied_keys {
             fq.push(k);
             fq.push(k); // duplicate push ignored
             if !ref_fq.contains(&k) {
@@ -9837,17 +9911,36 @@ mod tests {
         let taken = fq.take_sorted_desc();
         ref_fq.sort_unstable_by_key(|k| std::cmp::Reverse(k.consumed_tokens));
         assert_eq!(taken.len(), ref_fq.len());
-        for (a, b) in taken.iter().zip(&ref_fq) {
-            assert_eq!(a.consumed_tokens, b.consumed_tokens);
+        // Verify monotonically non-increasing `consumed_tokens` AND exact key+digest multiset parity.
+        for w in taken.windows(2) {
+            assert!(w[0].consumed_tokens >= w[1].consumed_tokens);
         }
-        assert!(!fq.contains(&keys[0]));
-        fq.restore(taken[..6].to_vec());
-        for k in &taken[..6] {
+        let mut taken_canon = taken.clone();
+        let mut ref_canon = ref_fq.clone();
+        taken_canon.sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
+        ref_canon.sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
+        assert_eq!(taken_canon, ref_canon, "FinishingQueue key+digest parity");
+        assert!(!fq.contains(&tied_keys[0]));
+
+        // Restore a prefix and verify both `contains` and subsequent `take_sorted_desc` match reference.
+        let restored = taken[..8].to_vec();
+        fq.restore(restored.clone());
+        for k in &restored {
             assert!(fq.contains(k));
         }
-        for k in &taken[6..] {
+        for k in &taken[8..] {
             assert!(!fq.contains(k));
         }
+        let mut taken_after_restore = fq.take_sorted_desc();
+        let mut restored_canon = restored;
+        taken_after_restore
+            .sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
+        restored_canon.sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
+        assert_eq!(
+            taken_after_restore, restored_canon,
+            "FinishingQueue post-restore key+digest parity"
+        );
+        assert!(fq.keys.is_empty() && fq.set.is_empty());
     }
 
     #[test]
@@ -9926,13 +10019,19 @@ mod tests {
         assert_eq!(core.persisted_in_pool.len(), SESSIONS * 2 + EXTRA_PERSISTED);
 
         let t_refresh = Instant::now();
+        let mut refreshed_keys = 0u64;
         for _ in 0..16 {
             for &pk in &parent_keys {
-                core.refresh_same_page_descendants(&pk);
+                refreshed_keys =
+                    refreshed_keys.saturating_add(core.refresh_same_page_descendants(&pk) as u64);
             }
         }
         let refresh_ms = t_refresh.elapsed().as_secs_f64() * 1e3;
-        let refresh_dropped = core.persisted_in_pool.len() as u64;
+        assert!(
+            refreshed_keys >= (SESSIONS as u64) * 16,
+            "scenario 1 must refresh real same-page descendants (got {refreshed_keys})"
+        );
+        let refresh_dropped = refreshed_keys ^ (core.persisted_in_pool.len() as u64);
 
         // Scenario 2: DeferredQueue scale — 256 in-flight parents, 1,024 deferred children,
         // 4,096 deferred_key/known probes, then full parent completion wakeup cascade.
