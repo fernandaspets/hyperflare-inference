@@ -120,6 +120,10 @@ pub(crate) struct HostSnapshotPlan {
     pub(crate) usable_kv_pages: u32,
     /// Target number of virtual host-DRAM snapshot slots per rank (`limits.snapshots`).
     pub(crate) target_host_rows: u32,
+    /// True when boot-time cache sizing allocated dedicated unaliased GPU transfer rows
+    /// (`snapshot_pages = [0..0; <= MAX_TRANSFER_ROWS]`) instead of VMM-aliased GPU snapshots.
+    /// In this mode no GPU VMM-aliased fallback exists, so host-snapshot activation is required.
+    dedicated_unaliased: bool,
     /// Maximum `Snapshot`/`Restore` graph `batch_capacity` permitted in the scheduler catalog.
     #[cfg(test)]
     pub(crate) max_scheduled_batch: usize,
@@ -164,39 +168,21 @@ pub(crate) struct PreparedHostTransfer<'a> {
     pub(crate) runs: &'a [RowTransferRun],
 }
 
-/// Sample Linux `/proc/meminfo` `MemAvailable` in bytes when available.
-#[cfg_attr(
-    not(any(feature = "runtime-core", feature = "server", test)),
-    allow(dead_code)
-)]
+/// Sample effective available host RAM in bytes on Linux, clamped to cgroup v1/v2 memory
+/// limits (accounting for reclaimable `inactive_file`) via `flare_selene`, matching
+/// `runtime_core::memory::available_host_ram_bytes()`.
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
 pub(crate) fn available_host_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        parse_meminfo_available_bytes(&text)
+        flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
+            .ok()
+            .map(|(free, _)| free)
     }
     #[cfg(not(target_os = "linux"))]
     {
         None
     }
-}
-
-#[cfg_attr(
-    not(any(
-        all(target_os = "linux", any(feature = "runtime-core", feature = "server")),
-        test
-    )),
-    allow(dead_code)
-)]
-fn parse_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
-    for line in meminfo.lines() {
-        let mut parts = line.split_whitespace();
-        if parts.next() == Some("MemAvailable:") {
-            let kib = parts.next()?.parse::<u64>().ok()?;
-            return kib.checked_mul(1024);
-        }
-    }
-    None
 }
 
 /// Parses the soft limit from the `Max locked memory` row of Linux `/proc/self/limits`.
@@ -275,6 +261,164 @@ pub(crate) fn row_exceeds_alias_threshold(row_bytes: u64, page_bytes: u64) -> bo
     page_bytes > 0 && row_bytes.div_ceil(page_bytes) >= u64::from(MIN_ALIAS_PAGES_TO_ACTIVATE)
 }
 
+/// Validates the contiguous 2D `uint8` `state_pool` layout shared between boot-time cache
+/// sizing (`runtime_core::memory`) and [`HostSnapshotPlan::plan`].
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) fn validate_state_pool_layout(
+    dtype: Dtype,
+    shape: &[u64],
+    strides: &[u64],
+    nbytes: Option<u64>,
+    expected_row_bytes: Option<u64>,
+) -> Option<usize> {
+    if dtype != Dtype::Uint8 || shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+        return None;
+    }
+    if strides != [shape[1], 1] {
+        return None;
+    }
+    if let Some(expected) = expected_row_bytes
+        && shape[1] != expected
+    {
+        return None;
+    }
+    if let Some(total_bytes) = nbytes
+        && shape[0].checked_mul(shape[1]) != Some(total_bytes)
+    {
+        return None;
+    }
+    usize::try_from(shape[1]).ok()
+}
+
+/// Returns true when a non-`Snapshot`/`Restore` graph binds `PrefixStateRow` or
+/// `SnapshotStateRow`, which violates the host-snapshot rewrite contract.
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) fn non_snapshot_graph_uses_state_row_source(
+    semantics: &crate::model::contract::GraphContract,
+) -> bool {
+    semantics.inputs.iter().any(|input| {
+        matches!(
+            input.source,
+            ValueSource::PrefixStateRow | ValueSource::SnapshotStateRow
+        )
+    })
+}
+
+/// Validates semantic inputs of a `Snapshot` or `Restore` graph and returns
+/// `(state_row_buffer_name, live_rows_buffer_name)`. Shared between boot-time planning
+/// (`runtime_core::memory`) and [`HostSnapshotPlan::plan`].
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) fn resolve_snapshot_graph_input_names(
+    semantics: &crate::model::contract::GraphContract,
+    kind: GraphKind,
+) -> Option<(&str, &str)> {
+    let (target_source, forbidden_source) = match kind {
+        GraphKind::Restore => (ValueSource::PrefixStateRow, ValueSource::SnapshotStateRow),
+        GraphKind::Snapshot => (ValueSource::SnapshotStateRow, ValueSource::PrefixStateRow),
+        _ => return None,
+    };
+    let mut state_row = None;
+    let mut live_rows = None;
+    for input in &semantics.inputs {
+        if input.source == forbidden_source {
+            return None;
+        }
+        if input.source == target_source {
+            if input.indexing != InputIndexing::SubmissionRow || input.value_offset != 0 {
+                return None;
+            }
+            if state_row.replace(input.buffer.as_str()).is_some() {
+                return None;
+            }
+        } else if input.source == ValueSource::LiveRows
+            && input.indexing == InputIndexing::Scalar
+            && input.value_offset == 0
+            && live_rows.is_none()
+        {
+            live_rows = Some(input.buffer.as_str());
+        }
+    }
+    Some((state_row?, live_rows?))
+}
+
+/// Validates `state_row` and `live_rows` buffer dtypes, shapes, and byte bindings for a
+/// `Snapshot` or `Restore` graph. Shared between `runtime_core::memory` and
+/// [`HostSnapshotPlan::plan`].
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) fn validate_snapshot_binding_geometry(
+    state_dtype: Dtype,
+    state_shape: &[u64],
+    state_binding_nbytes: u64,
+    live_dtype: Dtype,
+    live_shape: &[u64],
+    live_binding_nbytes: u64,
+    batch_capacity: u64,
+) -> Option<()> {
+    if !matches!(state_dtype, Dtype::Int32 | Dtype::Int64)
+        || !matches!(live_dtype, Dtype::Int32 | Dtype::Int64)
+    {
+        return None;
+    }
+    // Enforce unit-width per submission row on `state_row` and scalar 1-element `live_rows`
+    // so the rewriter's element stride matches the buffer contract exactly.
+    let state_width = match state_shape {
+        [rows] if *rows >= batch_capacity => 1,
+        [rows, width] if *rows >= batch_capacity => *width,
+        _ => return None,
+    };
+    let live_elements = live_shape
+        .iter()
+        .try_fold(1u64, |acc, &dim| acc.checked_mul(dim))?;
+    if state_width != 1 || live_elements != 1 {
+        return None;
+    }
+    let required_state_bytes = batch_capacity.checked_mul(state_dtype.size() as u64)?;
+    if state_binding_nbytes < required_state_bytes || live_binding_nbytes != live_dtype.size() as u64
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// Computes `(min_required_batch, desired_transfer_rows)` from the declared `Snapshot` and
+/// `Restore` batch capacities and available physical snapshot rows (`max_rows`).
+///
+/// Returns `None` if either graph family is empty or `desired_transfer < min_required_batch`.
+/// Shared between boot-time dedicated row planning (`runtime_core::memory`) and
+/// [`HostSnapshotPlan::plan`].
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) fn compute_transfer_row_bounds(
+    snapshot_batches: &[usize],
+    restore_batches: &[usize],
+    max_rows: usize,
+) -> Option<(usize, usize)> {
+    let min_snap = *snapshot_batches.iter().min()?;
+    let min_restore = *restore_batches.iter().min()?;
+    let max_snap = *snapshot_batches.iter().max()?;
+    let max_restore = *restore_batches.iter().max()?;
+    let min_required_batch = min_snap.max(min_restore).max(1);
+    let desired_transfer = max_snap
+        .max(max_restore)
+        .min(MAX_TRANSFER_ROWS)
+        .min(max_rows);
+    (desired_transfer >= min_required_batch).then_some((min_required_batch, desired_transfer))
+}
+
 /// Computes the target number of pinned host-DRAM snapshot rows per DP-EP rank from
 /// per-rank concurrency, row byte size, world size, and available host RAM.
 ///
@@ -309,6 +453,72 @@ pub(crate) fn host_snapshot_target_rows(
 }
 
 impl HostSnapshotPlan {
+    /// Returns true when this plan targets dedicated unaliased GPU transfer rows allocated by
+    /// boot-time cache sizing (no GPU VMM-aliased snapshot fallback exists).
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    pub(crate) fn is_dedicated_unaliased(&self) -> bool {
+        self.dedicated_unaliased
+    }
+
+    /// Returns true when `(config, manifest)` describes a DP-EP manifest published with
+    /// dedicated unaliased GPU transfer rows (`<= MAX_TRANSFER_ROWS`, zero KV aliases, wide
+    /// continuation rows) for which host-DRAM snapshot overflow is mandatory.
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    pub(crate) fn is_dedicated_unaliased_manifest(
+        config: &ModelConfig,
+        manifest: &ExecutionManifest,
+    ) -> bool {
+        if !config.parallelism.is_dp_ep() {
+            return false;
+        }
+        let Some(cache) = manifest.cache.as_ref() else {
+            return false;
+        };
+        let physical_snapshots = cache.snapshot_pages.len();
+        if physical_snapshots == 0 || physical_snapshots != config.limits.snapshots as usize {
+            return false;
+        }
+        let max_alias_pages = cache
+            .snapshot_pages
+            .iter()
+            .map(|r| r.end.saturating_sub(r.start))
+            .max()
+            .unwrap_or(0);
+        max_alias_pages == 0
+            && physical_snapshots <= MAX_TRANSFER_ROWS
+            && row_exceeds_alias_threshold(cache.row.unit_bytes, cache.page_bytes())
+    }
+
+    /// Plans host-DRAM state-snapshot overflow for DP-EP startup, failing closed with
+    /// [`ExecutionError::Capacity`] if the manifest was published with dedicated unaliased GPU
+    /// transfer rows (where no GPU VMM-aliased snapshot fallback exists) and planning fails.
+    ///
+    /// For VMM-aliased or non-dedicated manifests, returns `Ok(None)` so the rank cleanly uses
+    /// GPU-resident snapshots.
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    pub(crate) fn plan_required(
+        config: &ModelConfig,
+        manifest: &ExecutionManifest,
+        available_host_bytes: Option<u64>,
+    ) -> Result<Option<Self>> {
+        if let Some(plan) = Self::plan(config, manifest, available_host_bytes) {
+            return Ok(Some(plan));
+        }
+        if Self::is_dedicated_unaliased_manifest(config, manifest) {
+            let physical_snapshots = config.limits.snapshots;
+            return Err(Error::execution(
+                ExecutionError::Capacity,
+                format!(
+                    "DP-EP manifest allocated {physical_snapshots} dedicated unaliased snapshot \
+                     transfer rows (no GPU VMM-aliased snapshot fallback exists), but host-DRAM \
+                     snapshot overflow planning failed (available_host_bytes={available_host_bytes:?}); \
+                     refusing to silently degrade to {physical_snapshots} GPU snapshot slots"
+                ),
+            ));
+        }
+        Ok(None)
+    }
+
     /// Plans a per-rank host-DRAM state-snapshot overflow tier for a DP-EP manifest.
     ///
     /// Returns `None` (leaving the standard GPU VMM snapshot path active) whenever the
@@ -349,16 +559,24 @@ impl HostSnapshotPlan {
         }
 
         let state_pool = manifest.buffer("state_pool").ok()?;
-        if state_pool.dtype != Dtype::Uint8
-            || state_pool.shape.len() != 2
-            || state_pool.shape[0] == 0
-            || state_pool.shape[1] == 0
-            || state_pool.strides != [state_pool.shape[1], 1]
-            || state_pool.shape[0].checked_mul(state_pool.shape[1]) != Some(state_pool.nbytes)
-        {
-            return None;
-        }
-        let row_bytes = state_pool.shape[1];
+        let state_shape_u64: Vec<u64> = state_pool
+            .shape
+            .iter()
+            .map(|&d| u64::try_from(d).ok())
+            .collect::<Option<_>>()?;
+        let state_strides_u64: Vec<u64> = state_pool
+            .strides
+            .iter()
+            .map(|&s| u64::try_from(s).ok())
+            .collect::<Option<_>>()?;
+        let state_nbytes_u64 = u64::try_from(state_pool.nbytes).ok()?;
+        let row_bytes = validate_state_pool_layout(
+            state_pool.dtype,
+            &state_shape_u64,
+            &state_strides_u64,
+            Some(state_nbytes_u64),
+            None,
+        )?;
         let physical_rows = u32::try_from(state_pool.shape[0]).ok()?;
         let physical_snapshots_u32 = u32::try_from(physical_snapshots).ok()?;
         let execution_rows = physical_rows.checked_sub(physical_snapshots_u32)?;
@@ -405,12 +623,7 @@ impl HostSnapshotPlan {
         for (graph_index, graph) in manifest.graphs.iter().enumerate() {
             if !matches!(graph.kind, GraphKind::Snapshot | GraphKind::Restore) {
                 let semantics = config.contract.graph(&graph.name).ok()?;
-                if semantics.inputs.iter().any(|input| {
-                    matches!(
-                        input.source,
-                        ValueSource::PrefixStateRow | ValueSource::SnapshotStateRow
-                    )
-                }) {
+                if non_snapshot_graph_uses_state_row_source(semantics) {
                     return None;
                 }
                 continue;
@@ -423,18 +636,8 @@ impl HostSnapshotPlan {
             }
             bindings.insert(graph_index, resolved);
         }
-        let min_snap = *snapshot_batches.iter().min()?;
-        let min_restore = *restore_batches.iter().min()?;
-        let max_snap = *snapshot_batches.iter().max()?;
-        let max_restore = *restore_batches.iter().max()?;
-        let min_required_batch = min_snap.max(min_restore).max(1);
-        let desired_transfer = max_snap
-            .max(max_restore)
-            .min(MAX_TRANSFER_ROWS)
-            .min(physical_snapshots);
-        if desired_transfer < min_required_batch {
-            return None;
-        }
+        let (min_required_batch, desired_transfer) =
+            compute_transfer_row_bounds(&snapshot_batches, &restore_batches, physical_snapshots)?;
 
         // Rank physical GPU snapshot slots to prefer unaliased padding rows (`0..0`) first,
         // then top-of-pool aliases (highest `range.start`) so excluding `[usable_kv_pages..pages)`
@@ -511,6 +714,7 @@ impl HostSnapshotPlan {
             transfer_state_rows,
             usable_kv_pages,
             target_host_rows,
+            dedicated_unaliased,
             #[cfg(test)]
             max_scheduled_batch,
             bindings,
@@ -527,69 +731,35 @@ impl HostSnapshotPlan {
     }
 }
 
+/// Enforces the activation contract after [`HostSnapshotOverflow::allocate`]: dedicated
+/// unaliased transfer-row plans have no GPU VMM-aliased fallback and fail closed with
+/// [`ExecutionError::Capacity`], whereas VMM-aliased plans return `Ok(false)` to fall back.
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+pub(crate) fn ensure_overflow_activated(plan: &HostSnapshotPlan, active: bool) -> Result<bool> {
+    if !active && plan.is_dedicated_unaliased() {
+        return Err(Error::execution(
+            ExecutionError::Capacity,
+            format!(
+                "DP-EP dedicated unaliased transfer rows ({} physical rows) require host-DRAM \
+                 snapshot overflow, but pinned host allocation could not meet minimum \
+                 {MIN_HOST_SNAPSHOT_ROWS_PER_RANK} rows (no GPU VMM-aliased snapshot fallback exists)",
+                plan.transfer_state_rows.len()
+            ),
+        ));
+    }
+    Ok(active)
+}
+
 fn resolve_snapshot_graph_binding(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
     graph: &crate::execution::GraphDescriptor,
 ) -> Option<ResolvedGraphBinding> {
     let semantics = config.contract.graph(&graph.name).ok()?;
-    let target_source = match graph.kind {
-        GraphKind::Restore => ValueSource::PrefixStateRow,
-        GraphKind::Snapshot => ValueSource::SnapshotStateRow,
-        _ => return None,
-    };
-
-    let forbidden_source = match graph.kind {
-        GraphKind::Restore => ValueSource::SnapshotStateRow,
-        GraphKind::Snapshot => ValueSource::PrefixStateRow,
-        _ => return None,
-    };
-
-    let mut state_row = None;
-    let mut live_rows = None;
-    for input in &semantics.inputs {
-        if input.source == forbidden_source {
-            return None;
-        }
-        if input.source == target_source {
-            if input.indexing != InputIndexing::SubmissionRow || input.value_offset != 0 {
-                return None;
-            }
-            if state_row.replace(input.buffer.as_str()).is_some() {
-                return None;
-            }
-        } else if input.source == ValueSource::LiveRows
-            && input.indexing == InputIndexing::Scalar
-            && input.value_offset == 0
-            && live_rows.is_none()
-        {
-            live_rows = Some(input.buffer.as_str());
-        }
-    }
-    let state_row_name = state_row?;
-    let live_rows_name = live_rows?;
+    let (state_row_name, live_rows_name) = resolve_snapshot_graph_input_names(semantics, graph.kind)?;
 
     let state_buf = manifest.buffer(state_row_name).ok()?;
     let live_buf = manifest.buffer(live_rows_name).ok()?;
-    if !matches!(state_buf.dtype, Dtype::Int32 | Dtype::Int64)
-        || !matches!(live_buf.dtype, Dtype::Int32 | Dtype::Int64)
-    {
-        return None;
-    }
-    // Enforce unit-width per submission row on `state_row` and scalar 1-element `live_rows`
-    // so the rewriter's element stride matches the buffer contract exactly.
-    let state_width = match state_buf.shape.as_slice() {
-        [rows] if *rows >= graph.batch_capacity => 1,
-        [rows, width] if *rows >= graph.batch_capacity => *width,
-        _ => return None,
-    };
-    let live_elements = live_buf
-        .shape
-        .iter()
-        .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))?;
-    if state_width != 1 || live_elements != 1 {
-        return None;
-    }
     let state_binding = graph
         .input_bindings
         .iter()
@@ -599,10 +769,25 @@ fn resolve_snapshot_graph_binding(
         .iter()
         .find(|b| b.buffer_name == live_rows_name)?;
 
-    let required_state_bytes = graph.batch_capacity.checked_mul(state_buf.dtype.size())?;
-    if state_binding.nbytes < required_state_bytes || live_binding.nbytes != live_buf.dtype.size() {
-        return None;
-    }
+    let state_shape_u64: Vec<u64> = state_buf
+        .shape
+        .iter()
+        .map(|&d| u64::try_from(d).ok())
+        .collect::<Option<_>>()?;
+    let live_shape_u64: Vec<u64> = live_buf
+        .shape
+        .iter()
+        .map(|&d| u64::try_from(d).ok())
+        .collect::<Option<_>>()?;
+    validate_snapshot_binding_geometry(
+        state_buf.dtype,
+        &state_shape_u64,
+        u64::try_from(state_binding.nbytes).ok()?,
+        live_buf.dtype,
+        &live_shape_u64,
+        u64::try_from(live_binding.nbytes).ok()?,
+        u64::try_from(graph.batch_capacity).ok()?,
+    )?;
 
     Some(ResolvedGraphBinding {
         kind: graph.kind,
@@ -1657,10 +1842,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_linux_meminfo_available_bytes() {
-        let sample = "MemTotal:       528311884 kB\nMemFree:        40123456 kB\nMemAvailable:   268435456 kB\n";
-        assert_eq!(parse_meminfo_available_bytes(sample), Some(256u64 << 30));
-        assert_eq!(parse_meminfo_available_bytes("MemTotal: 1024 kB\n"), None);
+    fn available_host_memory_bytes_matches_cgroup_clamped_selene_budget() {
+        #[cfg(target_os = "linux")]
+        {
+            let selene_avail =
+                flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
+                    .ok()
+                    .map(|(free, _)| free);
+            assert_eq!(
+                available_host_memory_bytes().is_some(),
+                selene_avail.is_some(),
+                "host snapshot RAM probe must delegate to cgroup-clamped flare_selene budget"
+            );
+            if let (Some(a), Some(b)) = (available_host_memory_bytes(), selene_avail) {
+                assert!(a > 0 && b > 0);
+            }
+        }
     }
 
     #[test]
@@ -2631,5 +2828,59 @@ Max locked memory         67108864             67108864             bytes
             4,
             3_043_840
         ));
+    }
+
+    #[test]
+    fn dedicated_unaliased_manifest_fails_closed_when_planning_or_allocation_fails() {
+        // Dedicated unaliased manifest: `plan_required` succeeds with ample RAM and flags
+        // `is_dedicated_unaliased() == true`.
+        let (ded_cfg, ded_man) = dp_ep_fixture(256, 91_533, 32, 0, 3_043_840, true);
+        assert!(HostSnapshotPlan::is_dedicated_unaliased_manifest(&ded_cfg, &ded_man));
+        let ded_plan = HostSnapshotPlan::plan_required(&ded_cfg, &ded_man, Some(256u64 << 30))
+            .expect("ample RAM dedicated plan must not error")
+            .expect("dedicated plan must activate");
+        assert!(ded_plan.is_dedicated_unaliased());
+
+        // If host RAM drops below MIN_HOST_SNAPSHOT_ROWS_PER_RANK or becomes unavailable after
+        // boot sizing, `plan_required` MUST fail closed (`ExecutionError::Capacity`) instead of
+        // silently booting with 32 GPU-resident snapshot slots.
+        let low_ram_err = HostSnapshotPlan::plan_required(&ded_cfg, &ded_man, Some(128u64 << 20))
+            .expect_err("dedicated manifest with insufficient host RAM must fail closed");
+        assert!(
+            matches!(low_ram_err, Error::Execution(ExecutionError::Capacity(_))),
+            "expected ExecutionError::Capacity, got {low_ram_err:?}"
+        );
+        let no_ram_err = HostSnapshotPlan::plan_required(&ded_cfg, &ded_man, None)
+            .expect_err("dedicated manifest with unknown host RAM must fail closed");
+        assert!(matches!(
+            no_ram_err,
+            Error::Execution(ExecutionError::Capacity(_))
+        ));
+
+        // If `cuMemHostAlloc` fails to pin MIN_HOST_SNAPSHOT_ROWS_PER_RANK on a dedicated plan,
+        // `ensure_overflow_activated` MUST fail closed rather than silently falling back.
+        assert_eq!(ensure_overflow_activated(&ded_plan, true).unwrap(), true);
+        let alloc_err = ensure_overflow_activated(&ded_plan, false)
+            .expect_err("dedicated plan cannot fall back to GPU VMM snapshots");
+        assert!(matches!(
+            alloc_err,
+            Error::Execution(ExecutionError::Capacity(_))
+        ));
+
+        // By contrast, a VMM-aliased manifest still returns `Ok(None)` on low host RAM and
+        // `Ok(false)` on pinned allocation failure so GPU VMM snapshots stay active.
+        let (vmm_cfg, vmm_man) = dp_ep_fixture(256, 92_387, 2_797, 33, 3_043_840, true);
+        assert!(!HostSnapshotPlan::is_dedicated_unaliased_manifest(&vmm_cfg, &vmm_man));
+        assert!(
+            HostSnapshotPlan::plan_required(&vmm_cfg, &vmm_man, Some(128u64 << 20))
+                .expect("VMM-aliased low RAM must not error")
+                .is_none()
+        );
+        let vmm_plan = HostSnapshotPlan::plan_required(&vmm_cfg, &vmm_man, Some(256u64 << 30))
+            .unwrap()
+            .unwrap();
+        assert!(!vmm_plan.is_dedicated_unaliased());
+        assert_eq!(ensure_overflow_activated(&vmm_plan, false).unwrap(), false);
+        assert_eq!(ensure_overflow_activated(&vmm_plan, true).unwrap(), true);
     }
 }

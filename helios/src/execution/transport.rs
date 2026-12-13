@@ -1074,8 +1074,11 @@ impl GraphExecutor {
     }
 
     /// Enables per-rank pinned host-DRAM state-snapshot overflow on this executor before
-    /// any serving submission begins. Returns `Ok(true)` if activated, or `Ok(false)` if
-    /// pinned host allocation could not meet the minimum row threshold and fell back cleanly.
+    /// any serving submission begins. Returns `Ok(true)` if activated, `Ok(false)` if a
+    /// VMM-aliased manifest could not meet the minimum pinned row threshold and fell back
+    /// cleanly to GPU VMM snapshots, or `Err(ExecutionError::Capacity)` if a dedicated
+    /// unaliased transfer-row manifest (which has no GPU VMM-aliased fallback) could not
+    /// activate host-DRAM overflow.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn enable_host_snapshot_overflow(
         &mut self,
@@ -1097,7 +1100,10 @@ impl GraphExecutor {
             plan,
             device_mapped,
         )?;
-        let active = allocated.is_some();
+        let active = super::host_snapshot_overflow::ensure_overflow_activated(
+            plan,
+            allocated.is_some(),
+        )?;
         resources.host_snapshots = allocated;
         Ok(active)
     }

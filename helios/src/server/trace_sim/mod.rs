@@ -43,6 +43,7 @@ fn usage() -> String {
            --snapshots-per-rank <N>          Override per-rank prefix snapshot slot capacity\n\
            --snapshot-alias-pages <N>        Override KV pages aliased per snapshot slot (0 = un-aliased)\n\
            --host-snapshot-rows <N>          Model DP-EP host-DRAM state-snapshot overflow with N host rows/rank\n\
+           --host-snapshot-dedicated         Model boot-allocated dedicated unaliased transfer rows (0 excluded KV pages)\n\
            --host-kv-gib <F>                 Model host-DRAM KV-page offload with F GiB/rank (0 = disabled)\n\
            --host-kv-shared                  Pool all ranks' --host-kv-gib into one cross-rank shared host KV cache\n\
            --simulate-restart                Clear GPU KV and DpRouter SLRU at window open while keeping host/disk KV\n\
@@ -78,6 +79,7 @@ pub fn run_cli() -> Result<()> {
     let mut snapshots_override: Option<u32> = None;
     let mut snapshot_alias_pages_override: Option<u32> = None;
     let mut host_snapshot_rows_override: Option<u32> = None;
+    let mut host_snapshot_dedicated_rows = false;
     let mut host_kv_gib: f64 = 0.0;
     let mut host_kv_shared = false;
     let mut simulate_restart = false;
@@ -213,6 +215,9 @@ pub fn run_cli() -> Result<()> {
                         .map_err(|_| format!("invalid --host-snapshot-rows {v:?}"))?,
                 );
             }
+            "--host-snapshot-dedicated" => {
+                host_snapshot_dedicated_rows = true;
+            }
             "--host-kv-gib" => {
                 i += 1;
                 let v = args.get(i).ok_or("--host-kv-gib requires a value")?;
@@ -328,6 +333,7 @@ pub fn run_cli() -> Result<()> {
         snapshots_override,
         snapshot_alias_pages_override,
         host_snapshot_rows_override,
+        host_snapshot_dedicated_rows,
         max_active_per_rank_override,
         draft_tokens_override,
         cold_churn_rate,
@@ -424,6 +430,7 @@ mod tests {
             snapshots_override: Some(512),
             snapshot_alias_pages_override: Some(0),
             host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
             cold_churn_rate: 0.0,
@@ -472,6 +479,7 @@ mod tests {
             snapshots_override: Some(512),
             snapshot_alias_pages_override: Some(8),
             host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
             max_active_per_rank_override: Some(64),
             draft_tokens_override: None,
             cold_churn_rate: 0.0,
@@ -530,6 +538,7 @@ mod tests {
             snapshots_override: Some(256),
             snapshot_alias_pages_override: Some(8),
             host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
             cold_churn_rate: 0.0,
@@ -581,6 +590,7 @@ mod tests {
             snapshots_override: Some(128),
             snapshot_alias_pages_override: Some(33),
             host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
             cold_churn_rate: 0.0,
@@ -594,21 +604,75 @@ mod tests {
             host_snapshot_rows_override: Some(512),
             ..base_cfg.clone()
         };
+        let dedicated_cfg = SimConfig {
+            host_snapshot_rows_override: Some(512),
+            host_snapshot_dedicated_rows: true,
+            ..base_cfg.clone()
+        };
         let base = run_simulation(&traces, &profile, &base_cfg).expect("baseline run");
         let host = run_simulation(&traces, &profile, &host_cfg).expect("host-overflow run");
+        let dedicated =
+            run_simulation(&traces, &profile, &dedicated_cfg).expect("dedicated-row run");
         assert!(base.window.cache_at_close.snapshot_backing_pages > 0);
         assert_eq!(host.window.cache_at_close.snapshot_backing_pages, 0);
         assert_eq!(host.window.cache_at_close.snapshot_capacity, 4 * 512);
         assert!(host.window.output_tok_s > 0.0);
 
-        // Enforce 1/8 KV-exclusion validation matching `HostSnapshotPlan::plan`:
+        // VMM-aliased carved mode excludes `transfer_rows * 33` KV pages per rank
+        // (here 4096 / 8 = 512 max excluded -> 15 carved rows * 33 = 495 excluded/rank),
+        // whereas dedicated unaliased transfer rows exclude zero KV pages (`4 * 4096`).
+        assert_eq!(
+            host.boot_cache.kv_free_pages,
+            4 * (4_096 - 15 * 33),
+            "VMM-aliased carved mode must exclude carved alias pages from usable KV pool"
+        );
+        assert_eq!(host.boot_cache.kv_used_pages, 4 * 15 * 33);
+        assert_eq!(
+            dedicated.boot_cache.kv_free_pages,
+            4 * 4_096,
+            "dedicated unaliased mode must exclude zero KV pages"
+        );
+        assert_eq!(dedicated.boot_cache.kv_used_pages, 0);
+        assert_eq!(dedicated.window.cache_at_close.snapshot_backing_pages, 0);
+        assert_eq!(dedicated.window.cache_at_close.snapshot_capacity, 4 * 512);
+        assert!(dedicated.window.output_tok_s > 0.0);
+
+        // Enforce 1/8 KV-exclusion validation matching `HostSnapshotPlan::plan` for carved mode:
         // 200 KV pages with 33 alias pages/slot cannot exclude even 1 row (33 > 200/8 = 25).
         let invalid_cfg = SimConfig {
             kv_pages_override: Some(vec![200; 4]),
             host_snapshot_rows_override: Some(512),
-            ..base_cfg
+            ..base_cfg.clone()
         };
         assert!(run_simulation(&traces, &profile, &invalid_cfg).is_err());
+
+        // Dedicated mode succeeds on 200 KV pages (`200 >= max_active=32`, 0 excluded),
+        // fails closed when `kv_pages < max_active`, and fails closed without `--host-snapshot-rows`.
+        let small_dedicated = SimConfig {
+            kv_pages_override: Some(vec![200; 4]),
+            host_snapshot_rows_override: Some(512),
+            host_snapshot_dedicated_rows: true,
+            ..base_cfg.clone()
+        };
+        let small_ded_report = run_simulation(&traces, &profile, &small_dedicated)
+            .expect("dedicated mode with 0 alias exclusion must accept 200 KV pages >= max_active");
+        assert_eq!(small_ded_report.boot_cache.kv_free_pages, 4 * 200);
+        assert_eq!(small_ded_report.boot_cache.kv_used_pages, 0);
+
+        let too_small_dedicated = SimConfig {
+            kv_pages_override: Some(vec![16; 4]),
+            host_snapshot_rows_override: Some(512),
+            host_snapshot_dedicated_rows: true,
+            ..base_cfg.clone()
+        };
+        assert!(run_simulation(&traces, &profile, &too_small_dedicated).is_err());
+
+        let missing_rows_dedicated = SimConfig {
+            host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: true,
+            ..base_cfg
+        };
+        assert!(run_simulation(&traces, &profile, &missing_rows_dedicated).is_err());
     }
 
     #[test]
@@ -632,6 +696,7 @@ mod tests {
             snapshots_override: Some(256),
             snapshot_alias_pages_override: Some(0),
             host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
             cold_churn_rate: 0.25,
@@ -713,6 +778,7 @@ mod tests {
             snapshots_override: Some(8),
             snapshot_alias_pages_override: Some(0),
             host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
             cold_churn_rate: 0.0,
@@ -803,6 +869,7 @@ mod tests {
             snapshots_override: Some(128),
             snapshot_alias_pages_override: Some(0),
             host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
             cold_churn_rate: 0.0,

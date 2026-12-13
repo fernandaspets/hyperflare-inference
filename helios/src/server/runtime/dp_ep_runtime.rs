@@ -2442,12 +2442,12 @@ fn run_dp_ep_rank_thread(
     cost_cache: Option<&CostCacheBinding>,
     ready_tx: mpsc::Sender<(usize, Result<()>)>,
 ) -> Shutdown {
-    let host_plan = HostSnapshotPlan::plan(config, &manifest, available_host_bytes);
     let copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
     let peer_copy_graphs = manifest.peer_copy_graphs.clone();
     let offload_binding = manifest.offload.take();
     let has_offload = offload_binding.is_some();
     let opened_store: Mutex<Option<Box<dyn flare_selene::HostStore>>> = Mutex::new(None);
+    let host_plan_slot: std::sync::OnceLock<Option<HostSnapshotPlan>> = std::sync::OnceLock::new();
     let rank_config_slot: std::sync::OnceLock<ModelConfig> = std::sync::OnceLock::new();
     let (mut executor, mut worker) = match run_dp_ep_startup_phase(
         rank,
@@ -2455,6 +2455,7 @@ fn run_dp_ep_rank_thread(
         healthy,
         &ready_tx,
         || {
+            let host_plan = HostSnapshotPlan::plan_required(config, &manifest, available_host_bytes)?;
             // SAFETY: Caller retains every rank's prepared resources until ModelRuntime::close
             // confirms all rank streams have drained; this rank thread exclusively owns `executor`.
             let mut exec = unsafe { GraphExecutor::new_unstarted(manifest) }?;
@@ -2467,6 +2468,7 @@ fn run_dp_ep_rank_thread(
                 }
                 debug_assert_eq!(enabled, exec.host_snapshot_overflow_info().is_some());
             }
+            let _ = host_plan_slot.set(host_plan);
             if let Some(init) = shared_offload {
                 init.set_resolver(rank, exec.host_snapshot_row_backing());
             }
@@ -2497,7 +2499,7 @@ fn run_dp_ep_rank_thread(
                     overflow_info.is_some(),
                     cost_cache,
                 )?;
-            if let (Some(plan), Some(_)) = (host_plan.as_ref(), overflow_info)
+            if let (Some(Some(plan)), Some(_)) = (host_plan_slot.get(), overflow_info)
                 && scheduler.snapshot_slot(SnapshotId(0)).0 != plan.execution_rows
             {
                 return Err(Error::execution(

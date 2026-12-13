@@ -69,10 +69,17 @@ pub struct SimConfig {
     pub snapshots_override: Option<u32>,
     pub snapshot_alias_pages_override: Option<u32>,
     /// When `Some(n)` with `n > 0`, models the DP-EP host-DRAM state-snapshot overflow tier:
-    /// carves up to `32` top-of-pool GPU transfer rows bounded by `kv_pages / 8` KV exclusion,
     /// exposes `n` un-aliased host snapshot rows per rank, caps `Snapshot`/`Restore` batch
-    /// shapes to the carved transfer count, and adds `60 µs/lane` PCIe Gen5 DMA overhead.
+    /// shapes to the transfer row count (`<= MAX_TRANSFER_ROWS`), and adds `60 µs/lane` PCIe Gen5
+    /// DMA overhead. When `host_snapshot_dedicated_rows` is `false`, models VMM-aliased carved
+    /// transfer rows (excluding `transfer_rows * snapshot_alias_pages` KV pages within
+    /// `kv_pages / 8`). When `true`, models boot-allocated dedicated unaliased transfer rows
+    /// (`0` excluded KV pages).
     pub host_snapshot_rows_override: Option<u32>,
+    /// When true (with `host_snapshot_rows_override = Some(n > 0)`), models boot-allocated
+    /// dedicated unaliased GPU transfer rows (`snapshot_pages = [0..0; <= 32]`) with zero excluded
+    /// KV pages instead of carving `profile.snapshot_alias_pages` out of `kv_pages`.
+    pub host_snapshot_dedicated_rows: bool,
     pub max_active_per_rank_override: Option<usize>,
     pub draft_tokens_override: Option<usize>,
     /// Fraction of concurrent lanes rotated into brand-new salted cold sessions each
@@ -402,35 +409,56 @@ impl RankState {
         kv_pages: u32,
         snapshots: u32,
         host_snapshot_rows: Option<u32>,
+        host_snapshot_dedicated_rows: bool,
         host_kv: Option<Rc<RefCell<SimHostKvPool>>>,
     ) -> Result<Self> {
         let host_overflow_rows = host_snapshot_rows.filter(|&n| n > 0);
-        // Mirror `HostSnapshotPlan::plan`: shrink carved transfer rows from `MAX_TRANSFER_ROWS`
-        // down to 1 until excluded aliased KV pages fit within `kv_pages / 8` and leave at least
-        // `max_active_per_rank` usable pages, failing closed if even 1 transfer row does not fit.
+        if host_snapshot_dedicated_rows && host_overflow_rows.is_none() {
+            return Err(
+                "--host-snapshot-dedicated requires --host-snapshot-rows <N> with N > 0".into(),
+            );
+        }
+        // Mirror `HostSnapshotPlan::plan`:
+        // - Dedicated unaliased mode: boot already backed `MAX_TRANSFER_ROWS` unaliased GPU
+        //   transfer rows with `snapshot_pages = [0..0; 32]`, so zero KV pages are excluded
+        //   (still enforcing `kv_pages >= max_active_per_rank`).
+        // - VMM-aliased carved mode: shrink carved transfer rows from `MAX_TRANSFER_ROWS`
+        //   down to 1 until excluded aliased KV pages fit within `kv_pages / 8` and leave at least
+        //   `max_active_per_rank` usable pages, failing closed if even 1 transfer row does not fit.
         let (usable_kv_pages, effective_snapshots, use_aliases, max_snap_restore_batch) =
             if let Some(host_rows) = host_overflow_rows {
-                let max_excluded = kv_pages / 8;
                 let max_cap = crate::execution::host_snapshot_overflow::MAX_TRANSFER_ROWS;
-                let carved = (1..=max_cap).rev().find(|&count| {
-                    let excluded = (count as u32).saturating_mul(profile.snapshot_alias_pages);
-                    excluded <= max_excluded
-                        && (kv_pages.saturating_sub(excluded) as usize) >= max_active_per_rank
-                });
-                let Some(transfer_rows) = carved else {
-                    return Err(format!(
-                        "--host-snapshot-rows {host_rows} cannot carve even 1 transfer row within 1/8 KV exclusion bound (kv_pages={kv_pages}, alias_pages={})",
-                        profile.snapshot_alias_pages
+                if host_snapshot_dedicated_rows {
+                    if (kv_pages as usize) < max_active_per_rank {
+                        return Err(format!(
+                            "--host-snapshot-dedicated requires kv_pages ({kv_pages}) >= max_active_per_rank ({max_active_per_rank})"
+                        )
+                        .into());
+                    }
+                    (kv_pages, host_rows, false, Some(max_cap))
+                } else {
+                    let max_excluded = kv_pages / 8;
+                    let carved = (1..=max_cap).rev().find(|&count| {
+                        let excluded = (count as u32).saturating_mul(profile.snapshot_alias_pages);
+                        excluded <= max_excluded
+                            && (kv_pages.saturating_sub(excluded) as usize) >= max_active_per_rank
+                    });
+                    let Some(transfer_rows) = carved else {
+                        return Err(format!(
+                            "--host-snapshot-rows {host_rows} cannot carve even 1 transfer row within 1/8 KV exclusion bound (kv_pages={kv_pages}, alias_pages={})",
+                            profile.snapshot_alias_pages
+                        )
+                        .into());
+                    };
+                    let excluded =
+                        (transfer_rows as u32).saturating_mul(profile.snapshot_alias_pages);
+                    (
+                        kv_pages.saturating_sub(excluded),
+                        host_rows,
+                        false,
+                        Some(transfer_rows),
                     )
-                    .into());
-                };
-                let excluded = (transfer_rows as u32).saturating_mul(profile.snapshot_alias_pages);
-                (
-                    kv_pages.saturating_sub(excluded),
-                    host_rows,
-                    false,
-                    Some(transfer_rows),
-                )
+                }
             } else if profile.snapshot_alias_pages > 0 {
                 (
                     kv_pages,
@@ -999,6 +1027,7 @@ pub fn run_simulation(
                 profile.kv_pages_per_rank[r],
                 profile.snapshots_per_rank,
                 cfg.host_snapshot_rows_override,
+                cfg.host_snapshot_dedicated_rows,
                 host_kv,
             )
         })
@@ -1135,6 +1164,7 @@ pub fn run_simulation(
                                 profile.kv_pages_per_rank[r],
                                 profile.snapshots_per_rank,
                                 cfg.host_snapshot_rows_override,
+                                cfg.host_snapshot_dedicated_rows,
                                 preserved_host[r].clone(),
                             )?;
                             state.scheduler.advance_to(now_ns)?;
@@ -2644,7 +2674,7 @@ mod wide_selector_parity_tests {
         let (manifest, catalog) = profile
             .build_manifest_and_catalog_with_options(true, false, true)
             .expect("wide packed catalog");
-        let mut rank = RankState::new(0, &profile, &manifest, 32, 8_192, 64, None, None)
+        let mut rank = RankState::new(0, &profile, &manifest, 32, 8_192, 64, None, false, None)
             .expect("rank state");
         assert_eq!(rank.prefill_chunk_size, profile.prefill_chunk_size);
 
@@ -2745,7 +2775,7 @@ mod wide_selector_parity_tests {
         let (manifest_2k, catalog_2k) = profile_2k
             .build_manifest_and_catalog_with_options(true, false, true)
             .expect("2k wide packed catalog");
-        let mut rank_2k = RankState::new(0, &profile_2k, &manifest_2k, 32, 8_192, 64, None, None)
+        let mut rank_2k = RankState::new(0, &profile_2k, &manifest_2k, 32, 8_192, 64, None, false, None)
             .expect("2k chunk rank state");
         assert_eq!(rank_2k.prefill_chunk_size, 2_048);
         for s in 30..34u32 {
@@ -2801,13 +2831,43 @@ mod wide_selector_parity_tests {
         let (manifest, catalog) = profile
             .build_manifest_and_catalog_with_options(true, false, false)
             .expect("manifest and catalog");
-        let mut rank = RankState::new(0, &profile, &manifest, 32, 2_048, 64, Some(256), None)
-            .expect("rank state");
+        let mut rank = RankState::new(
+            0,
+            &profile,
+            &manifest,
+            32,
+            2_048,
+            64,
+            Some(256),
+            false,
+            None,
+        )
+        .expect("rank state");
 
         let usable_cap = rank.usable_kv_pages as usize;
         assert!(
             usable_cap < 2_048,
             "host-snapshot transfer rows must carve usable_kv_pages below raw 2048 (got {usable_cap})"
+        );
+        let ded_rank = RankState::new(
+            0,
+            &profile,
+            &manifest,
+            32,
+            2_048,
+            64,
+            Some(256),
+            true,
+            None,
+        )
+        .expect("dedicated rank state");
+        assert_eq!(
+            ded_rank.usable_kv_pages, 2_048,
+            "dedicated unaliased transfer rows must keep all 2048 KV pages usable"
+        );
+        assert_eq!(
+            build_wide_proposal(&ded_rank, &catalog, 8, true).kv_capacity_pages,
+            2_048
         );
         let initial_free = rank.scheduler.free_page_count();
         let empty = build_wide_proposal(&rank, &catalog, 8, true);

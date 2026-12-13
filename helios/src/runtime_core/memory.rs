@@ -1442,46 +1442,18 @@ fn capture_growth(
 }
 
 /// Validates that a `Snapshot` or `Restore` execution graph inside `core` satisfies the exact
-/// input-binding contract required by [`crate::execution::host_snapshot_overflow::HostSnapshotPlan`].
+/// input-binding contract required by [`crate::execution::host_snapshot_overflow::HostSnapshotPlan`],
+/// delegating to the shared validation helpers in `host_snapshot_overflow`.
 fn valid_core_snapshot_graph_binding(
     contract: &crate::model::PreparedContract,
     execution: &super::protobuf::wire::Execution,
     graph: &super::protobuf::wire::ExecutionGraph,
     kind: crate::execution::GraphKind,
 ) -> Option<u64> {
-    use crate::{
-        execution::{Dtype, GraphKind},
-        model::contract::{InputIndexing, ValueSource},
-    };
+    use crate::execution::{Dtype, host_snapshot_overflow};
     let semantics = contract.graph(&graph.name).ok()?;
-    let (target_source, forbidden_source) = match kind {
-        GraphKind::Restore => (ValueSource::PrefixStateRow, ValueSource::SnapshotStateRow),
-        GraphKind::Snapshot => (ValueSource::SnapshotStateRow, ValueSource::PrefixStateRow),
-        _ => return None,
-    };
-    let mut state_row = None;
-    let mut live_rows = None;
-    for input in &semantics.inputs {
-        if input.source == forbidden_source {
-            return None;
-        }
-        if input.source == target_source {
-            if input.indexing != InputIndexing::SubmissionRow || input.value_offset != 0 {
-                return None;
-            }
-            if state_row.replace(input.buffer.as_str()).is_some() {
-                return None;
-            }
-        } else if input.source == ValueSource::LiveRows
-            && input.indexing == InputIndexing::Scalar
-            && input.value_offset == 0
-            && live_rows.is_none()
-        {
-            live_rows = Some(input.buffer.as_str());
-        }
-    }
-    let state_row_name = state_row?;
-    let live_rows_name = live_rows?;
+    let (state_row_name, live_rows_name) =
+        host_snapshot_overflow::resolve_snapshot_graph_input_names(semantics, kind)?;
     let state_buf = execution
         .buffers
         .iter()
@@ -1492,24 +1464,6 @@ fn valid_core_snapshot_graph_binding(
         .find(|b| b.name == live_rows_name)?;
     let state_dtype = Dtype::try_from(state_buf.dtype.as_str()).ok()?;
     let live_dtype = Dtype::try_from(live_buf.dtype.as_str()).ok()?;
-    if !matches!(state_dtype, Dtype::Int32 | Dtype::Int64)
-        || !matches!(live_dtype, Dtype::Int32 | Dtype::Int64)
-    {
-        return None;
-    }
-    let batch_capacity = graph.batch_capacity;
-    let state_width = match state_buf.shape.as_slice() {
-        [rows] if *rows >= batch_capacity => 1,
-        [rows, width] if *rows >= batch_capacity => *width,
-        _ => return None,
-    };
-    let live_elements = live_buf
-        .shape
-        .iter()
-        .try_fold(1u64, |acc, &dim| acc.checked_mul(dim))?;
-    if state_width != 1 || live_elements != 1 {
-        return None;
-    }
     let state_binding = graph
         .input_bindings
         .iter()
@@ -1518,24 +1472,28 @@ fn valid_core_snapshot_graph_binding(
         .input_bindings
         .iter()
         .find(|b| b.buffer_name == live_rows_name)?;
-    let required_state_bytes = batch_capacity.checked_mul(state_dtype.size() as u64)?;
-    if state_binding.nbytes < required_state_bytes
-        || live_binding.nbytes != live_dtype.size() as u64
-    {
-        return None;
-    }
-    Some(batch_capacity)
+    host_snapshot_overflow::validate_snapshot_binding_geometry(
+        state_dtype,
+        &state_buf.shape,
+        state_binding.nbytes,
+        live_dtype,
+        &live_buf.shape,
+        live_binding.nbytes,
+        graph.batch_capacity,
+    )?;
+    Some(graph.batch_capacity)
 }
 
 /// Determines whether a single-host discrete-GPU DP-EP load should allocate dedicated
 /// unaliased GPU transfer scratch rows (`execution + transfer_rows`, `snapshot_pages = [0..0; transfer_rows]`)
 /// instead of mapping thousands of VMM-aliased snapshot slots across KV planes.
 ///
-/// Mirrors [`crate::execution::host_snapshot_overflow::HostSnapshotPlan::plan`]'s fail-closed
-/// preconditions (DP-EP topology, large row-to-page ratio, valid `state_pool` + `Snapshot`/`Restore`
-/// bindings, no other graph binding `PrefixStateRow`/`SnapshotStateRow`, wide-graph execution-row
-/// parity, sufficient host RAM, and `RLIMIT_MEMLOCK` headroom) so boot-time sizing never trades
-/// away VMM-aliased GPU snapshots unless host-DRAM snapshot overflow will activate.
+/// Shares [`crate::execution::host_snapshot_overflow`]'s fail-closed validation helpers
+/// (DP-EP topology, large row-to-page ratio, valid `state_pool` + `Snapshot`/`Restore` bindings,
+/// no other graph binding `PrefixStateRow`/`SnapshotStateRow`, `state_rows_per_request` parity,
+/// `minimum_pages >= active`, cgroup-clamped host RAM affordability, and `RLIMIT_MEMLOCK`
+/// headroom) so boot-time sizing never trades away VMM-aliased GPU snapshots unless host-DRAM
+/// snapshot overflow will activate.
 #[allow(clippy::too_many_arguments)]
 fn plan_dedicated_host_snapshot_transfer_rows(
     cores: &[Core],
@@ -1545,15 +1503,17 @@ fn plan_dedicated_host_snapshot_transfer_rows(
     any_integrated: bool,
     active: u64,
     width: u64,
+    minimum_pages: u64,
     available_host_bytes: Option<u64>,
     memlock_ok: impl FnOnce(usize, usize) -> bool,
 ) -> Option<u64> {
-    use crate::{
-        execution::{GraphKind, host_snapshot_overflow, is_narrow_graph_name},
-        model::contract::ValueSource,
-    };
+    use crate::execution::{Dtype, GraphKind, host_snapshot_overflow};
 
     if is_clustered || any_integrated || !parallelism.is_dp_ep() {
+        return None;
+    }
+    // Match `HostSnapshotPlan::plan`'s `usable_kv_pages >= config.limits.max_active` check.
+    if minimum_pages < active {
         return None;
     }
     let world_size = u64::try_from(parallelism.world_size()).ok()?;
@@ -1563,6 +1523,20 @@ fn plan_dedicated_host_snapshot_transfer_rows(
     let execution = execution_row_count(active, width).ok()?;
     let execution_u32 = u32::try_from(execution).ok()?;
     let active_usize = usize::try_from(active).ok()?;
+
+    // Match `HostSnapshotPlan::plan`'s `expected_execution_rows` check: `scheduler_capabilities`
+    // (`model.rs:427-435`) derives `state_rows_per_request` as the max over all
+    // `config.contract.graphs`, while boot sizing (`memory.rs:1960-1974`) derives `width` as the
+    // max over all manifest graphs. Verify both agree across `contract` and every rank's manifest.
+    let contract_width = contract
+        .graphs
+        .iter()
+        .map(|g| g.state_rows_per_request as u64)
+        .max()
+        .unwrap_or(1);
+    if contract_width != width {
+        return None;
+    }
 
     let mut common_transfer = host_snapshot_overflow::MAX_TRANSFER_ROWS as u64;
     let mut min_required_all = 1u64;
@@ -1597,27 +1571,23 @@ fn plan_dedicated_host_snapshot_transfer_rows(
 
         let exec = core.execution.as_ref()?;
         let state_pool = exec.buffers.iter().find(|b| b.name == "state_pool")?;
-        if state_pool.dtype != "uint8"
-            || state_pool.shape.len() != 2
-            || state_pool.shape[1] == 0
-            || state_pool.shape[1] != row_unit_bytes
-            || state_pool.strides != [state_pool.shape[1], 1]
-        {
-            return None;
-        }
-        let row_bytes = usize::try_from(row_unit_bytes).ok()?;
+        let state_pool_dtype = Dtype::try_from(state_pool.dtype.as_str()).ok()?;
+        let row_bytes = host_snapshot_overflow::validate_state_pool_layout(
+            state_pool_dtype,
+            &state_pool.shape,
+            &state_pool.strides,
+            None,
+            Some(row_unit_bytes),
+        )?;
         match expected_row_bytes {
             Some(prev) if prev != row_bytes => return None,
             None => expected_row_bytes = Some(row_bytes),
             _ => {}
         }
 
-        // Match `HostSnapshotPlan::plan`'s `expected_execution_rows` check, which derives
-        // `rows_per_request` from non-narrow (wide) graphs.
-        let wide_width = exec
+        let core_width = exec
             .graphs
             .iter()
-            .filter(|g| !is_narrow_graph_name(&g.name))
             .map(|g| {
                 contract
                     .graph(&g.name)
@@ -1628,7 +1598,7 @@ fn plan_dedicated_host_snapshot_transfer_rows(
             .into_iter()
             .max()
             .unwrap_or(1);
-        if wide_width != width {
+        if core_width != width {
             return None;
         }
 
@@ -1638,45 +1608,37 @@ fn plan_dedicated_host_snapshot_transfer_rows(
             let kind = GraphKind::try_from(graph.kind.as_str()).ok()?;
             if !matches!(kind, GraphKind::Snapshot | GraphKind::Restore) {
                 let semantics = contract.graph(&graph.name).ok()?;
-                if semantics.inputs.iter().any(|input| {
-                    matches!(
-                        input.source,
-                        ValueSource::PrefixStateRow | ValueSource::SnapshotStateRow
-                    )
-                }) {
+                if host_snapshot_overflow::non_snapshot_graph_uses_state_row_source(semantics) {
                     return None;
                 }
                 continue;
             }
-            let batch = valid_core_snapshot_graph_binding(contract, exec, graph, kind)?;
+            let batch = usize::try_from(valid_core_snapshot_graph_binding(
+                contract, exec, graph, kind,
+            )?)
+            .ok()?;
             if kind == GraphKind::Snapshot {
                 snapshot_batches.push(batch);
             } else {
                 restore_batches.push(batch);
             }
         }
-        let min_snap = *snapshot_batches.iter().min()?;
-        let min_restore = *restore_batches.iter().min()?;
-        let max_snap = *snapshot_batches.iter().max()?;
-        let max_restore = *restore_batches.iter().max()?;
-        let min_req = min_snap.max(min_restore).max(1);
-        let desired = max_snap
-            .max(max_restore)
-            .min(host_snapshot_overflow::MAX_TRANSFER_ROWS as u64)
-            .min(max_extent_rows);
-        if desired < min_req {
-            return None;
-        }
-        min_required_all = min_required_all.max(min_req);
-        common_transfer = common_transfer.min(desired);
+        let max_extent_usize = usize::try_from(max_extent_rows).unwrap_or(usize::MAX);
+        let (min_req, desired) = host_snapshot_overflow::compute_transfer_row_bounds(
+            &snapshot_batches,
+            &restore_batches,
+            max_extent_usize,
+        )?;
+        min_required_all = min_required_all.max(min_req as u64);
+        common_transfer = common_transfer.min(desired as u64);
     }
 
     if common_transfer < min_required_all {
         return None;
     }
     let row_bytes = expected_row_bytes?;
-    // Verify host RAM and process `RLIMIT_MEMLOCK` can afford at least the minimum host snapshot
-    // pool on every local rank before dropping VMM-aliased GPU snapshots.
+    // Verify cgroup-clamped host RAM and process `RLIMIT_MEMLOCK` can afford at least the minimum
+    // host snapshot pool on every local rank before dropping VMM-aliased GPU snapshots.
     host_snapshot_overflow::host_snapshot_target_rows(
         active_usize,
         execution_u32,
@@ -2362,6 +2324,8 @@ impl NativeModel {
         } else {
             Vec::new()
         };
+        let snapshot_host_avail_initial = available_host_ram_bytes()
+            .map(|avail| avail.saturating_sub(host_future.saturating_add(pending_engram_weight_bytes)));
         let dedicated_transfer_rows = plan_dedicated_host_snapshot_transfer_rows(
             cores,
             &contract,
@@ -2370,7 +2334,8 @@ impl NativeModel {
             integrated > 0,
             active as u64,
             width,
-            crate::execution::host_snapshot_overflow::available_host_memory_bytes(),
+            minimum_pages,
+            snapshot_host_avail_initial,
             crate::execution::host_snapshot_overflow::memlock_allows_host_snapshots,
         )
         .filter(|&transfer_rows| {
@@ -2673,8 +2638,17 @@ impl NativeModel {
             }
         }
         let host_growth = capture_host_free(device_pool_integrated_bytes)?;
-        // Re-check dedicated transfer-row feasibility after async-transfer and device-pool
-        // reservations so a borderline budget falls back cleanly to VMM-aliased snapshots.
+        // Re-check dedicated transfer-row feasibility (both GPU VRAM and cgroup-clamped host RAM
+        // after async-transfer and device-pool reservations) so a borderline budget falls back
+        // cleanly to VMM-aliased snapshots before mapping cache allocations.
+        let snapshot_host_avail_post_reserve = available_host_ram_bytes().map(|avail| {
+            avail.saturating_sub(
+                host_future
+                    .saturating_add(pool_host_charge)
+                    .saturating_add(async_transfer_host_total)
+                    .saturating_add(pending_engram_weight_bytes),
+            )
+        });
         let dedicated_transfer_rows = dedicated_transfer_rows.filter(|&transfer_rows| {
             let check_pages = if automatic {
                 target_pages.max(minimum_pages)
@@ -2684,6 +2658,30 @@ impl NativeModel {
             let Some(phys_rows) = execution_rows.checked_add(transfer_rows) else {
                 return false;
             };
+            let row_bytes_ok = cores
+                .first()
+                .and_then(|c| {
+                    c.allocations
+                        .iter()
+                        .find_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 0))
+                        .and_then(|s| usize::try_from(s.unit_bytes).ok())
+                })
+                .zip(u32::try_from(execution_rows).ok())
+                .zip(u64::try_from(parallelism.world_size()).ok())
+                .zip(snapshot_host_avail_post_reserve)
+                .is_some_and(|(((row_bytes, exec_u32), world_size), host_avail)| {
+                    crate::execution::host_snapshot_overflow::host_snapshot_target_rows(
+                        active,
+                        exec_u32,
+                        row_bytes,
+                        world_size,
+                        host_avail,
+                    )
+                    .is_some()
+                });
+            if !row_bytes_ok {
+                return false;
+            }
             cores
                 .iter()
                 .zip(&available)
@@ -5365,6 +5363,7 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
@@ -5383,13 +5382,15 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
             Some(32)
         );
 
-        // 2. Rejects TP, cluster, integrated GPU, tight memlock, low RAM, missing Restore, small extent.
+        // 2. Rejects TP, cluster, integrated GPU, tight memlock, low RAM, minimum_pages < active,
+        //    missing Restore, and small extent.
         assert_eq!(
             plan_dedicated_host_snapshot_transfer_rows(
                 &cores32,
@@ -5399,6 +5400,7 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
@@ -5413,6 +5415,7 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
@@ -5427,6 +5430,7 @@ SwapTotal:              0 kB
                 true,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
@@ -5441,6 +5445,7 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| false,
             ),
@@ -5455,10 +5460,27 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 Some(128u64 << 20),
                 |_, _| true,
             ),
             None
+        );
+        assert_eq!(
+            plan_dedicated_host_snapshot_transfer_rows(
+                &cores32,
+                &contract,
+                dp_ep,
+                false,
+                false,
+                256,
+                1,
+                128,
+                ample_ram,
+                |_, _| true,
+            ),
+            None,
+            "minimum_pages (128) < active (256) must decline to match HostSnapshotPlan::plan"
         );
         let no_restore: Vec<Core> = (0..4).map(|_| make_core(4096, 32, 32, false)).collect();
         assert_eq!(
@@ -5470,6 +5492,7 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
@@ -5485,6 +5508,7 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
@@ -5507,13 +5531,14 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
             None
         );
 
-        // 4. Rejects wide-vs-narrow state_rows_per_request mismatch (width=8 > wide_width=1).
+        // 4. Rejects contract-vs-boot `state_rows_per_request` mismatch (width=8 != contract_width=1).
         assert_eq!(
             plan_dedicated_host_snapshot_transfer_rows(
                 &cores32,
@@ -5523,6 +5548,7 @@ SwapTotal:              0 kB
                 false,
                 256,
                 8,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
@@ -5555,10 +5581,384 @@ SwapTotal:              0 kB
                 false,
                 256,
                 1,
+                16_384,
                 ample_ram,
                 |_, _| true,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn boot_planner_dedicated_geometry_round_trips_through_host_snapshot_plan() {
+        use super::super::protobuf::wire::{
+            Buffer as WireBuffer, Execution, ExecutionGraph, InputBinding,
+        };
+        use crate::execution::{
+            BufferDescriptor, Dtype, ExecutionManifest, GraphDescriptor, GraphKind,
+            InputBinding as ManifestBinding, SamplingMode,
+            host_snapshot_overflow::HostSnapshotPlan,
+        };
+        use crate::model::{
+            ModelConfig, ParallelismContract, SamplingParameters,
+            contract::{GraphContract, GraphOperation, InputIndexing, ValueBinding, ValueSource},
+        };
+        use crate::scheduler::SchedulerLimits;
+        use flare_selene::{CacheGeometry, Plane};
+
+        let row_bytes = 3_043_840u64;
+        let page_bytes = 128u64 * 1024;
+        let active = 256u64;
+        let width = 1u64;
+        let page_tokens = 128u64;
+        let minimum_pages = minimum_kv_pages(active, page_tokens, None).unwrap();
+        let ample_ram = Some(256u64 << 30);
+        let dp_ep = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 12_288,
+            ep_max_local_tokens: 4_096,
+            dp_ep_narrow_max_fleet_concurrency: 32,
+        };
+
+        let make_binding =
+            |buffer: &str, source: ValueSource, indexing: InputIndexing| ValueBinding {
+                buffer: buffer.into(),
+                source,
+                indexing,
+                value_offset: 0,
+                padding: 0,
+                tensor: buffer.into(),
+                parameter: String::new(),
+            };
+        let mut contract = crate::model::testing::metadata();
+        contract.graphs = vec![
+            GraphContract {
+                graph: "decode".into(),
+                kind: GraphOperation::Decode,
+                inputs: vec![],
+                state: vec![],
+                state_rows_per_request: 1,
+                draft_cursor: None,
+                embedding_tables: vec![],
+                pending_token: None,
+                tuned_bindings: vec![],
+            },
+            GraphContract {
+                graph: "narrow_decode".into(),
+                kind: GraphOperation::Decode,
+                inputs: vec![],
+                state: vec![],
+                state_rows_per_request: 1,
+                draft_cursor: None,
+                embedding_tables: vec![],
+                pending_token: None,
+                tuned_bindings: vec![],
+            },
+            GraphContract {
+                graph: "snapshot_b32".into(),
+                kind: GraphOperation::Snapshot,
+                inputs: vec![
+                    make_binding(
+                        "state_dest",
+                        ValueSource::SnapshotStateRow,
+                        InputIndexing::SubmissionRow,
+                    ),
+                    make_binding("live_rows", ValueSource::LiveRows, InputIndexing::Scalar),
+                ],
+                state: vec![],
+                state_rows_per_request: 1,
+                draft_cursor: None,
+                embedding_tables: vec![],
+                pending_token: None,
+                tuned_bindings: vec![],
+            },
+            GraphContract {
+                graph: "restore_b32".into(),
+                kind: GraphOperation::Restore,
+                inputs: vec![
+                    make_binding(
+                        "state_src",
+                        ValueSource::PrefixStateRow,
+                        InputIndexing::SubmissionRow,
+                    ),
+                    make_binding("live_rows", ValueSource::LiveRows, InputIndexing::Scalar),
+                ],
+                state: vec![],
+                state_rows_per_request: 1,
+                draft_cursor: None,
+                embedding_tables: vec![],
+                pending_token: None,
+                tuned_bindings: vec![],
+            },
+        ];
+
+        let wire_graphs = vec![
+            ExecutionGraph {
+                name: "decode".into(),
+                kind: "decode".into(),
+                batch_capacity: 64,
+                ..Default::default()
+            },
+            ExecutionGraph {
+                name: "narrow_decode".into(),
+                kind: "decode".into(),
+                batch_capacity: 8,
+                ..Default::default()
+            },
+            ExecutionGraph {
+                name: "snapshot_b32".into(),
+                kind: "snapshot".into(),
+                batch_capacity: 32,
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "state_dest".into(),
+                        host_offset: 0,
+                        nbytes: 32 * 8,
+                    },
+                    InputBinding {
+                        buffer_name: "live_rows".into(),
+                        host_offset: 512,
+                        nbytes: 4,
+                    },
+                ],
+                ..Default::default()
+            },
+            ExecutionGraph {
+                name: "restore_b32".into(),
+                kind: "restore".into(),
+                batch_capacity: 32,
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "state_src".into(),
+                        host_offset: 0,
+                        nbytes: 32 * 8,
+                    },
+                    InputBinding {
+                        buffer_name: "live_rows".into(),
+                        host_offset: 512,
+                        nbytes: 4,
+                    },
+                ],
+                ..Default::default()
+            },
+        ];
+        let cores: Vec<Core> = (0..4)
+            .map(|_| {
+                let mut c = core(row_bytes, page_bytes, 100_000);
+                c.allocations[0].sizing.as_mut().unwrap().maximum = 4_096;
+                c.execution = Some(Execution {
+                    buffers: vec![
+                        WireBuffer {
+                            name: "state_pool".into(),
+                            dtype: "uint8".into(),
+                            shape: vec![1, row_bytes],
+                            strides: vec![row_bytes, 1],
+                            nbytes: row_bytes,
+                            ..Default::default()
+                        },
+                        WireBuffer {
+                            name: "state_dest".into(),
+                            dtype: "int64".into(),
+                            shape: vec![32],
+                            strides: vec![1],
+                            nbytes: 32 * 8,
+                            ..Default::default()
+                        },
+                        WireBuffer {
+                            name: "state_src".into(),
+                            dtype: "int64".into(),
+                            shape: vec![32],
+                            strides: vec![1],
+                            nbytes: 32 * 8,
+                            ..Default::default()
+                        },
+                        WireBuffer {
+                            name: "live_rows".into(),
+                            dtype: "int32".into(),
+                            shape: vec![1],
+                            strides: vec![1],
+                            nbytes: 4,
+                            ..Default::default()
+                        },
+                    ],
+                    graphs: wire_graphs.clone(),
+                    ..Default::default()
+                });
+                c
+            })
+            .collect();
+
+        // 1. Run boot-time dedicated row planning and physical capacity sizing.
+        let planned_transfer = plan_dedicated_host_snapshot_transfer_rows(
+            &cores,
+            &contract,
+            dp_ep,
+            false,
+            false,
+            active,
+            width,
+            minimum_pages,
+            ample_ram,
+            |_, _| true,
+        )
+        .expect("boot planner must approve dedicated transfer rows");
+        assert_eq!(planned_transfer, 32);
+
+        let budget_per_gpu = 16u64 << 30;
+        let (rows, pages, snapshots) = capacities_with_transfer_rows(
+            &cores,
+            &[budget_per_gpu; 4],
+            active,
+            width,
+            page_tokens,
+            None,
+            Some(planned_transfer),
+            |_, _| Some(0),
+        )
+        .expect("dedicated capacity sizing must succeed");
+        let execution = 1 + active * width;
+        assert_eq!(rows, execution + planned_transfer);
+        assert_eq!(snapshots, planned_transfer);
+        assert!(pages >= active);
+
+        // 2. Publish exact boot-sized `(ModelConfig, ExecutionManifest)` and drive it directly
+        //    through `HostSnapshotPlan::plan` and `HostSnapshotPlan::plan_required`.
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 2048,
+            contract: contract.clone(),
+            identity: [2; 32],
+            model_id: "round-trip-dsv41".into(),
+            limits: SchedulerLimits {
+                request_slots: active as usize,
+                max_active: active as usize,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: pages as u32,
+                snapshots: snapshots as u32,
+            },
+            eos_token_ids: vec![1],
+            sampling_ranges: Default::default(),
+            sampling_defaults: SamplingParameters::default(),
+            max_new_tokens: 256,
+            speculative_widths: Vec::new(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+            parallelism: dp_ep,
+        };
+        let manifest = ExecutionManifest {
+            engram: None,
+            collectives: None,
+            async_transfers: None,
+            cache: Some(CacheGeometry {
+                placement: Default::default(),
+                codec_fields: Vec::new(),
+                snapshot_pages: vec![0..0; snapshots as usize],
+                page_tokens,
+                page_capacity: pages,
+                row_capacity: rows,
+                row: Plane {
+                    name: "state_pool".into(),
+                    address: 0x1000_0000,
+                    unit_bytes: row_bytes,
+                },
+                planes: vec![Plane {
+                    name: "kv_plane".into(),
+                    address: 0x3000_0000,
+                    unit_bytes: page_bytes,
+                }],
+            }),
+            offload: None,
+            abi_version: 1,
+            completion_token_capacity: config.completion_token_capacity,
+            context: 0,
+            device: 0,
+            max_active: active as usize,
+            input_frame_bytes: 1024,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "state_pool".into(),
+                    address: 0x1000_0000,
+                    dtype: Dtype::Uint8,
+                    shape: vec![rows as usize, row_bytes as usize],
+                    strides: vec![row_bytes as usize, 1],
+                    nbytes: (rows * row_bytes) as usize,
+                },
+                BufferDescriptor {
+                    name: "state_dest".into(),
+                    address: 0x2000_0000,
+                    dtype: Dtype::Int64,
+                    shape: vec![32],
+                    strides: vec![1],
+                    nbytes: 32 * 8,
+                },
+                BufferDescriptor {
+                    name: "state_src".into(),
+                    address: 0x2000_1000,
+                    dtype: Dtype::Int64,
+                    shape: vec![32],
+                    strides: vec![1],
+                    nbytes: 32 * 8,
+                },
+                BufferDescriptor {
+                    name: "live_rows".into(),
+                    address: 0x2000_2000,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                    nbytes: 4,
+                },
+            ],
+            graphs: wire_graphs
+                .iter()
+                .map(|g| GraphDescriptor {
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    name: g.name.clone(),
+                    kind: GraphKind::try_from(g.kind.as_str()).unwrap(),
+                    sampling_mode: SamplingMode::General,
+                    handle: 1,
+                    batch_capacity: g.batch_capacity as usize,
+                    token_capacity: 1,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: g
+                        .input_bindings
+                        .iter()
+                        .map(|b| ManifestBinding {
+                            buffer_name: b.buffer_name.clone(),
+                            host_offset: b.host_offset as usize,
+                            nbytes: b.nbytes as usize,
+                        })
+                        .collect(),
+                    tuned_bindings: vec![],
+                })
+                .collect(),
+            peer_copy_graphs: vec![],
+            tuning_graphs: vec![],
+            persistent_workers: vec![],
+        };
+
+        let host_plan = HostSnapshotPlan::plan_required(&config, &manifest, ample_ram)
+            .expect("boot-planned dedicated geometry must satisfy HostSnapshotPlan::plan_required")
+            .expect("dedicated geometry must produce an active HostSnapshotPlan");
+        assert!(host_plan.is_dedicated_unaliased());
+        assert_eq!(host_plan.execution_rows, execution as u32);
+        assert_eq!(host_plan.physical_rows, rows as u32);
+        assert_eq!(host_plan.transfer_state_rows.len(), snapshots as usize);
+        assert_eq!(
+            host_plan.usable_kv_pages, pages as u32,
+            "dedicated transfer rows must leave 100% of boot-sized KV pages usable"
+        );
+        assert_eq!(
+            host_plan.transfer_state_rows,
+            (execution as u32..rows as u32).collect::<Vec<_>>()
         );
     }
 }
