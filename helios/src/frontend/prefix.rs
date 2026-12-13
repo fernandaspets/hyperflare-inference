@@ -211,10 +211,17 @@ pub(super) fn record_mark_ends(
     } else {
         // Non-monotonic offsets fallback: single reverse scalar scan over `offsets`,
         // avoiding an O(offsets.len()) heap allocation.
+        // Invariant: because the forward pass above only advances `tokens` monotonically
+        // over sorted `bytes`, `Some(tok)` values in `out` are non-decreasing forward
+        // (hence non-increasing in reverse), keeping `offset_idx >= tok` valid.
         let mut min_start = text_len;
         let mut offset_idx = offsets.len();
         for &mut (byte, ref mut slot) in out.iter_mut().rev() {
             if let Some(tok) = *slot {
+                debug_assert!(
+                    tok <= offset_idx,
+                    "record_mark_ends reverse scan requires non-increasing Some(tok) values"
+                );
                 while offset_idx > tok {
                     offset_idx -= 1;
                     min_start = min_start.min(offsets[offset_idx].0);
@@ -394,9 +401,15 @@ pub(super) fn resolve_prefix_marks(
     let mut suffix_bytes = Vec::with_capacity(suffix_cap);
     let mut mark_cursor = 0usize;
     let mut prev_byte = 0usize;
+    let mut has_prev_prefix = false;
     for &byte in byte_boundaries {
         if byte < cut_byte {
-            let idx = if byte >= prev_byte {
+            let idx = if has_prev_prefix && byte == prev_byte {
+                // Repeated byte boundary below `cut_byte` (such as un-deduped `{% mark %}`
+                // entries or consecutive zero-byte DeepSeek message ends): reuse the exact
+                // slot just resolved in O(1) without advancing past it.
+                mark_cursor - 1
+            } else if byte >= prev_byte {
                 if mark_ends.get(mark_cursor).is_some_and(|&(b, _)| b == byte) {
                     mark_cursor
                 } else {
@@ -410,6 +423,7 @@ pub(super) fn resolve_prefix_marks(
             };
             mark_cursor = idx + 1;
             prev_byte = byte;
+            has_prev_prefix = true;
             if let Some(tok) = mark_ends[idx].1
                 && tok > 0
                 && tok < total_tokens
@@ -419,11 +433,13 @@ pub(super) fn resolve_prefix_marks(
             }
         } else if byte == cut_byte {
             prev_byte = byte;
+            has_prev_prefix = false;
             if cut_tok > 0 && cut_tok < total_tokens && prefix_tokens.last() != Some(&cut_tok) {
                 prefix_tokens.push(cut_tok);
             }
         } else {
             prev_byte = byte;
+            has_prev_prefix = false;
             suffix_bytes.push(byte - cut_byte);
         }
     }
@@ -738,6 +754,13 @@ mod tests {
             if next() % 4 == 0 {
                 boundaries.push(cut_byte + 12);
             }
+            if next() % 2 == 0 {
+                // Duplicate an existing prefix boundary (< cut_byte) to exercise repeated
+                // marks (e.g., un-deduped `{% mark %}` or zero-byte DeepSeek message ends).
+                if let Some(&dup) = boundaries.iter().find(|&&b| b < cut_byte) {
+                    boundaries.push(dup);
+                }
+            }
             if next() % 6 == 0 {
                 // Deliberately insert a missing mark inside prefix to verify None parity.
                 boundaries.push(3);
@@ -754,7 +777,40 @@ mod tests {
                     n_tok,
                     &sorted_marks
                 ),
-                "resolve trial={trial}"
+                "resolve trial={trial} boundaries={boundaries:?} cut_byte={cut_byte}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_prefix_marks_preserves_repeated_boundaries_below_cut_byte() {
+        // Explicit regressions for repeated byte boundaries below `cut_byte` (reachable from
+        // un-deduped `{% mark %}` tags and zero-byte DeepSeek message ends).
+        let marks = [(4, Some(1)), (12, Some(3))];
+        let got = resolve_prefix_marks(&[4, 4, 12], 8, 0, 4, &marks);
+        let expected = reference_resolve_prefix_marks(&[4, 4, 12], 8, 0, 4, &marks);
+        assert_eq!(got, Some((vec![1], vec![4])));
+        assert_eq!(got, expected);
+
+        // Unsorted sequence with suffix, cut_byte, and repeated zero boundary below cut_byte.
+        let zero_marks = [(0, None), (8, Some(2)), (24, Some(6))];
+        let got_unsorted = resolve_prefix_marks(&[28, 24, 0, 0], 24, 6, 8, &zero_marks);
+        let expected_unsorted =
+            reference_resolve_prefix_marks(&[28, 24, 0, 0], 24, 6, 8, &zero_marks);
+        assert_eq!(got_unsorted, Some((vec![6], vec![4])));
+        assert_eq!(got_unsorted, expected_unsorted);
+
+        // Consecutive zero-byte marks at index 0 followed by ascending and repeated marks.
+        let multi_marks = [(0, None), (4, Some(1)), (8, Some(2)), (16, Some(4))];
+        for boundaries in [
+            &[0, 0, 4, 4, 8, 8, 12, 16][..],
+            &[8, 4, 4, 8, 0, 0, 12][..],
+            &[16, 4, 4, 12, 8, 8][..],
+        ] {
+            assert_eq!(
+                resolve_prefix_marks(boundaries, 12, 3, 6, &multi_marks),
+                reference_resolve_prefix_marks(boundaries, 12, 3, 6, &multi_marks),
+                "boundaries={boundaries:?}"
             );
         }
     }
