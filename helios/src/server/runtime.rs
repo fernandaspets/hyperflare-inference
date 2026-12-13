@@ -1048,6 +1048,15 @@ pub(super) struct Parked<'a> {
     pub(super) checkpoint_accounting: crate::scheduler::CheckpointAccounting,
     pub(super) held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
     pub(super) reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
+    /// Exact `OutputConfig` option passed to `output::Decoder::new` when `reasoning` was
+    /// built (`Some(cfg)` when `reasoning.is_some()`, `None` when `reasoning.is_none()`),
+    /// preserved even after a grammar transition clears `prompt.reasoning_cut` with
+    /// `drop_reasoning == false`.
+    pub(super) reasoning_config: Option<Option<crate::output::OutputConfig>>,
+    /// True exclusively for continuations parked by `park_wide_slots_for_narrow_downshift`
+    /// (and their reconstructed lockstep shadows) so `narrow_owned_prefill_work` skips
+    /// only live-downshift continuations without excluding general Narrow readmissions.
+    pub(super) downshift_readmitted: bool,
 }
 
 impl Active<'_> {
@@ -2749,6 +2758,10 @@ struct Worker<'a> {
     parked: VecDeque<(Incoming, Parked<'a>)>,
     active: Vec<Option<Active<'a>>>,
     admissions: Vec<Option<crate::model::Admission>>,
+    /// Per-slot tag mirroring `Parked::downshift_readmitted` for active Narrow slots.
+    active_downshift_readmitted: Vec<bool>,
+    /// Per-slot exact `OutputConfig` option used to construct `active[slot].reasoning`.
+    active_reasoning_config: Vec<Option<Option<crate::output::OutputConfig>>>,
     inputs: Option<crate::model::Inputs>,
     split_catalog: super::split_speculative::SplitCatalog,
     split_depth: super::split_speculative::SplitDepthController,
@@ -2869,6 +2882,8 @@ impl<'a> Worker<'a> {
             parked: VecDeque::new(),
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
+            active_downshift_readmitted: vec![false; config.limits.max_active],
+            active_reasoning_config: vec![None; config.limits.max_active],
             inputs: None,
             split_catalog: super::split_speculative::SplitCatalog::default(),
             split_depth: super::split_speculative::SplitDepthController::default(),
@@ -3520,13 +3535,61 @@ impl<'a> Worker<'a> {
         close_store(self.store.take(), shutdown);
     }
 
+    fn initial_reasoning_config(
+        incoming: &Incoming,
+    ) -> Option<Option<crate::output::OutputConfig>> {
+        if let Some(cut) = incoming.prompt.reasoning_cut.as_ref() {
+            Some(
+                cut.output
+                    .clone()
+                    .or_else(|| incoming.prompt.grammar_reasoning.clone()),
+            )
+        } else {
+            incoming
+                .prompt
+                .grammar_reasoning
+                .as_ref()
+                .map(|output| Some(output.clone()))
+        }
+    }
+
+    fn build_initial_reasoning(
+        &self,
+        incoming: &Incoming,
+    ) -> (
+        Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
+        Option<Option<crate::output::OutputConfig>>,
+    ) {
+        let config = Self::initial_reasoning_config(incoming);
+        let decoder = config.as_ref().map(|output| {
+            super::output::Decoder::new(self.frontend, &self.config.eos_token_ids, output.clone())
+        });
+        (decoder, config)
+    }
+
     fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
+        self.active_downshift_readmitted[slot] = false;
+        self.active_reasoning_config[slot] = None;
         clear_active_entry(
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
             slot,
         )
+    }
+
+    fn take_active_slot_with_reasoning_config(
+        &mut self,
+        slot: usize,
+    ) -> Option<(Active<'a>, Option<Option<crate::output::OutputConfig>>)> {
+        let reasoning_config = self.active_reasoning_config[slot].take();
+        let active = self.clear_active_slot(slot)?;
+        let reasoning_config = if active.reasoning.is_some() {
+            reasoning_config.or_else(|| Self::initial_reasoning_config(&active.incoming))
+        } else {
+            None
+        };
+        Some((active, reasoning_config))
     }
 
     fn complete_image_preparation(&mut self) -> Result<bool> {
@@ -4469,35 +4532,17 @@ impl<'a> Worker<'a> {
                             }
                         }
                     };
+                    let (reasoning, reasoning_config) = self.build_initial_reasoning(&incoming);
                     Parked {
                         stops,
                         text_stops,
                         last_token: None,
                         carried: Carried::default(),
                         checkpoint_accounting: Default::default(),
-                        reasoning: incoming
-                            .prompt
-                            .reasoning_cut
-                            .as_ref()
-                            .map(|cut| {
-                                super::output::Decoder::new(
-                                    self.frontend,
-                                    &self.config.eos_token_ids,
-                                    cut.output
-                                        .clone()
-                                        .or_else(|| incoming.prompt.grammar_reasoning.clone()),
-                                )
-                            })
-                            .or_else(|| {
-                                incoming.prompt.grammar_reasoning.as_ref().map(|output| {
-                                    super::output::Decoder::new(
-                                        self.frontend,
-                                        &self.config.eos_token_ids,
-                                        Some(output.clone()),
-                                    )
-                                })
-                            }),
+                        reasoning,
+                        reasoning_config,
                         held_logprobs: VecDeque::new(),
+                        downshift_readmitted: false,
                     }
                 }
             };
@@ -4510,6 +4555,8 @@ impl<'a> Worker<'a> {
             }
             incoming.restore_wait = RestoreWait::default();
             incoming.notify_admission(Ok(()));
+            self.active_downshift_readmitted[slot] = parked.downshift_readmitted;
+            self.active_reasoning_config[slot] = parked.reasoning_config;
             self.active[slot] = Some(Active {
                 request: handle,
                 stops: parked.stops,
@@ -4722,8 +4769,11 @@ impl<'a> Worker<'a> {
     /// uncached prompt tokens needing prefill.
     ///
     /// Uses the already-captured `cancels` mask so cancelled requests are excluded atomically
-    /// with `NarrowSurvivingCounts`, and inspects only admitted active slots whose
-    /// `consumed_tokens` already reflects exact cross-rank prefix-cache consensus.
+    /// with `NarrowSurvivingCounts`, excludes live-downshift continuations
+    /// (`active_downshift_readmitted`) while keeping pre-existing Narrow readmissions
+    /// (preemption recovery, grammar-park, prefix-coalescing), and inspects only admitted
+    /// active slots whose `consumed_tokens` already reflects exact cross-rank prefix-cache
+    /// consensus.
     fn narrow_owned_prefill_work(
         &self,
         cancels: &crate::execution::dp_ep::NarrowCancelMasks,
@@ -4736,7 +4786,7 @@ impl<'a> Worker<'a> {
                 continue;
             };
             if active.incoming.shadow_replica
-                || active.incoming.readmitted
+                || self.active_downshift_readmitted[slot]
                 || NarrowCancelMasks::has_word_bit(&cancels.active, slot)
             {
                 continue;
@@ -4917,7 +4967,9 @@ impl<'a> Worker<'a> {
             if !deeper_local_hit {
                 continue;
             }
-            let mut active = self.clear_active_slot(slot).unwrap();
+            let (mut active, reasoning_config) = self
+                .take_active_slot_with_reasoning_config(slot)
+                .unwrap();
             self.scheduler.cancel(handle)?;
             active.incoming.readmitted = true;
             active.incoming.blocked = None;
@@ -4931,6 +4983,8 @@ impl<'a> Worker<'a> {
                 checkpoint_accounting,
                 held_logprobs: active.held_logprobs,
                 reasoning: active.reasoning,
+                reasoning_config,
+                downshift_readmitted: false,
             };
             recovered.push((active.incoming, parked));
         }
@@ -4984,7 +5038,9 @@ impl<'a> Worker<'a> {
             let Some((handle, checkpoint_accounting, leader, target_tokens)) = candidate else {
                 continue;
             };
-            let mut active = self.clear_active_slot(slot).unwrap();
+            let (mut active, reasoning_config) = self
+                .take_active_slot_with_reasoning_config(slot)
+                .unwrap();
             self.scheduler.cancel(handle)?;
             active.incoming.readmitted = true;
             active.incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
@@ -5001,6 +5057,8 @@ impl<'a> Worker<'a> {
                 checkpoint_accounting,
                 held_logprobs: active.held_logprobs,
                 reasoning: active.reasoning,
+                reasoning_config,
+                downshift_readmitted: false,
             };
             coalesced.push((active.incoming, parked));
         }
@@ -5515,35 +5573,17 @@ impl<'a> Worker<'a> {
                         }
                         Some(stops)
                     };
+                    let (reasoning, reasoning_config) = self.build_initial_reasoning(&incoming);
                     Parked {
                         stops,
                         text_stops,
                         last_token: None,
                         carried: Carried::default(),
                         checkpoint_accounting: Default::default(),
-                        reasoning: incoming
-                            .prompt
-                            .reasoning_cut
-                            .as_ref()
-                            .map(|cut| {
-                                super::output::Decoder::new(
-                                    self.frontend,
-                                    &self.config.eos_token_ids,
-                                    cut.output
-                                        .clone()
-                                        .or_else(|| incoming.prompt.grammar_reasoning.clone()),
-                                )
-                            })
-                            .or_else(|| {
-                                incoming.prompt.grammar_reasoning.as_ref().map(|output| {
-                                    super::output::Decoder::new(
-                                        self.frontend,
-                                        &self.config.eos_token_ids,
-                                        Some(output.clone()),
-                                    )
-                                })
-                            }),
+                        reasoning,
+                        reasoning_config,
                         held_logprobs: VecDeque::new(),
+                        downshift_readmitted: false,
                     }
                 }
             };
@@ -5603,6 +5643,8 @@ impl<'a> Worker<'a> {
         incoming.clear_pool_lookup();
         incoming.restore_wait = RestoreWait::default();
         incoming.notify_admission(Ok(()));
+        self.active_downshift_readmitted[slot] = parked.downshift_readmitted;
+        self.active_reasoning_config[slot] = parked.reasoning_config;
         self.active[slot] = Some(Active {
             request: handle,
             stops: parked.stops,
@@ -6065,6 +6107,7 @@ impl<'a> Worker<'a> {
                                     if budget_after > 0 {
                                         request.incoming.prompt.reasoning_cut = None;
                                         request.reasoning = None;
+                                        self.active_reasoning_config[slot] = None;
                                     }
                                     guard_transitions.push(GuardTransition {
                                         slot,
@@ -6433,6 +6476,7 @@ impl<'a> Worker<'a> {
                                     request.incoming.grammar_reasoning_mode = Some(false);
                                     if drop_reasoning {
                                         request.reasoning = None;
+                                        self.active_reasoning_config[slot] = None;
                                     }
                                     self.admissions[slot]
                                         .as_mut()
@@ -6713,6 +6757,7 @@ impl<'a> Worker<'a> {
                                 && request.incoming.prompt.grammar.as_ref().is_none_or(
                                     |grammar| cut.close.len() == 1 && grammar.allows(cut.close[0]),
                                 );
+                            self.active_reasoning_config[slot] = None;
                             let forced =
                                 request.reasoning.take().unwrap().reasoning_open() && close_allowed;
                             let publications_before = request.incoming.publications.get();
@@ -6966,13 +7011,16 @@ impl<'a> Worker<'a> {
         } else {
             self.scheduler.cancel(handle)?;
         }
-        let mut active = self.clear_active_slot(slot).unwrap();
+        let (mut active, mut reasoning_config) = self
+            .take_active_slot_with_reasoning_config(slot)
+            .unwrap();
         let last_output_ns = live_last_output_ns
             .into_iter()
             .chain(active.carried.last_output_ns)
             .max();
         if drop_reasoning {
             active.reasoning = None;
+            reasoning_config = None;
         }
         let mut incoming = active.incoming;
         crate::model::prompt_metadata(&mut incoming.prompt.data)
@@ -6998,6 +7046,8 @@ impl<'a> Worker<'a> {
             text_stops: active.text_stops,
             held_logprobs: active.held_logprobs,
             reasoning: active.reasoning,
+            reasoning_config,
+            downshift_readmitted: false,
             carried: Carried {
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
@@ -7126,12 +7176,13 @@ impl<'a> Worker<'a> {
                 false,
                 one_shot_mask,
             )?;
-            let (mut incoming, parked) = self
+            let (mut incoming, mut parked) = self
                 .parked
                 .pop_back()
                 .expect("park_with_tokens_and_mask pushed parked entry");
             // Narrow mode uses synchronized lockstep host lookups rather than per-rank Wide lookups.
             incoming.clear_pool_lookup();
+            parked.downshift_readmitted = true;
             parked_slots.push((slot, incoming, parked));
         }
         Ok(parked_slots)
@@ -7166,21 +7217,13 @@ impl<'a> Worker<'a> {
             }
             Some(ts)
         };
-        let mut reasoning = if meta.has_reasoning {
-            let output_cfg = incoming
-                .prompt
-                .reasoning_cut
-                .as_ref()
-                .and_then(|cut| cut.output.clone())
-                .or_else(|| incoming.prompt.grammar_reasoning.clone());
-            Some(super::output::Decoder::new(
+        let mut reasoning = meta.reasoning_config.as_ref().map(|output_cfg| {
+            super::output::Decoder::new(
                 self.frontend,
                 &self.config.eos_token_ids,
-                output_cfg,
-            ))
-        } else {
-            None
-        };
+                output_cfg.clone(),
+            )
+        });
         for &tok in emitted {
             if let Some(decoder) = &mut reasoning {
                 let _ = decoder.push(tok)?;
@@ -7212,19 +7255,29 @@ impl<'a> Worker<'a> {
             text_stops,
             carried: meta.carried,
             checkpoint_accounting: meta.checkpoint_accounting.clone(),
-            held_logprobs: VecDeque::new(),
+            held_logprobs: meta.held_logprobs.clone(),
             reasoning,
+            reasoning_config: meta.reasoning_config.clone(),
+            downshift_readmitted: true,
         })
     }
 
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
-        cancel_stopped(
+        let res = cancel_stopped(
             stopped,
             &mut self.scheduler,
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
-        )
+        );
+        for &handle in stopped {
+            let slot = handle.slot as usize;
+            if self.active.get(slot).is_some_and(Option::is_none) {
+                self.active_downshift_readmitted[slot] = false;
+                self.active_reasoning_config[slot] = None;
+            }
+        }
+        res
     }
 
     fn plan(&mut self) -> Result<(Option<ScheduledPlan>, bool)> {
@@ -8120,7 +8173,9 @@ impl<'a> Worker<'a> {
         {
             return;
         }
-        let active = self.clear_active_slot(slot).unwrap();
+        let (active, reasoning_config) = self
+            .take_active_slot_with_reasoning_config(slot)
+            .unwrap();
         let mut incoming = active.incoming;
         incoming.host_lookup = host_lookup;
         if !host_lookup {
@@ -8137,6 +8192,8 @@ impl<'a> Worker<'a> {
                 carried: active.carried,
                 held_logprobs: active.held_logprobs,
                 reasoning: active.reasoning,
+                reasoning_config,
+                downshift_readmitted: false,
             },
         ));
     }
