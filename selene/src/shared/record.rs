@@ -61,8 +61,7 @@
 use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _};
 
 use std::{
-    collections::HashSet,
-    fmt::Write as _,
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -282,7 +281,7 @@ impl Header {
         let derived = header.derive()?;
         header.page_segment = derived.page_segment;
         header.row_segment = derived.row_segment;
-        header.validate()?;
+        header.validate_fields(header.version)?;
         Ok(header)
     }
 
@@ -299,7 +298,7 @@ impl Header {
         self.encode_version(version)
     }
 
-    fn directory_bytes(&self, layout: &packed::Layout) -> Vec<u8> {
+    fn build_directory(&self, layout: &packed::Layout) -> packed::Directory {
         packed::Directory {
             ranks: self
                 .ranks
@@ -311,7 +310,10 @@ impl Header {
                 .collect(),
             offer: Some(layout.offer().clone()),
         }
-        .encode_to_vec()
+    }
+
+    fn directory_bytes(&self, layout: &packed::Layout) -> Vec<u8> {
+        self.build_directory(layout).encode_to_vec()
     }
 
     pub fn with_packed(mut self, offer: PackedOffer) -> Result<Self> {
@@ -322,7 +324,7 @@ impl Header {
             .parent
             .map_or(0, |p| p.consumed_tokens / self.page_tokens);
         let layout = packed::Layout::new(offer, &self.ranks, first, self.tail_pages)?;
-        let size = self.directory_bytes(&layout).len();
+        let size = self.build_directory(&layout).encoded_len();
         if size > packed::MAX_DIRECTORY {
             return Err(invalid("oversized v4 directory"));
         }
@@ -349,8 +351,11 @@ impl Header {
             .packed
             .as_ref()
             .ok_or_else(|| invalid("expected v4 header"))?;
-        let mut bytes = self.encode()?.to_vec();
-        bytes.extend(self.directory_bytes(layout));
+        let directory = self.directory_bytes(layout);
+        let header = self.encode_version_with_directory(packed::REVISION, Some(&directory))?;
+        let mut bytes = Vec::with_capacity(HEADER_BYTES + directory.len());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&directory);
         Ok(bytes)
     }
 
@@ -387,17 +392,25 @@ impl Header {
         }
     }
 
-    /// Read only metadata. A corrupt length never allocates more than the directory bound.
-    pub fn read_metadata(mut file: impl io::Read) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; HEADER_BYTES];
-        file.read_exact(&mut bytes)?;
-        if let Some(size) = Self::v4_directory_len(&bytes) {
+    /// Read only metadata into `bytes`, reusing its buffer capacity across scans.
+    /// A corrupt length never allocates more than the directory bound.
+    pub fn read_metadata_into(mut file: impl io::Read, bytes: &mut Vec<u8>) -> io::Result<()> {
+        bytes.resize(HEADER_BYTES, 0);
+        file.read_exact(bytes)?;
+        if let Some(size) = Self::v4_directory_len(bytes) {
             let size = size.map_err(|()| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid v4 directory length")
             })?;
             bytes.resize(HEADER_BYTES + size, 0);
             file.read_exact(&mut bytes[HEADER_BYTES..])?;
         }
+        Ok(())
+    }
+
+    /// Read only metadata. A corrupt length never allocates more than the directory bound.
+    pub fn read_metadata(file: impl io::Read) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(HEADER_BYTES);
+        Self::read_metadata_into(file, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -426,6 +439,14 @@ impl Header {
     }
 
     fn encode_version(&self, version: u32) -> Result<[u8; HEADER_BYTES]> {
+        self.encode_version_with_directory(version, None)
+    }
+
+    fn encode_version_with_directory(
+        &self,
+        version: u32,
+        preencoded_directory: Option<&[u8]>,
+    ) -> Result<[u8; HEADER_BYTES]> {
         self.validate_version(version)?;
         let mut bytes = [0u8; HEADER_BYTES];
         let mut cursor = Cursor::new(&mut bytes);
@@ -451,10 +472,17 @@ impl Header {
         cursor.put(&self.row_checksum.to_le_bytes());
         cursor.put(&self.created.to_le_bytes());
         if let Some(layout) = &self.packed {
-            let directory = self.directory_bytes(layout);
+            let owned_dir;
+            let directory = match preencoded_directory {
+                Some(dir) => dir,
+                None => {
+                    owned_dir = self.directory_bytes(layout);
+                    owned_dir.as_slice()
+                }
+            };
             cursor.put(&(HEADER_BYTES as u64).to_le_bytes());
             cursor.put(&(directory.len() as u32).to_le_bytes());
-            cursor.put(&packed::crc32(&directory).to_le_bytes());
+            cursor.put(&packed::crc32(directory).to_le_bytes());
             cursor.put(&self.length_with_row().to_le_bytes());
             return Ok(bytes);
         }
@@ -591,10 +619,14 @@ impl Header {
             return Ok(header);
         }
         let rank_count = cursor.u32("rank count")?;
-        let mut ranks = Vec::new();
+        let plane_bytes = if version == VERSION { 4usize } else { 8usize };
+        let min_rank_bytes = 4 + plane_bytes + 8;
+        let mut ranks =
+            Vec::with_capacity((rank_count as usize).min(cursor.remaining() / min_rank_bytes));
         for rank in 0..rank_count {
             let plane_count = cursor.u32("plane count")?;
-            let mut planes = Vec::new();
+            let max_planes = cursor.remaining().saturating_sub(8) / plane_bytes;
+            let mut planes = Vec::with_capacity((plane_count as usize).min(max_planes));
             for _ in 0..plane_count {
                 planes.push(if version == VERSION {
                     u64::from(cursor.u32("plane size")?)
@@ -697,20 +729,28 @@ impl Header {
         self.validate_version(self.version)
     }
 
-    fn validate_version(&self, version: u32) -> Result<()> {
+    fn validate_fields(&self, version: u32) -> Result<()> {
         if self.ranks.is_empty() {
             return Err(invalid("record header rank count is zero"));
         }
-        if self.ranks.iter().any(|r| {
-            (self.replication().pages && r.planes != self.ranks[0].planes)
-                || (self.replication().row && r.row_bytes != self.ranks[0].row_bytes)
-        }) {
+        let replication = self.replication();
+        if (replication.pages || replication.row)
+            && self.ranks.iter().any(|r| {
+                (replication.pages && r.planes != self.ranks[0].planes)
+                    || (replication.row && r.row_bytes != self.ranks[0].row_bytes)
+            })
+        {
             return Err(invalid("record replication disagrees with rank sizes"));
         }
         if version == VERSION
-            && self.ranks.iter().any(|rank| rank.planes.iter().any(|size| *size > u32::MAX as u64))
+            && self
+                .ranks
+                .iter()
+                .any(|rank| rank.planes.iter().any(|size| *size > u32::MAX as u64))
         {
-            return Err(invalid("record header plane size does not fit the version 3 u32 encoding"));
+            return Err(invalid(
+                "record header plane size does not fit the version 3 u32 encoding",
+            ));
         }
         let entry_bytes: usize = self.ranks.iter().map(|rank| rank.encoded_bytes(version)).sum();
         if version != packed::REVISION && FIXED_FIELD_BYTES + entry_bytes > HEADER_BYTES {
@@ -767,6 +807,11 @@ impl Header {
                 self.tail_pages
             )));
         }
+        Ok(())
+    }
+
+    fn validate_version(&self, version: u32) -> Result<()> {
+        self.validate_fields(version)?;
         let derived = self.derive()?;
         if self.packed.is_some() {
             return Ok(());
@@ -791,29 +836,59 @@ impl Header {
     /// file length with the row is checked as well, so `length_with_row`
     /// cannot overflow on a validated header.
     fn derive(&self) -> Result<Derived> {
-        let mut page_record_bytes = 0u64;
-        let mut row_record_bytes = 0u64;
+        let mut total_page_record_bytes = 0u64;
+        let mut total_row_record_bytes = 0u64;
+        let mut rank0_page_record_bytes = 0u64;
+        let mut rank0_row_record_bytes = 0u64;
         for (index, rank) in self.ranks.iter().enumerate() {
+            let mut rank_page_bytes = 0u64;
             for size in &rank.planes {
-                page_record_bytes = checked_padded(*size)
-                    .and_then(|padded| page_record_bytes.checked_add(padded))
-                    .ok_or_else(|| {
+                let padded = checked_padded(*size).ok_or_else(|| {
+                    invalid(format!(
+                        "record header rank {index} plane size {size} overflows the page record"
+                    ))
+                })?;
+                total_page_record_bytes =
+                    total_page_record_bytes.checked_add(padded).ok_or_else(|| {
                         invalid(format!(
                             "record header rank {index} plane size {size} overflows the page record"
                         ))
                     })?;
+                rank_page_bytes += padded;
             }
-            row_record_bytes = checked_padded(rank.row_bytes)
-                .and_then(|padded| row_record_bytes.checked_add(padded))
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "record header rank {index} row size {} overflows the row record",
-                        rank.row_bytes
-                    ))
-                })?;
+            let padded_row = checked_padded(rank.row_bytes).ok_or_else(|| {
+                invalid(format!(
+                    "record header rank {index} row size {} overflows the row record",
+                    rank.row_bytes
+                ))
+            })?;
+            total_row_record_bytes =
+                total_row_record_bytes
+                    .checked_add(padded_row)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "record header rank {index} row size {} overflows the row record",
+                            rank.row_bytes
+                        ))
+                    })?;
+            if index == 0 {
+                rank0_page_record_bytes = rank_page_bytes;
+                rank0_row_record_bytes = padded_row;
+            }
         }
-        let page_record_bytes = self.stored_page_bytes();
-        let row_record_bytes = self.stored_row_bytes();
+        let replication = self.replication();
+        let page_record_bytes = if replication.pages {
+            rank0_page_record_bytes
+        } else {
+            total_page_record_bytes
+        };
+        let row_record_bytes = if let Some(layout) = &self.packed {
+            layout.row_bytes()
+        } else if replication.row {
+            rank0_row_record_bytes
+        } else {
+            total_row_record_bytes
+        };
         let page_segment = self.checksum_segment() + self.checksum_bytes();
         let row_segment = (self.tail_pages as u64)
             .checked_mul(page_record_bytes)
@@ -959,6 +1034,12 @@ impl<'a> Reader<'a> {
         Self { bytes, position: 0 }
     }
 
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.position
+    }
+
+    #[inline]
     fn take(&mut self, count: usize, field: &str) -> Result<&'a [u8]> {
         let end = self.position + count;
         if end > self.bytes.len() {
@@ -971,27 +1052,38 @@ impl<'a> Reader<'a> {
         Ok(taken)
     }
 
+    #[inline]
     fn array<const N: usize>(&mut self, field: &str) -> Result<[u8; N]> {
         let mut array = [0u8; N];
         array.copy_from_slice(self.take(N, field)?);
         Ok(array)
     }
 
+    #[inline]
     fn u32(&mut self, field: &str) -> Result<u32> {
         self.array::<4>(field).map(u32::from_le_bytes)
     }
 
+    #[inline]
     fn u64(&mut self, field: &str) -> Result<u64> {
         self.array::<8>(field).map(u64::from_le_bytes)
     }
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(text, "{byte:02x}").unwrap();
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &byte in bytes {
+        out.push(HEX_LOWER[(byte >> 4) as usize]);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize]);
     }
-    text
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    push_hex(&mut out, bytes);
+    String::from_utf8(out).expect("hex LUT produces valid ASCII")
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -1017,7 +1109,11 @@ fn hex_bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
 /// `<identity prefix>-<fingerprint>`: 16 hexadecimal digits of the model
 /// identity and 32 of the layout fingerprint.
 pub fn directory_name(identity: &[u8; 32], fingerprint: &[u8; 16]) -> String {
-    format!("{}-{}", hex(&identity[..8]), hex(fingerprint))
+    let mut out = Vec::with_capacity(16 + 1 + 32);
+    push_hex(&mut out, &identity[..8]);
+    out.push(b'-');
+    push_hex(&mut out, fingerprint);
+    String::from_utf8(out).expect("hex LUT and '-' produce valid ASCII")
 }
 
 pub fn file_name(key: &PrefixKey) -> String {
@@ -1025,11 +1121,23 @@ pub fn file_name(key: &PrefixKey) -> String {
 }
 
 pub fn file_name_with_suffix(key: &PrefixKey, suffix: &str) -> String {
-    format!("{:016x}-{}{suffix}", key.consumed_tokens, hex(&key.digest))
+    let mut out = Vec::with_capacity(16 + 1 + 32 + suffix.len());
+    push_hex(&mut out, &key.consumed_tokens.to_be_bytes());
+    out.push(b'-');
+    push_hex(&mut out, &key.digest);
+    out.extend_from_slice(suffix.as_bytes());
+    String::from_utf8(out).expect("hex prefix and UTF-8 suffix produce valid UTF-8")
 }
 
 pub fn temporary_name(key: &PrefixKey) -> String {
-    format!(".{}.tmp", file_name(key))
+    let mut out = Vec::with_capacity(1 + 16 + 1 + 32 + SUFFIX.len() + 4);
+    out.push(b'.');
+    push_hex(&mut out, &key.consumed_tokens.to_be_bytes());
+    out.push(b'-');
+    push_hex(&mut out, &key.digest);
+    out.extend_from_slice(SUFFIX.as_bytes());
+    out.extend_from_slice(b".tmp");
+    String::from_utf8(out).expect("temporary record name is valid ASCII")
 }
 
 pub fn parse_file_name(name: &str) -> Option<PrefixKey> {
@@ -1334,8 +1442,6 @@ fn scan_inner(
     #[cfg(unix)]
     use super::catalog::{self, Catalog, CompactMeta, CompactMetaRef, FileStamp};
     #[cfg(unix)]
-    use std::collections::HashMap;
-    #[cfg(unix)]
     use std::sync::atomic::AtomicU64;
 
     let directory = directory.path();
@@ -1393,10 +1499,6 @@ fn scan_inner(
     {
         observer.start(LABEL, candidates.len());
     }
-    #[cfg(unix)]
-    let init_scratch = Vec::<u8>::new;
-    #[cfg(not(unix))]
-    let init_scratch = || ();
     let outcomes = par_map_with_scratch(
         &candidates,
         |delta| {
@@ -1404,10 +1506,8 @@ fn scan_inner(
                 observer.advance(LABEL, delta);
             }
         },
-        init_scratch,
+        || Vec::<u8>::with_capacity(HEADER_BYTES),
         |scratch, (_, path)| {
-            #[cfg(not(unix))]
-            let _ = scratch;
             let metadata = match fs::symlink_metadata(path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1429,15 +1529,16 @@ fn scan_inner(
             if !name.ends_with(SUFFIX) {
                 return Inspection::TempFile;
             }
+            let parsed_key = parse_file_name(name);
             #[cfg(unix)]
             {
                 let file_stamp = FileStamp::from_metadata(&metadata);
-                if let Some(key) = parse_file_name(name)
+                if let Some(key) = parsed_key
                     && let Some(meta) = catalog.lookup(key, file_stamp)
                     && let Ok(header) = meta.decode_header_into(scratch)
                     && let Some(scanned) = validate_decoded_header(
                         path,
-                        name,
+                        parsed_key,
                         &metadata,
                         header,
                         identity,
@@ -1452,6 +1553,8 @@ fn scan_inner(
             inspect_with_meta(
                 path,
                 name,
+                parsed_key,
+                scratch,
                 #[cfg(not(unix))]
                 &metadata,
                 identity,
@@ -1464,7 +1567,7 @@ fn scan_inner(
         },
     );
 
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(candidates.len());
     let mut removals = Vec::new();
     #[cfg(unix)]
     let mut miss_entries: HashMap<PrefixKey, Option<(FileStamp, CompactMeta)>> = HashMap::new();
@@ -1555,25 +1658,171 @@ fn scan_inner(
 }
 
 pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> {
-    loop {
-        let keys: HashSet<PrefixKey> = records.iter().map(|record| record.header.key).collect();
-        let parents: HashSet<PrefixKey> = records.iter().filter_map(|r| r.header.parent).collect();
-        let (kept, orphans): (Vec<Scanned>, Vec<Scanned>) =
-            records.into_iter().partition(|record| {
-                (record.row || parents.contains(&record.header.key))
-                    && record
-                        .header
-                        .parent
-                        .is_none_or(|parent| keys.contains(&parent))
-            });
-        records = kept;
-        if orphans.is_empty() {
-            break;
-        }
-        for orphan in &orphans {
-            remove(&orphan.path)?;
+    const NO_PARENT: u32 = u32::MAX;
+    const MISSING_PARENT: u32 = u32::MAX - 1;
+
+    let n = records.len();
+    if n == 0 {
+        return Ok(records);
+    }
+
+    // Assign each unique PrefixKey a compact id `0..key_count`.
+    let mut key_to_id: HashMap<PrefixKey, u32> = HashMap::with_capacity(n);
+    let mut rec_key_id: Vec<u32> = Vec::with_capacity(n);
+    let mut key_live_count: Vec<u32> = Vec::with_capacity(n);
+    for record in &records {
+        let kid = match key_to_id.entry(record.header.key) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let id = *entry.get();
+                key_live_count[id as usize] += 1;
+                id
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let id = key_live_count.len() as u32;
+                entry.insert(id);
+                key_live_count.push(1);
+                id
+            }
+        };
+        rec_key_id.push(kid);
+    }
+    let key_count = key_live_count.len();
+    let has_duplicates = key_count < n;
+
+    // Resolve parent ids and count live children per key id.
+    let mut rec_parent_id: Vec<u32> = Vec::with_capacity(n);
+    let mut key_child_count: Vec<u32> = vec![0; key_count];
+    let mut total_parent_edges = 0usize;
+    for record in &records {
+        let pid = match record.header.parent {
+            None => NO_PARENT,
+            Some(parent) => match key_to_id.get(&parent) {
+                Some(&id) => {
+                    key_child_count[id as usize] += 1;
+                    total_parent_edges += 1;
+                    id
+                }
+                None => MISSING_PARENT,
+            },
+        };
+        rec_parent_id.push(pid);
+    }
+    drop(key_to_id);
+
+    // Collect Wave 1 orphans; healthy directories with zero orphans skip CSR construction.
+    let mut queue: Vec<usize> = Vec::new();
+    for (idx, record) in records.iter().enumerate() {
+        let kid = rec_key_id[idx] as usize;
+        if rec_parent_id[idx] == MISSING_PARENT || (!record.row && key_child_count[kid] == 0) {
+            queue.push(idx);
         }
     }
+
+    if !queue.is_empty() {
+        // Build flat CSR adjacency `children_of[pid]` in one O(N) counting-sort pass.
+        let mut child_head: Vec<u32> = Vec::with_capacity(key_count + 1);
+        let mut cursor = 0u32;
+        for &count in &key_child_count {
+            child_head.push(cursor);
+            cursor += count;
+        }
+        child_head.push(cursor);
+        let mut child_write = child_head[..key_count].to_vec();
+        let mut child_list: Vec<u32> = vec![0; total_parent_edges];
+        for (idx, &pid) in rec_parent_id.iter().enumerate() {
+            if pid < key_count as u32 {
+                let slot = child_write[pid as usize] as usize;
+                child_list[slot] = idx as u32;
+                child_write[pid as usize] = (slot + 1) as u32;
+            }
+        }
+        drop(child_write);
+
+        // Only allocate a key -> records CSR if duplicate PrefixKeys were passed.
+        let dup_recs = if has_duplicates {
+            let mut rec_head: Vec<u32> = Vec::with_capacity(key_count + 1);
+            let mut pos = 0u32;
+            for &count in &key_live_count {
+                rec_head.push(pos);
+                pos += count;
+            }
+            rec_head.push(pos);
+            let mut rec_write = rec_head[..key_count].to_vec();
+            let mut rec_list: Vec<u32> = vec![0; n];
+            for (idx, &kid) in rec_key_id.iter().enumerate() {
+                let slot = rec_write[kid as usize] as usize;
+                rec_list[slot] = idx as u32;
+                rec_write[kid as usize] = (slot + 1) as u32;
+            }
+            Some((rec_head, rec_list))
+        } else {
+            None
+        };
+
+        let mut alive = vec![true; n];
+        for &idx in &queue {
+            alive[idx] = false;
+        }
+
+        // Process wave-by-wave to preserve exact fixed-point deletion wave order and
+        // stop immediately on any filesystem removal error, in strictly O(N) total time.
+        let mut wave_start = 0usize;
+        while wave_start < queue.len() {
+            let wave_end = queue.len();
+            for &idx in &queue[wave_start..wave_end] {
+                remove(&records[idx].path)?;
+            }
+            for q_pos in wave_start..wave_end {
+                let idx = queue[q_pos];
+                let kid = rec_key_id[idx] as usize;
+                key_live_count[kid] -= 1;
+                if key_live_count[kid] == 0 {
+                    let start = child_head[kid] as usize;
+                    let end = child_head[kid + 1] as usize;
+                    for &child in &child_list[start..end] {
+                        let c = child as usize;
+                        if alive[c] {
+                            alive[c] = false;
+                            queue.push(c);
+                        }
+                    }
+                }
+                let pid = rec_parent_id[idx];
+                if pid < key_count as u32 {
+                    let pid = pid as usize;
+                    key_child_count[pid] -= 1;
+                    if key_child_count[pid] == 0 {
+                        if let Some((rec_head, rec_list)) = &dup_recs {
+                            let start = rec_head[pid] as usize;
+                            let end = rec_head[pid + 1] as usize;
+                            for &parent_rec in &rec_list[start..end] {
+                                let p = parent_rec as usize;
+                                if alive[p] && !records[p].row {
+                                    alive[p] = false;
+                                    queue.push(p);
+                                }
+                            }
+                        } else {
+                            debug_assert_eq!(rec_key_id[pid] as usize, pid);
+                            if alive[pid] && !records[pid].row {
+                                alive[pid] = false;
+                                queue.push(pid);
+                            }
+                        }
+                    }
+                }
+            }
+            wave_start = wave_end;
+        }
+
+        let mut idx = 0usize;
+        records.retain(|_| {
+            let keep = alive[idx];
+            idx += 1;
+            keep
+        });
+    }
+
     records.sort_by_key(|record| (record.header.key.consumed_tokens, record.header.key.digest));
     Ok(records)
 }
@@ -1604,7 +1853,7 @@ enum Inspection {
 #[allow(clippy::too_many_arguments)]
 fn validate_decoded_header(
     path: &Path,
-    name: &str,
+    parsed_key: Option<PrefixKey>,
     metadata: &fs::Metadata,
     header: Header,
     identity: &[u8; 32],
@@ -1617,7 +1866,7 @@ fn validate_decoded_header(
         && header.fingerprint == *fingerprint
         && header.page_tokens == page_tokens
         && header.ranks == ranks;
-    let named_by_key = parse_file_name(name) == Some(header.key);
+    let named_by_key = parsed_key == Some(header.key);
     let covers_pages = bytes >= header.row_segment
         && (header.packed.is_none() || bytes <= header.length_with_row());
     if !belongs_here || !named_by_key || !covers_pages {
@@ -1650,7 +1899,9 @@ pub fn open_read_nofollow_nonblock(path: &Path) -> io::Result<fs::File> {
 #[allow(clippy::too_many_arguments)]
 fn inspect_with_meta(
     path: &Path,
-    name: &str,
+    #[cfg_attr(not(unix), allow(unused_variables))] name: &str,
+    parsed_key: Option<PrefixKey>,
+    scratch: &mut Vec<u8>,
     #[cfg(not(unix))] metadata: &fs::Metadata,
     identity: &[u8; 32],
     fingerprint: &[u8; 16],
@@ -1686,28 +1937,25 @@ fn inspect_with_meta(
     }
     #[cfg(unix)]
     let metadata = &fd_meta;
-    let block = match Header::read_metadata(&mut file) {
-        Ok(b) => b,
-        Err(error) => {
-            return if matches!(
-                error.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
-            ) {
-                Inspection::InvalidCkpt
-            } else {
-                Inspection::Unreadable(io_failure(
-                    format!("read record header of {}", path.display()),
-                    error,
-                ))
-            };
-        }
-    };
-    let Ok(header) = Header::decode(&block) else {
+    if let Err(error) = Header::read_metadata_into(&mut file, scratch) {
+        return if matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+        ) {
+            Inspection::InvalidCkpt
+        } else {
+            Inspection::Unreadable(io_failure(
+                format!("read record header of {}", path.display()),
+                error,
+            ))
+        };
+    }
+    let Ok(header) = Header::decode(scratch) else {
         return Inspection::InvalidCkpt;
     };
     match validate_decoded_header(
         path,
-        name,
+        parsed_key,
         metadata,
         header,
         identity,
@@ -1718,7 +1966,7 @@ fn inspect_with_meta(
         Some(scanned) => {
             #[cfg(unix)]
             let meta = miss_meta_budget.and_then(|used_bytes| {
-                super::catalog::CompactMeta::from_raw(&block).filter(|compact| {
+                super::catalog::CompactMeta::from_raw(scratch).filter(|compact| {
                     let frame_bytes = compact.encoded_frame_bytes(name.len());
                     used_bytes
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -3041,5 +3289,455 @@ mod tests {
             );
             assert_eq!(obs.advanced.load(Ordering::Relaxed), count);
         }
+    }
+
+    #[test]
+    fn lut_hex_and_names_match_fmt_reference() {
+        use std::fmt::Write as _;
+        fn ref_hex(bytes: &[u8]) -> String {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for b in bytes {
+                write!(s, "{b:02x}").unwrap();
+            }
+            s
+        }
+
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        assert_eq!(hex(&all_bytes), ref_hex(&all_bytes));
+        assert_eq!(hex(&[]), "");
+
+        let id = [
+            0x00, 0x01, 0x0a, 0x0f, 0x10, 0x7f, 0x80, 0xff, 0xde, 0xad, 0xbe, 0xef, 0x12, 0x34,
+            0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+            0x99, 0xaa, 0xbb, 0xcc,
+        ];
+        let fp = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        assert_eq!(
+            directory_name(&id, &fp),
+            format!("{}-{}", ref_hex(&id[..8]), ref_hex(&fp))
+        );
+
+        for consumed in [0u64, 1, 64, 0x0123_4567_89ab_cdef, u64::MAX] {
+            let k = PrefixKey {
+                consumed_tokens: consumed,
+                digest: fp,
+            };
+            let ref_file = format!("{consumed:016x}-{}.ckpt", ref_hex(&fp));
+            assert_eq!(file_name(&k), ref_file);
+            assert_eq!(
+                file_name_with_suffix(&k, ".meta"),
+                format!("{consumed:016x}-{}.meta", ref_hex(&fp))
+            );
+            assert_eq!(temporary_name(&k), format!(".{ref_file}.tmp"));
+            assert_eq!(parse_file_name(&file_name(&k)), Some(k));
+        }
+    }
+
+    #[test]
+    fn remove_orphans_o_n_matches_fixed_point_oracle_across_chains_trees_cycles_and_duplicates() {
+        use std::collections::HashSet;
+
+        fn legacy_remove_orphans(mut records: Vec<Scanned>) -> Vec<Scanned> {
+            loop {
+                let keys: HashSet<PrefixKey> =
+                    records.iter().map(|record| record.header.key).collect();
+                let parents: HashSet<PrefixKey> =
+                    records.iter().filter_map(|r| r.header.parent).collect();
+                let (kept, orphans): (Vec<Scanned>, Vec<Scanned>) =
+                    records.into_iter().partition(|record| {
+                        (record.row || parents.contains(&record.header.key))
+                            && record
+                                .header
+                                .parent
+                                .is_none_or(|parent| keys.contains(&parent))
+                    });
+                records = kept;
+                if orphans.is_empty() {
+                    break;
+                }
+            }
+            records
+                .sort_by_key(|record| (record.header.key.consumed_tokens, record.header.key.digest));
+            records
+        }
+
+        let geometry = geometries().remove(0);
+        let dir = Directory::new("orphan-oracle");
+        let make_scanned = |k: PrefixKey, parent: Option<PrefixKey>, row: bool, tag: &str| {
+            let mut h = header(&geometry, k.consumed_tokens.max(64), None);
+            h.key = k;
+            h.parent = parent;
+            // Nonexistent path returns Ok(()) from `remove()` via NotFound.
+            Scanned {
+                row,
+                bytes: h.length(row),
+                header: h,
+                path: dir.join(format!("nonexistent-{tag}.ckpt")),
+                modified: UNIX_EPOCH,
+            }
+        };
+
+        // 1. Clean forest (zero orphans -> clean fast path)
+        let mut clean = Vec::new();
+        for c in 0u64..20 {
+            let mut prev = None;
+            for step in 1u64..=10 {
+                let k = key((c * 20 + step) * 64, (c as u8).wrapping_add(step as u8));
+                clean.push(make_scanned(k, prev, step == 10 || step % 3 == 0, "clean"));
+                prev = Some(k);
+            }
+        }
+        assert_eq!(
+            remove_orphans(clean.clone()).unwrap(),
+            legacy_remove_orphans(clean)
+        );
+
+        // 2. Deep broken chain (missing root, depth 150) + deep page-only tail (depth 150)
+        //    + surviving anchored subtree + synthetic cycle + duplicate keys (one row, one page-only).
+        let mut mixed = Vec::new();
+        // Missing-root chain of depth 150 (all must cascade downward and be pruned)
+        let missing_root = key(64, 0xaa);
+        let mut prev = missing_root;
+        for step in 1u64..=150 {
+            let k = key((step + 1) * 64, 0xaa);
+            mixed.push(make_scanned(k, Some(prev), true, "down"));
+            prev = k;
+        }
+        // Page-only chain of depth 150 off an anchored root (root survives via row=true; 150 page-only children cascade upward)
+        let anchor = key(64, 0xbb);
+        mixed.push(make_scanned(anchor, None, true, "anchor"));
+        prev = anchor;
+        for step in 1u64..=150 {
+            let k = key((step + 1) * 64, 0xbb);
+            mixed.push(make_scanned(k, Some(prev), false, "up"));
+            prev = k;
+        }
+        // Synthetic 2-cycle of page-only records (both survive in legacy oracle)
+        let cyc_a = key(64, 0xcc);
+        let cyc_b = key(128, 0xcc);
+        mixed.push(make_scanned(cyc_a, Some(cyc_b), false, "cyca"));
+        mixed.push(make_scanned(cyc_b, Some(cyc_a), false, "cycb"));
+        // Duplicate keys: one has row=true, one has row=false (no children) -> row=false removed, row=true kept
+        let dup_k = key(64, 0xdd);
+        let dup_child = key(128, 0xdd);
+        mixed.push(make_scanned(dup_k, None, true, "dup-row"));
+        mixed.push(make_scanned(dup_k, None, false, "dup-norow"));
+        mixed.push(make_scanned(dup_child, Some(dup_k), false, "dup-child-leaf"));
+        // Duplicate page-only keys sharing a dying child -> both page-only parents must die in wave 2
+        let dup_p = key(64, 0xee);
+        let dup_c = key(128, 0xee);
+        mixed.push(make_scanned(dup_p, None, false, "dupp1"));
+        mixed.push(make_scanned(dup_p, None, false, "dupp2"));
+        mixed.push(make_scanned(dup_c, Some(dup_p), false, "dupc"));
+
+        // Reversed input order to exercise arbitrary ordering.
+        mixed.reverse();
+        let expected = legacy_remove_orphans(mixed.clone());
+        let got = remove_orphans(mixed).unwrap();
+        assert_eq!(got, expected);
+
+        // 3. Deterministic randomized differential oracle over 40 random DAGs.
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0u64..40 {
+            let count = 64usize;
+            let mut recs = Vec::with_capacity(count);
+            let mut pool: Vec<PrefixKey> = Vec::with_capacity(count);
+            for i in 0..count {
+                let k = if i > 0 && next_u64() % 11 == 0 {
+                    pool[(next_u64() as usize) % pool.len()]
+                } else {
+                    PrefixKey {
+                        consumed_tokens: ((i as u64) + 1) * 64,
+                        digest: [trial as u8, i as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    }
+                };
+                let parent = match next_u64() % 5 {
+                    0 => None,
+                    1 => Some(key(999_999 * 64, 0xff)), // missing parent
+                    _ if !pool.is_empty() => Some(pool[(next_u64() as usize) % pool.len()]),
+                    _ => None,
+                };
+                let row = (next_u64() % 3) == 0;
+                pool.push(k);
+                recs.push(make_scanned(k, parent, row, "rand"));
+            }
+            let expected = legacy_remove_orphans(recs.clone());
+            let got = remove_orphans(recs).unwrap();
+            assert_eq!(got, expected, "mismatch on random trial {trial}");
+        }
+    }
+
+    #[test]
+    fn packed_metadata_and_read_metadata_into_reuse_scratch_cleanly() {
+        let geometry = geometries().remove(2); // 4-rank DP/TP geometry
+        let v3 = header(&geometry, 512, Some(256));
+        let v4 = packed_header(&geometry, 512, Some(256));
+
+        let v3_bytes = v3.encode().unwrap().to_vec();
+        let v4_meta = v4.packed_metadata().unwrap();
+        // Verify single-encode packed_metadata matches encode() + directory_bytes() bit-for-bit.
+        let mut expected_v4 = v4.encode().unwrap().to_vec();
+        expected_v4.extend(v4.directory_bytes(v4.packed.as_ref().unwrap()));
+        assert_eq!(v4_meta, expected_v4);
+        assert_eq!(Header::decode(&v4_meta).unwrap(), v4);
+
+        // Reuse one scratch Vec across v3 -> v4 -> v3 reads (testing grow and shrink cleanly).
+        let mut scratch = Vec::with_capacity(HEADER_BYTES);
+        Header::read_metadata_into(&v3_bytes[..], &mut scratch).unwrap();
+        assert_eq!(scratch, v3_bytes);
+        assert_eq!(Header::decode(&scratch).unwrap(), v3);
+
+        Header::read_metadata_into(&v4_meta[..], &mut scratch).unwrap();
+        assert_eq!(scratch, v4_meta);
+        assert_eq!(Header::decode(&scratch).unwrap(), v4);
+
+        Header::read_metadata_into(&v3_bytes[..], &mut scratch).unwrap();
+        assert_eq!(scratch, v3_bytes);
+        assert_eq!(Header::decode(&scratch).unwrap(), v3);
+    }
+
+    #[test]
+    #[ignore = "manual release A/B microbenchmark"]
+    fn bench_record_scan_orphans_and_names_ab() {
+        use std::collections::HashSet;
+        use std::fmt::Write as _;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn legacy_hex(bytes: &[u8]) -> String {
+            let mut text = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                write!(text, "{byte:02x}").unwrap();
+            }
+            text
+        }
+        fn legacy_directory_name(identity: &[u8; 32], fingerprint: &[u8; 16]) -> String {
+            format!("{}-{}", legacy_hex(&identity[..8]), legacy_hex(fingerprint))
+        }
+        fn legacy_file_name(key: &PrefixKey) -> String {
+            format!("{:016x}-{}.ckpt", key.consumed_tokens, legacy_hex(&key.digest))
+        }
+        fn legacy_temporary_name(key: &PrefixKey) -> String {
+            format!(".{}.tmp", legacy_file_name(key))
+        }
+        fn legacy_remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> {
+            loop {
+                let keys: HashSet<PrefixKey> =
+                    records.iter().map(|record| record.header.key).collect();
+                let parents: HashSet<PrefixKey> =
+                    records.iter().filter_map(|r| r.header.parent).collect();
+                let (kept, orphans): (Vec<Scanned>, Vec<Scanned>) =
+                    records.into_iter().partition(|record| {
+                        (record.row || parents.contains(&record.header.key))
+                            && record
+                                .header
+                                .parent
+                                .is_none_or(|parent| keys.contains(&parent))
+                    });
+                records = kept;
+                if orphans.is_empty() {
+                    break;
+                }
+                for orphan in &orphans {
+                    remove(&orphan.path)?;
+                }
+            }
+            records
+                .sort_by_key(|record| (record.header.key.consumed_tokens, record.header.key.digest));
+            Ok(records)
+        }
+
+        // 1. Naming & hex formatting (100,000 iterations)
+        let keys: Vec<PrefixKey> = (0u64..1024)
+            .map(|i| PrefixKey {
+                consumed_tokens: i * 128 + 64,
+                digest: [(i & 0xff) as u8; 16],
+            })
+            .collect();
+        let iters = 100usize;
+        let t0 = Instant::now();
+        let mut legacy_sum = 0usize;
+        for _ in 0..iters {
+            for k in &keys {
+                legacy_sum += black_box(legacy_file_name(k)).len()
+                    + black_box(legacy_temporary_name(k)).len()
+                    + black_box(legacy_directory_name(&IDENTITY, &FINGERPRINT)).len();
+            }
+        }
+        let dt_legacy = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut fast_sum = 0usize;
+        for _ in 0..iters {
+            for k in &keys {
+                fast_sum += black_box(file_name(k)).len()
+                    + black_box(temporary_name(k)).len()
+                    + black_box(directory_name(&IDENTITY, &FINGERPRINT)).len();
+            }
+        }
+        let dt_fast = t1.elapsed();
+        assert_eq!(legacy_sum, fast_sum);
+        println!(
+            "record_names_102k: legacy={:.2} ms fast={:.2} ms speedup={:.2}x",
+            dt_legacy.as_secs_f64() * 1e3,
+            dt_fast.as_secs_f64() * 1e3,
+            dt_legacy.as_secs_f64() / dt_fast.as_secs_f64()
+        );
+
+        // 2. remove_orphans: clean 16,384-record forest (startup happy path)
+        let geometry = geometries().remove(2);
+        let base_h = header(&geometry, 128, None);
+        let dir = Directory::new("bench-orphans");
+        let dummy_path = dir.join("none.ckpt");
+        let make_rec = |k: PrefixKey, parent: Option<PrefixKey>, row: bool| {
+            let mut h = base_h.clone();
+            h.key = k;
+            h.parent = parent;
+            Scanned {
+                header: h,
+                path: dummy_path.clone(),
+                row,
+                bytes: 4096,
+                modified: UNIX_EPOCH,
+            }
+        };
+        let mut clean_forest = Vec::with_capacity(16_384);
+        for c in 0u64..1024 {
+            let mut prev = None;
+            for step in 1u64..=16 {
+                let mut d = [0u8; 16];
+                d[..8].copy_from_slice(&c.to_le_bytes());
+                d[8..].copy_from_slice(&step.to_le_bytes());
+                let k = PrefixKey {
+                    consumed_tokens: step * 128,
+                    digest: d,
+                };
+                clean_forest.push(make_rec(k, prev, step == 16));
+                prev = Some(k);
+            }
+        }
+        let legacy_clean_inputs: Vec<Vec<Scanned>> =
+            (0..10).map(|_| clean_forest.clone()).collect();
+        let fast_clean_inputs: Vec<Vec<Scanned>> =
+            (0..10).map(|_| clean_forest.clone()).collect();
+        let mut legacy_clean_outs = Vec::with_capacity(10);
+        let t0 = Instant::now();
+        for inp in legacy_clean_inputs {
+            legacy_clean_outs.push(black_box(legacy_remove_orphans(inp).unwrap()));
+        }
+        let dt_legacy = t0.elapsed();
+        let mut fast_clean_outs = Vec::with_capacity(10);
+        let t1 = Instant::now();
+        for inp in fast_clean_inputs {
+            fast_clean_outs.push(black_box(remove_orphans(inp).unwrap()));
+        }
+        let dt_fast = t1.elapsed();
+        let l_cnt: usize = legacy_clean_outs.iter().map(Vec::len).sum();
+        let f_cnt: usize = fast_clean_outs.iter().map(Vec::len).sum();
+        assert_eq!(l_cnt, f_cnt);
+        drop(legacy_clean_outs);
+        drop(fast_clean_outs);
+        println!(
+            "remove_orphans_clean_16k (10x): legacy={:.2} ms fast={:.2} ms speedup={:.2}x",
+            dt_legacy.as_secs_f64() * 1e3,
+            dt_fast.as_secs_f64() * 1e3,
+            dt_legacy.as_secs_f64() / dt_fast.as_secs_f64()
+        );
+
+        // 3. remove_orphans: 4,096 records with 64-deep cascading orphan chains
+        let mut cascade = Vec::with_capacity(4_096);
+        for c in 0u64..32 {
+            // 32 surviving chains of length 64
+            let mut prev = None;
+            for step in 1u64..=64 {
+                let mut d = [0u8; 16];
+                d[..8].copy_from_slice(&c.to_le_bytes());
+                d[8..].copy_from_slice(&step.to_le_bytes());
+                let k = PrefixKey {
+                    consumed_tokens: step * 128,
+                    digest: d,
+                };
+                cascade.push(make_rec(k, prev, step == 64));
+                prev = Some(k);
+            }
+        }
+        for c in 32u64..64 {
+            // 32 broken/page-only chains of length 64 (missing root -> 64 cascade waves)
+            let mut d0 = [0u8; 16];
+            d0[..8].copy_from_slice(&c.to_le_bytes());
+            let mut prev = PrefixKey {
+                consumed_tokens: 128,
+                digest: d0,
+            };
+            for step in 2u64..=65 {
+                let mut d = [0u8; 16];
+                d[..8].copy_from_slice(&c.to_le_bytes());
+                d[8..].copy_from_slice(&step.to_le_bytes());
+                let k = PrefixKey {
+                    consumed_tokens: step * 128,
+                    digest: d,
+                };
+                cascade.push(make_rec(k, Some(prev), true));
+                prev = k;
+            }
+        }
+        let legacy_cascade_inputs: Vec<Vec<Scanned>> = (0..5).map(|_| cascade.clone()).collect();
+        let fast_cascade_inputs: Vec<Vec<Scanned>> = (0..5).map(|_| cascade.clone()).collect();
+        let mut legacy_cascade_outs = Vec::with_capacity(5);
+        let t0 = Instant::now();
+        for inp in legacy_cascade_inputs {
+            legacy_cascade_outs.push(black_box(legacy_remove_orphans(inp).unwrap()));
+        }
+        let dt_legacy = t0.elapsed();
+        let mut fast_cascade_outs = Vec::with_capacity(5);
+        let t1 = Instant::now();
+        for inp in fast_cascade_inputs {
+            fast_cascade_outs.push(black_box(remove_orphans(inp).unwrap()));
+        }
+        let dt_fast = t1.elapsed();
+        let l_cnt: usize = legacy_cascade_outs.iter().map(Vec::len).sum();
+        let f_cnt: usize = fast_cascade_outs.iter().map(Vec::len).sum();
+        assert_eq!(l_cnt, f_cnt);
+        drop(legacy_cascade_outs);
+        drop(fast_cascade_outs);
+        println!(
+            "remove_orphans_cascade_4k_depth64 (5x): legacy={:.2} ms fast={:.2} ms speedup={:.2}x",
+            dt_legacy.as_secs_f64() * 1e3,
+            dt_fast.as_secs_f64() * 1e3,
+            dt_legacy.as_secs_f64() / dt_fast.as_secs_f64()
+        );
+
+        // 4. v4 packed_metadata (single directory encode vs double encode)
+        let v4 = packed_header(&geometry, 1024, Some(256));
+        let t0 = Instant::now();
+        let mut l_bytes = 0usize;
+        for _ in 0..5_000 {
+            let mut out = v4.encode().unwrap().to_vec();
+            out.extend(v4.directory_bytes(v4.packed.as_ref().unwrap()));
+            l_bytes += black_box(out).len();
+        }
+        let dt_legacy = t0.elapsed();
+        let t1 = Instant::now();
+        let mut f_bytes = 0usize;
+        for _ in 0..5_000 {
+            f_bytes += black_box(v4.packed_metadata().unwrap()).len();
+        }
+        let dt_fast = t1.elapsed();
+        assert_eq!(l_bytes, f_bytes);
+        println!(
+            "packed_metadata_5k: legacy={:.2} ms fast={:.2} ms speedup={:.2}x",
+            dt_legacy.as_secs_f64() * 1e3,
+            dt_fast.as_secs_f64() * 1e3,
+            dt_legacy.as_secs_f64() / dt_fast.as_secs_f64()
+        );
     }
 }
