@@ -4021,6 +4021,11 @@ impl RequestScheduler {
             let prefers = match kind {
                 GraphKind::TerminalPrefill => {
                     if sub_window_terminal {
+                        // Keep every non-`EncoderOnly` lane (both `terminal_only` and
+                        // tail-window `TerminalPrefill` lanes) in the preferred tier;
+                        // multi-chunk `EncoderOnly` lanes (including mid-flight
+                        // `deferred_prefill` chunks that advance via single-lane
+                        // `Prefill`) stay behind `>= 2` preferred lanes.
                         !is_encoder_only
                     } else {
                         terminal_only || !can_use_non_terminal
@@ -4048,11 +4053,13 @@ impl RequestScheduler {
             return None;
         }
         // Sort into completion-first SRPT/SJF order within `(prefers, in_progress)` tiers:
-        // turns that complete within `lane_limit` first in ascending `max_work` order (so
-        // every completing lane that fits inside `remaining` is tried before capacity runs
-        // low), then non-completing lanes by ascending `max_work` and shortest total
-        // `remaining_prompt`. Starvation freedom is enforced below by reserving at most ONE
-        // oldest admissible aged lane per wave, preventing bursts from collapsing into FIFO.
+        // turns that complete within `lane_limit` first in ascending `max_work` order, then
+        // non-completing lanes by ascending `max_work` and shortest total `remaining_prompt`.
+        // During admission below, completion-first priority is dynamically re-checked against
+        // `lane_limit.min(remaining)` so a lane whose `max_work > remaining` never leapfrogs
+        // genuinely completing or shorter-work lanes once `packed_token_capacity` runs low.
+        // Starvation freedom is enforced by reserving at most ONE oldest admissible aged lane
+        // per wave, preventing bursts from collapsing into FIFO.
         candidates.sort_by_key(
             |&(
                 prefers,
@@ -4162,25 +4169,18 @@ impl RequestScheduler {
             if sub_window_terminal && !want_prefers && lanes.len() >= 2 {
                 break;
             }
-            // 1. Finish already-started multi-chunk prefills first (aged oldest first, then SRPT/SJF).
-            let mut in_prog: Vec<(bool, bool, u64, u64, usize, usize)> = candidates
+            // 1. Finish already-started multi-chunk prefills first (aged oldest first, then
+            //    lanes completing within `lane_limit.min(remaining)`, then remaining partials
+            //    by ascending `work.min(remaining)` and shortest `remaining_prompt`).
+            let mut in_prog_aged: Vec<(u64, u64, usize, usize)> = candidates
                 .iter()
-                .filter(|&&(prefers, in_progress, ..)| prefers == want_prefers && in_progress)
-                .map(|&(_, _, comp, aged, order, rem_p, work, slot)| {
-                    (aged, comp, order, rem_p, work, slot)
+                .filter(|&&(prefers, in_progress, _, aged, ..)| {
+                    prefers == want_prefers && in_progress && aged
                 })
+                .map(|&(_, _, _, _, order, rem_p, work, slot)| (order, rem_p, work, slot))
                 .collect();
-            in_prog.sort_by_key(|&(aged, comp, order, rem_p, work, slot)| {
-                (
-                    !aged,
-                    !comp,
-                    if aged { order } else { work as u64 },
-                    rem_p,
-                    work,
-                    slot,
-                )
-            });
-            for (aged, _, _, _, _, slot) in in_prog {
+            in_prog_aged.sort_unstable();
+            for (_, _, _, slot) in in_prog_aged {
                 if lanes.len() >= batch_capacity || remaining == 0 {
                     break;
                 }
@@ -4190,9 +4190,60 @@ impl RequestScheduler {
                     &mut epochs,
                     &mut remaining,
                     &mut pending_cut_keys,
-                ) && aged
-                {
+                ) {
                     scheduled_aged = true;
+                }
+            }
+
+            let mut in_prog_pending: Vec<(bool, u64, u64, usize, usize)> = candidates
+                .iter()
+                .filter(|&&(prefers, in_progress, _, aged, ..)| {
+                    prefers == want_prefers && in_progress && !aged
+                })
+                .map(|&(_, _, comp, _, order, rem_p, work, slot)| (comp, order, rem_p, work, slot))
+                .collect();
+            let mut in_prog_admitted = vec![false; in_prog_pending.len()];
+            // 1a. Already-started lanes that genuinely complete within `lane_limit.min(remaining)`.
+            for (idx, &(comp, _, _, work, slot)) in in_prog_pending.iter().enumerate() {
+                if lanes.len() >= batch_capacity || remaining == 0 {
+                    break;
+                }
+                if comp
+                    && work <= remaining
+                    && try_admit(
+                        slot,
+                        &mut lanes,
+                        &mut epochs,
+                        &mut remaining,
+                        &mut pending_cut_keys,
+                    )
+                {
+                    in_prog_admitted[idx] = true;
+                }
+            }
+            // 1b. Remaining already-started lanes (none of which complete under `remaining`),
+            //     ranked by actual work under `lane_limit.min(remaining)` then `remaining_prompt`.
+            if lanes.len() < batch_capacity && remaining > 0 {
+                let mut rest: Vec<(usize, u64, u64, usize)> = in_prog_pending
+                    .drain(..)
+                    .enumerate()
+                    .filter(|&(idx, _)| !in_prog_admitted[idx])
+                    .map(|(_, (_, order, rem_p, work, slot))| (work, rem_p, order, slot))
+                    .collect();
+                rest.sort_by_key(|&(work, rem_p, order, slot)| {
+                    (work.min(remaining), rem_p, order, slot)
+                });
+                for (_, _, _, slot) in rest {
+                    if lanes.len() >= batch_capacity || remaining == 0 {
+                        break;
+                    }
+                    try_admit(
+                        slot,
+                        &mut lanes,
+                        &mut epochs,
+                        &mut remaining,
+                        &mut pending_cut_keys,
+                    );
                 }
             }
 
@@ -4223,21 +4274,62 @@ impl RequestScheduler {
                 }
             }
 
-            // 3. Fill all remaining lanes and tokens in completion-first SRPT/SJF order.
-            for &(prefers, in_progress, _, _, _, _, _, slot) in &candidates {
+            // 3. Fill all remaining lanes and tokens in completion-first SRPT/SJF order
+            //    relative to the live `lane_limit.min(remaining)` budget:
+            //    3a. Lanes that genuinely complete within `remaining` (already sorted by
+            //        ascending `max_work`, then `remaining_prompt`).
+            let mut admitted_unstarted: Vec<usize> = Vec::new();
+            for &(prefers, in_progress, comp, _, _, _, work, slot) in &candidates {
                 if lanes.len() >= batch_capacity || remaining == 0 {
                     break;
                 }
-                if prefers != want_prefers || in_progress || reserved_aged_slot == Some(slot) {
+                if prefers != want_prefers
+                    || in_progress
+                    || reserved_aged_slot == Some(slot)
+                    || !comp
+                    || work > remaining
+                {
                     continue;
                 }
-                try_admit(
+                if try_admit(
                     slot,
                     &mut lanes,
                     &mut epochs,
                     &mut remaining,
                     &mut pending_cut_keys,
-                );
+                ) {
+                    admitted_unstarted.push(slot);
+                }
+            }
+            //    3b. Remaining unstarted lanes (including formerly-completing lanes whose
+            //        `max_work > remaining`, now non-completing under `remaining`), ranked by
+            //        effective work `work.min(remaining)`, then shortest `remaining_prompt`.
+            if lanes.len() < batch_capacity && remaining > 0 {
+                let mut partials: Vec<(usize, u64, u64, usize)> = candidates
+                    .iter()
+                    .filter(|&&(prefers, in_progress, _, _, _, _, _, slot)| {
+                        prefers == want_prefers
+                            && !in_progress
+                            && reserved_aged_slot != Some(slot)
+                            && !admitted_unstarted.contains(&slot)
+                    })
+                    .map(|&(_, _, _, _, order, rem_p, work, slot)| (work, rem_p, order, slot))
+                    .collect();
+                partials.sort_by_key(|&(work, rem_p, order, slot)| {
+                    (work.min(remaining), rem_p, order, slot)
+                });
+                for (_, _, _, slot) in partials {
+                    if lanes.len() >= batch_capacity || remaining == 0 {
+                        break;
+                    }
+                    try_admit(
+                        slot,
+                        &mut lanes,
+                        &mut epochs,
+                        &mut remaining,
+                        &mut pending_cut_keys,
+                    );
+                }
             }
         }
         if lanes.is_empty() {

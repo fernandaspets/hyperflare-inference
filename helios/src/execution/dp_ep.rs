@@ -3494,24 +3494,28 @@ fn try_decide_hetero_prefill_wave(
     // - For non-packed `TerminalPrefill` (`FullMainOnly`), any smaller-capacity
     //   non-packed `TerminalPrefill` or standalone `FullMainOnly` `Prefill` (e.g.
     //   `prefill256`) executes live inside the wider homogeneous `TerminalPrefill`.
+    //   Exact-graph matches (`prefill_for_graph(win_prefill.graph_index)`) stay
+    //   eligible even when `p.has_prefill_spans` because that rank runs its own
+    //   proposed graph unchanged; only cross-graph promotion is blocked for spans.
     let compatible_for_homog = |p: &DpEpRankProposal| -> Option<PrefillProposal> {
-        p.prefill_for_graph(win_prefill.graph_index).or_else(|| {
-            if p.has_prefill_spans
-                || win_info.kind != GraphKind::TerminalPrefill
-                || win_info.packed_prefill
-            {
-                return None;
-            }
-            p.prefills()
-                .filter(|pf| {
-                    let g = catalog.graph(pf.graph_index);
-                    !g.packed_prefill
-                        && matches!(g.kind, GraphKind::TerminalPrefill | GraphKind::Prefill)
-                        && g.collective_class == win_info.collective_class
-                        && g.token_capacity <= win_info.token_capacity
-                })
-                .max_by_key(|pf| pf.work_tokens)
-        })
+        if let Some(exact) = p.prefill_for_graph(win_prefill.graph_index) {
+            return Some(exact);
+        }
+        if p.has_prefill_spans
+            || win_info.kind != GraphKind::TerminalPrefill
+            || win_info.packed_prefill
+        {
+            return None;
+        }
+        p.prefills()
+            .filter(|pf| {
+                let g = catalog.graph(pf.graph_index);
+                !g.packed_prefill
+                    && matches!(g.kind, GraphKind::TerminalPrefill | GraphKind::Prefill)
+                    && g.collective_class == win_info.collective_class
+                    && g.token_capacity <= win_info.token_capacity
+            })
+            .max_by_key(|pf| pf.work_tokens)
     };
     let parked_same_graph_owner = proposals.iter().enumerate().any(|(r, p)| {
         actions[r].is_none() && compatible_for_homog(p).is_some()
@@ -13569,6 +13573,19 @@ mod tests {
             }
         );
 
+        // Exact-graph span-bearing rank (rank 1 already proposes `term2048 == win_prefill`)
+        // MUST keep `FullMainOnly` homogeneous rescue available because rank 1 runs its own
+        // proposed graph unchanged.
+        proposals[1].has_prefill_spans = true;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: term2048
+            },
+            "exact-graph span-bearing rank must not block FullMainOnly homogeneous rescue"
+        );
+        proposals[1].has_prefill_spans = false;
+
         proposals[3].has_prefill_spans = true;
         match decide_dp_ep_wave(&catalog, &proposals, false) {
             DpEpWaveDecision::Hetero { actions, .. } => {
@@ -13675,6 +13692,18 @@ mod tests {
                 graph_index: wide_packed
             }
         );
+
+        // Exact-graph span-bearing rank (rank 0 already proposes `wide_packed == win_prefill`)
+        // keeps full-fleet packed homogenization available.
+        proposals[0].has_prefill_spans = true;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: wide_packed
+            },
+            "exact-graph span-bearing winner rank must not block full-fleet packed homogenization"
+        );
+        proposals[0].has_prefill_spans = false;
 
         // With `has_prefill_spans` on non-matching rank 1, full-fleet packed homogenization
         // refuses and keeps `Hetero` so rank 1 runs its native `small_packed` graph.

@@ -2538,3 +2538,219 @@ fn packed_prefill_prefers_completing_turns_and_shortest_remaining_prompt() {
         long_partial.slot
     );
 }
+
+#[test]
+fn packed_terminal_prefill_sub_window_tiers_tail_window_and_midflight_deferred_lanes() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    // Split catalog with terminal tail-protection window = 256 so a 4,200-token prompt
+    // (> max_chunk = 4096) has `4200 - 4096 = 104 <= 256` -> neither `terminal_only` nor
+    // `EncoderOnly`, while a mid-flight `deferred_prefill` 10,000-token prompt after chunk 0
+    // (5,904 remaining) remains `EncoderOnly` (`!can_use_non_terminal`, advances on `Prefill(4096)`).
+    let mut sched = scheduler(4, 1024, 128);
+    sched.limits.prefill_chunk_size = 4096;
+    sched.limits.max_sequence_tokens = 16_384;
+    sched.prefill_graphs(&[256, 512, 1024, 2048, 4096]).unwrap();
+    sched
+        .terminal_prefill_graphs(&[256, 512, 1024, 2048, 4096])
+        .unwrap();
+    sched.terminal_prefill_window = 256;
+    sched
+        .packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 4, 1024, 4096)])
+        .unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    for &cap in &[256usize, 512, 1024, 2048, 4096] {
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+            let g = make_graph(kind, 1, cap, 0);
+            if !graphs.iter().any(|x| {
+                x.kind == g.kind
+                    && x.batch_capacity == g.batch_capacity
+                    && x.token_capacity == g.token_capacity
+                    && x.packed_token_capacity == g.packed_token_capacity
+            }) {
+                graphs.push(g);
+            }
+        }
+    }
+    let packed_g = make_graph(GraphKind::TerminalPrefill, 4, 1024, 4096);
+    if !graphs.iter().any(|x| {
+        x.kind == packed_g.kind
+            && x.batch_capacity == packed_g.batch_capacity
+            && x.token_capacity == packed_g.token_capacity
+            && x.packed_token_capacity == packed_g.packed_token_capacity
+    }) {
+        graphs.push(packed_g);
+    }
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    let admit_prompt = |sched: &mut RequestScheduler, len: usize, base: u32| {
+        let mut s = spec(len, 4);
+        s.prompt = (0..len as u32).map(|t| base + t).collect();
+        sched.admit(s).unwrap()
+    };
+
+    // 1. Mid-flight `deferred_prefill` cold prompt: run chunk 0 (4,096 tokens) so
+    //    `deferred_prefill = true` with 5,904 tokens still remaining (EncoderOnly).
+    let mid_deferred = admit_prompt(&mut sched, 10_000, 100_000);
+    let init0 = sched.plan_rank_local().unwrap();
+    sched.commit(&init0, Fence(1)).unwrap();
+    let recs0 = state_records(&sched, &init0, 1);
+    sched.complete(Fence(1), &recs0, Default::default()).unwrap();
+    let chunk0 = sched
+        .plan_single_prefill(GraphKind::Prefill, 4096)
+        .expect("chunk 0 on EncoderOnly Prefill(4096)");
+    sched.commit(&chunk0, Fence(2)).unwrap();
+    sched
+        .complete(
+            Fence(2),
+            &records(mid_deferred, 2, 4096, 0, -1, 1),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(sched.request(mid_deferred).unwrap().deferred_prefill);
+
+    // 2. Admit a short warm terminal lane (300 tokens), a tail-window non-terminal-only lane
+    //    (4,200 tokens, `4200 - 4096 = 104 <= window=256`), and another warm terminal lane (400).
+    let warm_a = admit_prompt(&mut sched, 300, 200_000);
+    let tail_window = admit_prompt(&mut sched, 4_200, 300_000);
+    let warm_b = admit_prompt(&mut sched, 400, 400_000);
+    let init1 = sched.plan_rank_local().unwrap();
+    sched.commit(&init1, Fence(3)).unwrap();
+    let recs1 = state_records(&sched, &init1, 3);
+    sched.complete(Fence(3), &recs1, Default::default()).unwrap();
+
+    // `tail_window` is neither `terminal_only` nor `EncoderOnly` -> stays in preferred tier
+    // alongside `warm_a` and `warm_b`; `mid_deferred` (`deferred_prefill = true`, 5,904 rem)
+    // remains `EncoderOnly` and is kept out of the >= 2-preferred packed TerminalPrefill wave.
+    let plan = sched
+        .plan_packed_prefill_for_proposal(GraphKind::TerminalPrefill, 4, 1024, 4096)
+        .expect("preferred warm + tail-window lanes must pack cleanly");
+    let slots: Vec<u32> = plan.lanes().iter().map(|l| l.request.slot).collect();
+    assert_eq!(
+        slots,
+        vec![warm_a.slot, warm_b.slot, tail_window.slot],
+        "tail-window non-EncoderOnly lane must stay in preferred tier while mid-flight deferred EncoderOnly stays excluded"
+    );
+    assert!(!slots.contains(&mid_deferred.slot));
+    let single_enc = sched
+        .plan_single_prefill_for_proposal(GraphKind::Prefill, 4096)
+        .expect("mid-flight deferred EncoderOnly lane must still advance via single-lane Prefill(4096)");
+    assert_eq!(single_enc.lanes()[0].request.slot, mid_deferred.slot);
+}
+
+#[test]
+fn packed_prefill_completion_priority_uses_remaining_packed_budget() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: (width.max(1) as u64) * 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    // Packed Prefill `batch=3, width=512, packed=1024` with a shared checkpoint cut at 256.
+    // After admitting `first_complete` (300 tokens) and `second_complete` (400 tokens),
+    // only `remaining = 324 < lane_limit (512)` tokens remain in `packed_token_capacity`:
+    // - `no_longer_completes` (500 tokens, no cut) had `completes_prompt=true` at `lane_limit=512`,
+    //   but under `remaining=324` it CANNOT complete (only takes 324 < 500).
+    // - `shorter_cut` (400 tokens remaining with a checkpoint cut at 256) had `max_work=256`,
+    //   `completes_prompt=false`, `remaining_prompt=400 < 500`, and takes a clean 256-token cut.
+    // Because neither completes under `lane_limit.min(remaining) == 324`, `shorter_cut`
+    // (`work.min(324) = 256 < 324` and `rem_prompt = 400 < 500`) must beat `no_longer_completes`.
+    let mut sched = scheduler(4, 512, 64);
+    sched.limits.prefill_chunk_size = 4096;
+    sched.limits.max_sequence_tokens = 16_384;
+    sched.policy.checkpoint_extra_work_fraction = 1.0;
+    sched.prefill_graphs(&[256, 512, 4096]).unwrap();
+    sched
+        .packed_prefill_graphs(&[(GraphKind::Prefill, 3, 512, 1024)])
+        .unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    for g in [
+        make_graph(GraphKind::Prefill, 1, 256, 0),
+        make_graph(GraphKind::Prefill, 1, 512, 0),
+        make_graph(GraphKind::Prefill, 1, 4096, 0),
+        make_graph(GraphKind::Prefill, 3, 512, 1024),
+    ] {
+        graphs.retain(|x| {
+            !(x.kind == g.kind
+                && x.batch_capacity == g.batch_capacity
+                && x.token_capacity == g.token_capacity
+                && x.packed_token_capacity == g.packed_token_capacity
+                && x.prefill_capacity == g.prefill_capacity
+                && x.draft_tokens == g.draft_tokens)
+        });
+        graphs.push(g);
+    }
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    let admit_prompt =
+        |sched: &mut RequestScheduler, len: usize, base: u32, cut_at: Option<usize>| {
+            let mut s = spec(len, 4);
+            s.prompt = (0..len as u32).map(|t| base + t).collect();
+            if let Some(pos) = cut_at {
+                s.message_boundaries = vec![pos];
+            }
+            sched.admit(s).unwrap()
+        };
+
+    let first_complete = admit_prompt(&mut sched, 300, 10_000, None);
+    let second_complete = admit_prompt(&mut sched, 400, 20_000, None);
+    let no_longer_completes = admit_prompt(&mut sched, 500, 30_000, None);
+    let shorter_cut = admit_prompt(&mut sched, 400, 40_000, Some(256));
+
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+    assert_eq!(
+        sched.checkpoint_cut(sched.request(shorter_cut).unwrap()),
+        Some(256),
+        "test setup must anchor a 256-token checkpoint cut on shorter_cut"
+    );
+
+    let plan = sched
+        .plan_packed_prefill_for_proposal(GraphKind::Prefill, 3, 512, 1024)
+        .expect("expected 3-lane packed prefill plan");
+    let slots: Vec<(u32, usize)> = plan
+        .lanes()
+        .iter()
+        .map(|l| (l.request.slot, l.tokens))
+        .collect();
+    assert_eq!(
+        slots,
+        vec![
+            (first_complete.slot, 300),
+            (second_complete.slot, 400),
+            (shorter_cut.slot, 256),
+        ],
+        "under remaining=324, no_longer_completes (slot={}, max_work=500>324) must not leapfrog shorter_cut (256<=324)",
+        no_longer_completes.slot
+    );
+}
