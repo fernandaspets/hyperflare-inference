@@ -17,6 +17,9 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{key} must be a string").into())
 }
+/// Destructive field extraction helpers: `decode` and `options` move owned fields out of
+/// `mut body: Value` once via `Map::remove`. Callers must read each taken key at most once,
+/// as subsequent lookups on `v` will observe `None` / `Value::Null`.
 fn take_value(v: &mut Value, key: &str) -> Value {
     v.as_object_mut()
         .and_then(|o| o.remove(key))
@@ -260,13 +263,16 @@ fn chat_messages(body: &mut Value) -> Result<Vec<Message>> {
             parts.push(Part::Reasoning(text));
         }
         if role == Role::Tool {
-            let content_val = take_value(&mut v, "content");
-            let (content, failed) = take_tool_parts(content_val)?;
+            // Preserve pre-move field validation order (`id` -> `name` -> `content` -> `is_error`).
+            let id = take_optional_id(&mut v, "tool_call_id")?;
+            let name = take_optional_id(&mut v, "name")?;
+            let (content, failed) = take_tool_parts(take_value(&mut v, "content"))?;
+            let is_error = flag(&v, "is_error", false)? || failed;
             parts.push(Part::ToolResult {
-                id: take_optional_id(&mut v, "tool_call_id")?,
-                name: take_optional_id(&mut v, "name")?,
+                id,
+                name,
                 content,
-                is_error: flag(&v, "is_error", false)? || failed,
+                is_error,
             });
         } else {
             let content_val = take_value(&mut v, "content");
@@ -345,10 +351,11 @@ fn anthropic_messages(body: &mut Value, hints: &mut Vec<(usize, usize)>) -> Resu
                         }
                     }
                     "tool_result" => {
+                        // Preserve `tool_use_id` -> `content` -> `is_error` validation order.
                         let id = take_field(&mut block, "tool_use_id")?;
-                        let is_error = flag(&block, "is_error", false)?;
                         let content =
                             take_plain_parts(take_value(&mut block, "content"), Protocol::Messages)?;
+                        let is_error = flag(&block, "is_error", false)?;
                         Part::ToolResult {
                             id: Some(id),
                             name: None,
@@ -449,10 +456,11 @@ fn responses_messages(
                 )
             }
             "function_call_output" | "custom_tool_call_output" => {
+                // Preserve `call_id` -> `output` -> `is_error` validation order.
                 let id = take_field(&mut item, "call_id")?;
-                let is_error = flag(&item, "is_error", false)?;
                 let content =
                     take_plain_parts(take_value(&mut item, "output"), Protocol::Responses)?;
+                let is_error = flag(&item, "is_error", false)?;
                 (
                     Role::Tool,
                     vec![Part::ToolResult {
@@ -3411,12 +3419,50 @@ mod native_prompt_tests {
                 },
             ])
         );
+
+        // Pin pre-move field validation order on doubly-invalid ToolResult inputs.
+        let chat_multi_fault = json!({
+            "messages": [{"role": "tool", "tool_call_id": 5, "content": 5, "is_error": "x"}]
+        });
+        assert_eq!(
+            decode(Protocol::Chat, chat_multi_fault, false)
+                .err()
+                .expect("invalid chat tool message must fail")
+                .to_string(),
+            "tool_call_id must be a string"
+        );
+        let msg_multi_fault = json!({
+            "max_tokens": 16,
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t", "content": 5, "is_error": "x"}]
+            }]
+        });
+        assert_eq!(
+            decode(Protocol::Messages, msg_multi_fault, false)
+                .err()
+                .expect("invalid messages tool_result must fail")
+                .to_string(),
+            "content must be text or an array"
+        );
+        let resp_multi_fault = json!({
+            "input": [{"type": "function_call_output", "call_id": "c", "output": 5, "is_error": "x"}]
+        });
+        assert_eq!(
+            decode(Protocol::Responses, resp_multi_fault, false)
+                .err()
+                .expect("invalid responses function_call_output must fail")
+                .to_string(),
+            "content must be text or an array"
+        );
     }
 
     #[test]
     #[ignore = "microbenchmark; run explicitly with -- --ignored --nocapture"]
     fn bench_protocol_decode_zero_clone() {
-        // Verbatim pre-change helpers for apples-to-apples A/B timing against zero-clone decode.
+        // Reduced pre-change cloning baseline covering the four benchmark payload schemas
+        // (omits unsupported-key rejection, grammar/format constraints, and namespaces that
+        // these four benchmark bodies do not exercise) for apples-to-apples clone-removal A/B.
         fn old_array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
             v.get(key)
                 .and_then(Value::as_array)

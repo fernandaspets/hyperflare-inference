@@ -2322,6 +2322,16 @@ impl Frontend {
         ids: &mut Vec<u32>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
+        if range.start > range.end || range.end > text.len() {
+            return Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                format!(
+                    "invalid ordinary text span {}..{} for length {}",
+                    range.start,
+                    range.end,
+                    text.len()
+                ),
+            ))));
+        }
         if range.start == range.end {
             return Ok(());
         }
@@ -2365,10 +2375,16 @@ impl Frontend {
         let mut total_bytes = 0usize;
         let mut max_span_bytes = 0usize;
         for (idx, span) in spans.iter().enumerate() {
-            debug_assert!(
-                span.start <= span.end,
-                "inverted ordinary span {span:?}"
-            );
+            if span.start > span.end || span.end > text.len() {
+                return Err(Error::frontend(FrontendError::Tokenizer(Failure::new(
+                    format!(
+                        "invalid ordinary span {}..{} for length {}",
+                        span.start,
+                        span.end,
+                        text.len()
+                    ),
+                ))));
+            }
             if span.start != span.end {
                 let len = span.end - span.start;
                 non_empty.push((idx, span.clone()));
@@ -4548,9 +4564,25 @@ mod tests {
         let (par_ext, _, par_ext_reused) = fe
             .render_chat_with_prefix(&extended, &opts, par_prefix.as_ref())
             .unwrap();
+        assert!(
+            seq_ext_reused > 0,
+            "expected incremental snapshot render to reuse prior prefix"
+        );
         assert_eq!(par_ext_reused, seq_ext_reused);
         assert_eq!(par_ext.text, seq_ext.text);
         assert_eq!(par_ext.token_ids, seq_ext.token_ids);
         assert_eq!(par_ext.message_boundaries, seq_ext.message_boundaries);
+    }
+
+    #[test]
+    fn ordinary_span_helpers_reject_inverted_and_oob_ranges_without_panicking() {
+        let frontend = role_frontend("");
+        let mut ids = Vec::new();
+        let mut offsets = Vec::new();
+        assert!(frontend.push_ordinary("hello", 4..2, &mut ids, &mut offsets).is_err());
+        assert!(frontend.push_ordinary("hello", 0..9, &mut ids, &mut offsets).is_err());
+        assert!(frontend.encode_ordinary_spans("hello", &[4..2]).is_err());
+        assert!(frontend.encode_ordinary_spans("hello", &[0..9]).is_err());
+        assert!(ids.is_empty() && offsets.is_empty());
     }
 }

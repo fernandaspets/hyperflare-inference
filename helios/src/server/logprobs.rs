@@ -81,7 +81,8 @@ fn push_u8_ascii(out: &mut String, b: u8) {
 }
 
 /// Appends `value` formatted identically to `serde_json::json!(value)` (`Number::from_f64(f64::from(value))`,
-/// or `null` for non-finite values) using a stack buffer with zero heap allocation.
+/// or `null` for non-finite values), using a 32-byte stack buffer on the fast path with a
+/// `serde_json::to_string` fallback.
 #[inline]
 fn push_f32_json(out: &mut String, value: f32) {
     struct StackBuf {

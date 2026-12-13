@@ -248,20 +248,20 @@ fn image_part_value(url: &str) -> Value {
     Value::Object(map)
 }
 
-fn content_from_iter<'a, I>(parts: I, len: usize, prepend_failure: bool) -> Result<Value>
+fn content_from_iter<'a, I>(parts: I, prepend_failure: bool) -> Result<Value>
 where
-    I: IntoIterator<Item = &'a Part>,
+    I: ExactSizeIterator<Item = &'a Part>,
 {
-    let total = len + usize::from(prepend_failure);
+    let total = parts.len() + usize::from(prepend_failure);
     if total == 0 {
         return Ok(Value::String(String::new()));
     }
-    let mut iter = parts.into_iter();
+    let mut iter = parts;
     if total == 1 {
         if prepend_failure {
             return Ok(Value::String("Tool execution failed:".into()));
         }
-        return match iter.next().unwrap() {
+        return match iter.next().expect("checked ExactSizeIterator len == 1") {
             Part::Text(text) => Ok(Value::String(text.clone())),
             Part::Image(url) => Ok(Value::Array(vec![image_part_value(url)])),
             _ => Err("tool result content must contain text or images".into()),
@@ -357,7 +357,7 @@ pub fn template_messages(
                 msg_hints.clear();
                 return Ok(());
             }
-            let content_val = content_from_iter(ordinary.iter().copied(), ordinary.len(), false)?;
+            let content_val = content_from_iter(ordinary.iter().copied(), false)?;
             ordinary.clear();
             let has_content = !matches!(&content_val, Value::String(s) if s.is_empty());
             let has_reasoning = reasoning.is_some();
@@ -374,7 +374,10 @@ pub fn template_messages(
                     map.insert("reasoning_content".into(), Value::String(r));
                 }
                 if has_tool_calls {
-                    map.insert("tool_calls".into(), Value::Array(std::mem::take(tool_calls)));
+                    map.insert(
+                        "tool_calls".into(),
+                        Value::Array(std::mem::take(tool_calls)),
+                    );
                 }
                 if !msg_hints.is_empty() {
                     map.insert(
@@ -458,8 +461,7 @@ pub fn template_messages(
                         &mut ordinary_hints,
                         &mut out,
                     )?;
-                    let content_val =
-                        content_from_iter(parts.iter(), parts.len(), *is_error && failure_text)?;
+                    let content_val = content_from_iter(parts.iter(), *is_error && failure_text)?;
                     let has_hint =
                         !hints.is_empty() && hints.contains(&(message_index, part_index + 1));
                     let mut result = Map::with_capacity(
@@ -478,7 +480,10 @@ pub fn template_messages(
                     }
                     if has_hint {
                         // Zero denotes a complete tool result, including its wrapper.
-                        result.insert("_checkpoint_hints".into(), Value::Array(vec![Value::from(0)]));
+                        result.insert(
+                            "_checkpoint_hints".into(),
+                            Value::Array(vec![Value::from(0)]),
+                        );
                     }
                     out.push(Value::Object(result));
                 }
@@ -1118,13 +1123,38 @@ mod tool_result_order_tests {
                 }],
                 phase: None,
             },
+            // Single-image tool result content exercises the 1-element `Part::Image` branch.
+            Message {
+                role: Role::Tool,
+                parts: vec![Part::ToolResult {
+                    id: Some("c3".into()),
+                    name: None,
+                    content: vec![Part::Image("data:image/png;base64,BBB".into())],
+                    is_error: false,
+                }],
+                phase: None,
+            },
             Message {
                 role: Role::Assistant,
                 parts: vec![],
                 phase: None,
             },
         ];
-        let hints = vec![(2, 1), (3, 1), (5, 1), (6, 1)];
+        // Include `(4, 6)` to pin a checkpoint hint on assistant text emitted after tool calls.
+        let hints = vec![(2, 1), (3, 1), (4, 6), (5, 1), (6, 1)];
+        for role in [
+            Role::System,
+            Role::Developer,
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+        ] {
+            assert_eq!(
+                Value::String(role_str(role).into()),
+                serde_json::to_value(role).unwrap(),
+                "role_str must match serde serialization for {role:?}"
+            );
+        }
         for failure_text in [false, true] {
             for tool_choice in [ToolChoice::Auto, ToolChoice::Required] {
                 let expected = reference_template_messages(
@@ -1237,7 +1267,10 @@ mod tool_result_order_tests {
                     parts: vec![Part::ToolResult {
                         id: Some(format!("t{turn}_{k}")),
                         name: None,
-                        content: vec![Part::Text(format!("Result {turn}/{k}:\n{}", "ok ".repeat(80)))],
+                        content: vec![Part::Text(format!(
+                            "Result {turn}/{k}:\n{}",
+                            "ok ".repeat(80)
+                        ))],
                         is_error: false,
                     }],
                     phase: None,
@@ -1259,20 +1292,56 @@ mod tool_result_order_tests {
                 "{label} parity mismatch"
             );
 
-            let t0 = std::time::Instant::now();
+            // Warm both paths and alternate order across rounds to avoid warm-up bias.
             let mut sink = 0usize;
-            for _ in 0..iters {
-                let v = reference_template_messages(msgs, ToolChoice::Auto, &[], true).unwrap();
-                sink ^= v.len();
+            for _ in 0..32 {
+                sink ^= reference_template_messages(msgs, ToolChoice::Auto, &[], true)
+                    .unwrap()
+                    .len();
+                sink ^= template_messages(msgs, ToolChoice::Auto, &[], true)
+                    .unwrap()
+                    .len();
             }
-            let base_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1000.0);
-
-            let t1 = std::time::Instant::now();
-            for _ in 0..iters {
-                let v = template_messages(msgs, ToolChoice::Auto, &[], true).unwrap();
-                sink ^= v.len();
+            let mut base_total_ns = 0u128;
+            let mut new_total_ns = 0u128;
+            const ROUNDS: usize = 4;
+            let per_round = iters / ROUNDS;
+            for round in 0..ROUNDS {
+                if round % 2 == 0 {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..per_round {
+                        sink ^= reference_template_messages(msgs, ToolChoice::Auto, &[], true)
+                            .unwrap()
+                            .len();
+                    }
+                    base_total_ns += t0.elapsed().as_nanos();
+                    let t1 = std::time::Instant::now();
+                    for _ in 0..per_round {
+                        sink ^= template_messages(msgs, ToolChoice::Auto, &[], true)
+                            .unwrap()
+                            .len();
+                    }
+                    new_total_ns += t1.elapsed().as_nanos();
+                } else {
+                    let t1 = std::time::Instant::now();
+                    for _ in 0..per_round {
+                        sink ^= template_messages(msgs, ToolChoice::Auto, &[], true)
+                            .unwrap()
+                            .len();
+                    }
+                    new_total_ns += t1.elapsed().as_nanos();
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..per_round {
+                        sink ^= reference_template_messages(msgs, ToolChoice::Auto, &[], true)
+                            .unwrap()
+                            .len();
+                    }
+                    base_total_ns += t0.elapsed().as_nanos();
+                }
             }
-            let new_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1000.0);
+            let total_iters = (per_round * ROUNDS) as f64;
+            let base_us = base_total_ns as f64 / (total_iters * 1000.0);
+            let new_us = new_total_ns as f64 / (total_iters * 1000.0);
             std::hint::black_box(sink);
             println!(
                 "BENCH {label} (msgs={}): base={base_us:.1} us/call new={new_us:.1} us/call speedup={:.2}x",
