@@ -18,7 +18,7 @@
 //! required: signed `Snapshot` and `Restore` CUDA graphs execute verbatim against valid
 //! physical `state_pool` row indices.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     Error, ExecutionError, Result,
@@ -127,8 +127,8 @@ pub(crate) struct HostSnapshotPlan {
     /// Maximum `Snapshot`/`Restore` graph `batch_capacity` permitted in the scheduler catalog.
     #[cfg(test)]
     pub(crate) max_scheduled_batch: usize,
-    /// Per-graph binding metadata indexed by `graph_index`.
-    bindings: HashMap<usize, ResolvedGraphBinding>,
+    /// Per-graph binding metadata indexed directly by `graph_index` (`manifest.graphs` position).
+    bindings: Vec<Option<ResolvedGraphBinding>>,
 }
 
 /// Direction of a prepared host-snapshot DMA transfer batch.
@@ -166,6 +166,30 @@ pub(crate) struct PreparedHostTransfer<'a> {
     pub(crate) copies: &'a [RowTransfer],
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) runs: &'a [RowTransferRun],
+}
+
+/// Parses `MemAvailable` and `MemTotal` from `/proc/meminfo`-formatted text, applies `clamp`,
+/// and computes the host-snapshot available-memory budget with zero service/system reserve —
+/// matching `flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)`.
+#[cfg(test)]
+fn available_host_memory_bytes_from(
+    meminfo: &str,
+    clamp: impl FnOnce(u64, u64) -> (u64, u64),
+) -> Option<u64> {
+    let total = meminfo.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == "MemTotal:").then_some(())?;
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        (fields.next()? == "kB").then_some(kib)?.checked_mul(1024)
+    })?;
+    let available = flare_selene::offload::available_memory(meminfo, usize::MAX).ok()? as u64;
+    let (clamped_avail, clamped_total) = clamp(available, total);
+    Some(flare_selene::offload::host_pool_budget_from(
+        clamped_avail,
+        clamped_total,
+        0,
+        false,
+    ))
 }
 
 /// Sample effective available host RAM in bytes on Linux, clamped to cgroup v1/v2 memory
@@ -521,10 +545,15 @@ impl HostSnapshotPlan {
 
     /// Plans a per-rank host-DRAM state-snapshot overflow tier for a DP-EP manifest.
     ///
-    /// Returns `None` (leaving the standard GPU VMM snapshot path active) whenever the
-    /// manifest is non-DP-EP, unaliased, lacks valid `state_pool` / `Snapshot` / `Restore`
-    /// bindings, cannot carve transfer rows within the 12.5% KV exclusion bound, or lacks
-    /// sufficient host RAM for [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`].
+    /// Accepts both VMM-aliased snapshot pools (alias width `>= MIN_ALIAS_PAGES_TO_ACTIVATE`)
+    /// and boot-allocated dedicated unaliased transfer-row manifests
+    /// (`snapshot_pages = [0..0; <= MAX_TRANSFER_ROWS]` with wide continuation rows).
+    /// Returns `None` whenever the manifest is non-DP-EP, non-dedicated unaliased, lacks valid
+    /// `state_pool` / `Snapshot` / `Restore` bindings, cannot carve transfer rows within the
+    /// 12.5% KV exclusion bound, or lacks sufficient host RAM for
+    /// [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`]. For VMM-aliased manifests, `None` leaves the GPU VMM
+    /// snapshot path active; for dedicated unaliased manifests, [`Self::plan_required`] converts
+    /// `None` into fail-closed [`ExecutionError::Capacity`].
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn plan(
         config: &ModelConfig,
@@ -617,7 +646,7 @@ impl HostSnapshotPlan {
         // - Fail closed (`None`) if any OTHER graph kind declares `PrefixStateRow` or
         //   `SnapshotStateRow`, because only `Snapshot` and `Restore` rewrite virtual host
         //   snapshot row IDs before `cuGraphLaunch`.
-        let mut bindings = HashMap::new();
+        let mut bindings = vec![None; manifest.graphs.len()];
         let mut snapshot_batches = Vec::new();
         let mut restore_batches = Vec::new();
         for (graph_index, graph) in manifest.graphs.iter().enumerate() {
@@ -634,7 +663,7 @@ impl HostSnapshotPlan {
             } else {
                 restore_batches.push(graph.batch_capacity);
             }
-            bindings.insert(graph_index, resolved);
+            bindings[graph_index] = Some(resolved);
         }
         let (min_required_batch, desired_transfer) =
             compute_transfer_row_bounds(&snapshot_batches, &restore_batches, physical_snapshots)?;
@@ -812,7 +841,8 @@ pub(crate) struct HostSnapshotRewriter {
     /// ascending `host_slot`s maximizes contiguous `(host_slot, gpu_state_row)` DMA runs.
     transfer_state_rows: Vec<u32>,
     usable_kv_pages: u32,
-    bindings: HashMap<usize, ResolvedGraphBinding>,
+    /// Dense O(1) lookup table indexed by `graph_index` (avoids per-launch HashMap hashing).
+    bindings: Vec<Option<ResolvedGraphBinding>>,
     scratch_lane_slots: Vec<u32>,
     scratch_unique_slots: Vec<u32>,
     scratch_copies: Vec<RowTransfer>,
@@ -880,12 +910,16 @@ impl HostSnapshotRewriter {
         uploads: &[Upload<'_>],
         frame_input: &mut [u8],
     ) -> Result<PreparedHostTransfer<'_>> {
-        let binding = self.bindings.get(&graph_index).ok_or_else(|| {
-            Error::execution(
-                ExecutionError::State,
-                "host snapshot overflow lacks resolved graph binding",
-            )
-        })?;
+        let binding = self
+            .bindings
+            .get(graph_index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "host snapshot overflow lacks resolved graph binding",
+                )
+            })?;
         if binding.kind != kind {
             return Err(Error::execution(
                 ExecutionError::State,
@@ -1497,6 +1531,7 @@ fn encode_int_le(dtype: Dtype, value: i64) -> Result<([u8; 8], usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use crate::execution::{GraphKind, Upload};
     use crate::model::{ParallelismContract, SamplingParameters, testing};
     use crate::scheduler::SchedulerLimits;
@@ -1677,8 +1712,16 @@ mod tests {
             .iter()
             .position(|g| g.kind == GraphKind::Restore && g.batch_capacity == 4)
             .unwrap();
-        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
-        let rest_live_buf = plan.bindings[&rest_idx].live_rows_buffer.as_str();
+        let snap_live_buf = plan.bindings[snap_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
+        let rest_live_buf = plan.bindings[rest_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
 
         // Simulated GPU state_pool and pinned host DRAM.
         let mut gpu_state_pool = vec![0u8; plan.physical_rows as usize * row_bytes];
@@ -1796,7 +1839,11 @@ mod tests {
             .iter()
             .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 4)
             .unwrap();
-        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
+        let snap_live_buf = plan.bindings[snap_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
         let snap_graph = &manifest.graphs[snap_idx];
         let live_bind = snap_graph.input_bindings.iter().find(|b| b.buffer_name == snap_live_buf).unwrap();
         let dest_bind = snap_graph.input_bindings.iter().find(|b| b.buffer_name == "state_destination_slots").unwrap();
@@ -1842,9 +1889,32 @@ mod tests {
     }
 
     #[test]
-    fn available_host_memory_bytes_matches_cgroup_clamped_selene_budget() {
+    fn available_host_memory_bytes_clamps_fake_cgroup_v1_and_v2_limits_and_bounds_plan() {
+        let gib = 1u64 << 30;
+        let meminfo = format!(
+            "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\n",
+            (256 * gib) / 1024,
+            (128 * gib) / 1024,
+            (200 * gib) / 1024,
+        );
+
+        // Cross-platform meminfo + clamp pipeline (exercises non-Linux targets too).
+        assert_eq!(
+            available_host_memory_bytes_from(&meminfo, |a, t| (a.min(t), t)),
+            Some(200 * gib)
+        );
+        assert_eq!(
+            available_host_memory_bytes_from(&meminfo, |a, t| (a.min(12 * gib), t.min(16 * gib))),
+            Some(12 * gib)
+        );
+        assert_eq!(
+            available_host_memory_bytes_from("MemTotal: 1024 kB\n", |a, t| (a, t)),
+            None
+        );
+
         #[cfg(target_os = "linux")]
         {
+            use std::fs;
             let selene_avail =
                 flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
                     .ok()
@@ -1854,9 +1924,77 @@ mod tests {
                 selene_avail.is_some(),
                 "host snapshot RAM probe must delegate to cgroup-clamped flare_selene budget"
             );
-            if let (Some(a), Some(b)) = (available_host_memory_bytes(), selene_avail) {
-                assert!(a > 0 && b > 0);
-            }
+
+            // Drive real fake cgroup v2 & v1 files through `flare_eos::clamp_linux_cgroup_memory_at`.
+            let root = std::env::temp_dir().join(format!(
+                "helios-host-snapshot-cgroup-test-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+
+            // 1. cgroup v2: parent limit 32 GiB, current 10 GiB, reclaimable inactive_file 4 GiB
+            //    -> effective used = 6 GiB -> clamped available = 26 GiB (not host's 200 GiB).
+            let v2_leaf = root.join("slice/leaf");
+            fs::create_dir_all(&v2_leaf).unwrap();
+            fs::write(root.join("slice/memory.max"), format!("{}\n", 32 * gib)).unwrap();
+            fs::write(root.join("slice/memory.current"), format!("{}\n", 10 * gib)).unwrap();
+            fs::write(
+                root.join("slice/memory.stat"),
+                format!("anon {}\ninactive_file {}\n", 6 * gib, 4 * gib),
+            )
+            .unwrap();
+            fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+            let v2_avail = available_host_memory_bytes_from(&meminfo, |a, t| {
+                flare_eos::clamp_linux_cgroup_memory_at(a, t, "0::/slice/leaf\n", &root)
+            });
+            assert_eq!(v2_avail, Some(26 * gib));
+
+            // 2. cgroup v2 tight cap (1 GiB limit, 900 MiB non-reclaimable -> 124 MiB free)
+            //    must cause `HostSnapshotPlan::plan` to refuse C1024 activation (`None`) instead
+            //    of planning against the host's unclamped 200 GiB.
+            let mib = 1u64 << 20;
+            fs::write(v2_leaf.join("memory.max"), format!("{}\n", gib)).unwrap();
+            fs::write(v2_leaf.join("memory.current"), format!("{}\n", 900 * mib)).unwrap();
+            fs::write(v2_leaf.join("memory.stat"), "inactive_file 0\n").unwrap();
+            let v2_tight = available_host_memory_bytes_from(&meminfo, |a, t| {
+                flare_eos::clamp_linux_cgroup_memory_at(a, t, "0::/slice/leaf\n", &root)
+            });
+            assert_eq!(v2_tight, Some(124 * mib));
+            let (config_c1024, manifest_c1024) =
+                dp_ep_fixture(256, 92_387, 2_797, 33, 3_043_840, false);
+            assert!(
+                HostSnapshotPlan::plan(&config_c1024, &manifest_c1024, v2_tight).is_none(),
+                "tight cgroup v2 cap ({v2_tight:?}) must block host-snapshot activation"
+            );
+            assert!(
+                HostSnapshotPlan::plan(&config_c1024, &manifest_c1024, v2_avail).is_some(),
+                "26 GiB cgroup v2 cap must permit host-snapshot activation"
+            );
+
+            // 3. cgroup v1: 16 GiB limit, 6 GiB usage, 2 GiB total_inactive_file -> 12 GiB free.
+            let v1_leaf = root.join("memory/job");
+            fs::create_dir_all(&v1_leaf).unwrap();
+            fs::write(
+                v1_leaf.join("memory.limit_in_bytes"),
+                format!("{}\n", 16 * gib),
+            )
+            .unwrap();
+            fs::write(
+                v1_leaf.join("memory.usage_in_bytes"),
+                format!("{}\n", 6 * gib),
+            )
+            .unwrap();
+            fs::write(
+                v1_leaf.join("memory.stat"),
+                format!("total_inactive_file {}\n", 2 * gib),
+            )
+            .unwrap();
+            let v1_avail = available_host_memory_bytes_from(&meminfo, |a, t| {
+                flare_eos::clamp_linux_cgroup_memory_at(a, t, "4:memory:/job\n", &root)
+            });
+            assert_eq!(v1_avail, Some(12 * gib));
+
+            let _ = fs::remove_dir_all(&root);
         }
     }
 
@@ -2149,8 +2287,16 @@ mod tests {
             .iter()
             .position(|g| g.kind == GraphKind::Restore && g.batch_capacity == 64)
             .unwrap();
-        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
-        let rest_live_buf = plan.bindings[&rest_idx].live_rows_buffer.as_str();
+        let snap_live_buf = plan.bindings[snap_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
+        let rest_live_buf = plan.bindings[rest_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
         let snap_graph = &manifest.graphs[snap_idx];
         let rest_graph = &manifest.graphs[rest_idx];
         let s_live_bind = snap_graph
@@ -2281,7 +2427,11 @@ mod tests {
             .iter()
             .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 4)
             .unwrap();
-        let g_live_buf = gap_plan.bindings[&g_snap_idx].live_rows_buffer.as_str();
+        let g_live_buf = gap_plan.bindings[g_snap_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
         let g_snap = &man_gap.graphs[g_snap_idx];
         let gl_bind = g_snap.input_bindings.iter().find(|b| b.buffer_name == g_live_buf).unwrap();
         let gd_bind = g_snap
@@ -2363,8 +2513,16 @@ mod tests {
             .iter()
             .position(|g| g.kind == GraphKind::Restore && g.batch_capacity == 64)
             .unwrap();
-        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
-        let rest_live_buf = plan.bindings[&rest_idx].live_rows_buffer.as_str();
+        let snap_live_buf = plan.bindings[snap_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
+        let rest_live_buf = plan.bindings[rest_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
         let s_live_bind = manifest.graphs[snap_idx]
             .input_bindings
             .iter()
@@ -2576,13 +2734,17 @@ mod tests {
             .iter()
             .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 4)
             .unwrap();
-        plan.bindings.get_mut(&snap_idx).unwrap().state_row_dtype = Dtype::Int32;
+        plan.bindings[snap_idx].as_mut().unwrap().state_row_dtype = Dtype::Int32;
         plan.transfer_state_rows[1] = u32::MAX;
         let mut rewriter = HostSnapshotRewriter::from_plan(
             &plan,
             HostChunkGeometry::new(128, HOST_ALLOC_CHUNK_ROWS),
         );
-        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
+        let snap_live_buf = plan.bindings[snap_idx]
+            .as_ref()
+            .unwrap()
+            .live_rows_buffer
+            .as_str();
         let s_live_bind = manifest.graphs[snap_idx]
             .input_bindings
             .iter()

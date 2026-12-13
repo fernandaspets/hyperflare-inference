@@ -61,9 +61,19 @@ fn usage() -> String {
     )
 }
 
-/// CLI entry point for `dp_ep_trace_sim`.
-pub fn run_cli() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+struct ParsedCliArgs {
+    input_path: PathBuf,
+    hardware_profile: String,
+    json_out: Option<PathBuf>,
+    cfg: SimConfig,
+}
+
+enum CliAction {
+    Help,
+    Run(Box<ParsedCliArgs>),
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mut input_path: Option<PathBuf> = None;
     let mut hardware_profile = DEFAULT_HARDWARE_PROFILE.to_string();
     let mut concurrency: usize = 512;
@@ -96,8 +106,7 @@ pub fn run_cli() -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("{}", usage());
-                return Ok(());
+                return Ok(CliAction::Help);
             }
             "--input" => {
                 i += 1;
@@ -301,21 +310,11 @@ pub fn run_cli() -> Result<()> {
     if !output_scale.is_finite() || output_scale <= 0.0 {
         return Err(format!("--output-scale must be finite and > 0 (got {output_scale})").into());
     }
-
-    let profile = HardwareProfile::from_name(&hardware_profile)?;
-    let raw = if input_path.as_os_str() == "-" {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("reading workload from stdin: {e}"))?;
-        buf
-    } else {
-        std::fs::read_to_string(&input_path)
-            .map_err(|e| format!("reading {}: {e}", input_path.display()))?
-    };
-    let workload: SimWorkload =
-        serde_json::from_str(&raw).map_err(|e| format!("parsing workload JSON: {e}"))?;
-    let traces = prepare_workload(&workload, output_scale, profile.max_sequence_tokens);
+    if host_snapshot_dedicated_rows && host_snapshot_rows_override.unwrap_or(0) == 0 {
+        return Err(
+            "--host-snapshot-dedicated requires --host-snapshot-rows <N> with N > 0".into(),
+        );
+    }
 
     let cfg = SimConfig {
         concurrency,
@@ -343,11 +342,44 @@ pub fn run_cli() -> Result<()> {
         host_kv_shared,
         simulate_restart,
     };
+    Ok(CliAction::Run(Box::new(ParsedCliArgs {
+        input_path,
+        hardware_profile,
+        json_out,
+        cfg,
+    })))
+}
 
-    let report = run_simulation(&traces, &profile, &cfg)?;
+/// CLI entry point for `dp_ep_trace_sim`.
+pub fn run_cli() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = match parse_cli_args(&args)? {
+        CliAction::Help => {
+            println!("{}", usage());
+            return Ok(());
+        }
+        CliAction::Run(parsed) => parsed,
+    };
+
+    let profile = HardwareProfile::from_name(&parsed.hardware_profile)?;
+    let raw = if parsed.input_path.as_os_str() == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("reading workload from stdin: {e}"))?;
+        buf
+    } else {
+        std::fs::read_to_string(&parsed.input_path)
+            .map_err(|e| format!("reading {}: {e}", parsed.input_path.display()))?
+    };
+    let workload: SimWorkload =
+        serde_json::from_str(&raw).map_err(|e| format!("parsing workload JSON: {e}"))?;
+    let traces = prepare_workload(&workload, parsed.cfg.output_scale, profile.max_sequence_tokens);
+
+    let report = run_simulation(&traces, &profile, &parsed.cfg)?;
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("serializing report JSON: {e}"))?;
-    if let Some(path) = json_out {
+    if let Some(path) = parsed.json_out {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("creating {}: {e}", parent.display()))?;
@@ -896,6 +928,50 @@ mod tests {
             "shared host KV ({:.1}% cached) must outperform per-rank ({:.1}% cached) after restart",
             stage_b.window.cached_pct,
             stage_a.window.cached_pct,
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_handles_host_snapshot_dedicated_flag_and_rejects_missing_rows() {
+        let ok_args: Vec<String> = [
+            "--input",
+            "-",
+            "--host-snapshot-rows",
+            "4096",
+            "--host-snapshot-dedicated",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = match super::parse_cli_args(&ok_args).expect("valid dedicated CLI args") {
+            super::CliAction::Run(p) => p,
+            super::CliAction::Help => panic!("unexpected Help action"),
+        };
+        assert_eq!(parsed.cfg.host_snapshot_rows_override, Some(4096));
+        assert!(parsed.cfg.host_snapshot_dedicated_rows);
+
+        let missing_rows: Vec<String> = ["--input", "-", "--host-snapshot-dedicated"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(
+            super::parse_cli_args(&missing_rows).is_err(),
+            "--host-snapshot-dedicated without --host-snapshot-rows must fail closed at CLI parse"
+        );
+
+        let zero_rows: Vec<String> = [
+            "--input",
+            "-",
+            "--host-snapshot-rows",
+            "0",
+            "--host-snapshot-dedicated",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(
+            super::parse_cli_args(&zero_rows).is_err(),
+            "--host-snapshot-dedicated with --host-snapshot-rows 0 must fail closed at CLI parse"
         );
     }
 }
