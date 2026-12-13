@@ -92,12 +92,58 @@ struct CachedServiceRate {
     rates: (Option<f64>, Option<f64>),
 }
 
+/// Precomputed fixed-width packed speculative shape entry cached per
+/// `(catalog_gen, decode_cost_gen)` so `apply_fixed_width_speculative_delivery_references`
+/// avoids repeated `ActionCosts::packed_round_shapes` iteration and linear
+/// `packed_grammar_width_for_shape` scans.
+#[derive(Clone, Copy)]
+struct CachedPackedShape {
+    batch: usize,
+    drafts: usize,
+    tokens: usize,
+    nanos: u64,
+    max_tokens: usize,
+    grammar_proposal: usize,
+}
+
+/// Dominance-pruned `(tok_cap, valid_max_base_cap, min_nanos)` entry for
+/// `compute_service_rates` under `speculative_fixed_width.is_some()`.
+///
+/// A request with remaining token budget `base_cap` may use this entry iff
+/// `base_cap <= valid_max_base_cap`, yielding `tokens = base_cap.min(tok_cap)`
+/// at duration `min_nanos`.
+#[derive(Clone, Copy)]
+struct FixedSpecMinEntry {
+    tok_cap: usize,
+    valid_max_base_cap: usize,
+    nanos: u64,
+}
+
+/// Reusable per-call scratch vectors held inside `ServiceRateCache` to avoid
+/// heap allocations and unconditional 24 KiB stack zeroing in
+/// `apply_fixed_width_speculative_delivery_references`.
+#[derive(Default)]
+struct DeliveryRefScratch {
+    lanes: Vec<(usize, usize, bool)>,
+    eligible: Vec<(usize, usize)>,
+    sorted_lengths: Vec<usize>,
+    prefix: Vec<usize>,
+    best: Vec<(f64, f64)>,
+}
+
 pub(super) struct ServiceRateCache {
     entries: Vec<Option<CachedServiceRate>>,
     spec_table_gen: Option<(u64, u64)>,
     spec_min_by_width: Vec<(usize, u64)>,
     spec_min_by_width_grammar: Vec<(usize, usize, u64)>,
     spec_grammar_built: bool,
+    spec_fixed_shapes_gen: Option<(u64, u64)>,
+    spec_fixed_shapes: Vec<CachedPackedShape>,
+    spec_fixed_min_gen: Option<(u64, u64)>,
+    spec_fixed_min: Vec<FixedSpecMinEntry>,
+    spec_fixed_min_grammar: Vec<FixedSpecMinEntry>,
+    spec_fixed_min_grammar_built: bool,
+    delivery_scratch: DeliveryRefScratch,
 }
 
 impl ServiceRateCache {
@@ -108,6 +154,13 @@ impl ServiceRateCache {
             spec_min_by_width: Vec::new(),
             spec_min_by_width_grammar: Vec::new(),
             spec_grammar_built: false,
+            spec_fixed_shapes_gen: None,
+            spec_fixed_shapes: Vec::new(),
+            spec_fixed_min_gen: None,
+            spec_fixed_min: Vec::new(),
+            spec_fixed_min_grammar: Vec::new(),
+            spec_fixed_min_grammar_built: false,
+            delivery_scratch: DeliveryRefScratch::default(),
         }
     }
 
@@ -124,6 +177,151 @@ impl ServiceRateCache {
         self.spec_min_by_width.clear();
         self.spec_min_by_width_grammar.clear();
         self.spec_grammar_built = false;
+        self.spec_fixed_shapes_gen = None;
+        self.spec_fixed_shapes.clear();
+        self.spec_fixed_min_gen = None;
+        self.spec_fixed_min.clear();
+        self.spec_fixed_min_grammar.clear();
+        self.spec_fixed_min_grammar_built = false;
+    }
+
+    fn ensure_spec_fixed_shapes(&mut self, scheduler: &RequestScheduler) {
+        let gen_key = (scheduler.catalog_gen, scheduler.costs.decode_cost_gen());
+        if self.spec_fixed_shapes_gen == Some(gen_key) {
+            return;
+        }
+        self.spec_fixed_shapes_gen = Some(gen_key);
+        self.spec_fixed_shapes.clear();
+        for shape in scheduler.costs.packed_round_shapes() {
+            if shape.nanos == 0 {
+                continue;
+            }
+            let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
+            let grammar_width = scheduler.packed_grammar_width_for_shape(
+                shape.batch,
+                shape.drafts,
+                shape.width,
+                shape.tokens,
+            );
+            let grammar_proposal = max_tokens.min(grammar_width.max(1));
+            self.spec_fixed_shapes.push(CachedPackedShape {
+                batch: shape.batch,
+                drafts: shape.drafts,
+                tokens: shape.tokens,
+                nanos: shape.nanos,
+                max_tokens,
+                grammar_proposal,
+            });
+        }
+    }
+
+    fn insert_pruned_fixed_min(
+        table: &mut Vec<FixedSpecMinEntry>,
+        tok_cap: usize,
+        valid_max_base_cap: usize,
+        nanos: u64,
+    ) {
+        // Skip if an existing entry for the same `tok_cap` has >= cap and <= nanos.
+        for existing in table.iter_mut() {
+            if existing.tok_cap != tok_cap {
+                continue;
+            }
+            if existing.valid_max_base_cap == valid_max_base_cap {
+                existing.nanos = existing.nanos.min(nanos);
+                return;
+            }
+            if existing.valid_max_base_cap >= valid_max_base_cap && existing.nanos <= nanos {
+                return;
+            }
+        }
+        // Remove any existing entries strictly dominated by the new entry.
+        table.retain(|e| {
+            !(e.tok_cap == tok_cap
+                && e.valid_max_base_cap <= valid_max_base_cap
+                && e.nanos >= nanos)
+        });
+        table.push(FixedSpecMinEntry {
+            tok_cap,
+            valid_max_base_cap,
+            nanos,
+        });
+    }
+
+    fn ensure_spec_fixed_min(&mut self, scheduler: &RequestScheduler) {
+        let gen_key = (scheduler.catalog_gen, scheduler.costs.decode_cost_gen());
+        if self.spec_fixed_min_gen == Some(gen_key) {
+            return;
+        }
+        self.spec_fixed_min_gen = Some(gen_key);
+        self.spec_fixed_min.clear();
+        self.spec_fixed_min_grammar.clear();
+        self.spec_fixed_min_grammar_built = false;
+        for &(batch, ref widths) in &scheduler.speculative_catalog {
+            for &width in widths {
+                if width == 0 {
+                    continue;
+                }
+                for shape in scheduler.costs.packed_round_shapes() {
+                    if shape.nanos == 0 || shape.batch != batch || shape.width != width {
+                        continue;
+                    }
+                    let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
+                    let valid_max_base_cap = if max_tokens <= shape.tokens {
+                        usize::MAX
+                    } else {
+                        shape.tokens
+                    };
+                    Self::insert_pruned_fixed_min(
+                        &mut self.spec_fixed_min,
+                        width,
+                        valid_max_base_cap,
+                        shape.nanos,
+                    );
+                }
+            }
+        }
+    }
+
+    fn ensure_spec_fixed_min_grammar(&mut self, scheduler: &RequestScheduler) {
+        self.ensure_spec_fixed_min(scheduler);
+        if self.spec_fixed_min_grammar_built {
+            return;
+        }
+        self.spec_fixed_min_grammar_built = true;
+        self.spec_fixed_min_grammar.clear();
+        for &(batch, ref widths) in &scheduler.speculative_catalog {
+            for &width in widths {
+                if width == 0 {
+                    continue;
+                }
+                let batch_gw = scheduler.packed_grammar_width_for_batch_width(batch, width);
+                let tok_cap = width.min(batch_gw.max(1));
+                for shape in scheduler.costs.packed_round_shapes() {
+                    if shape.nanos == 0 || shape.batch != batch || shape.width != width {
+                        continue;
+                    }
+                    let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
+                    let shape_gw = scheduler.packed_grammar_width_for_shape(
+                        shape.batch,
+                        shape.drafts,
+                        shape.width,
+                        shape.tokens,
+                    );
+                    let shape_proposal = max_tokens.min(shape_gw.max(1));
+                    let valid_max_base_cap = if shape_proposal <= shape.tokens {
+                        usize::MAX
+                    } else {
+                        shape.tokens
+                    };
+                    Self::insert_pruned_fixed_min(
+                        &mut self.spec_fixed_min_grammar,
+                        tok_cap,
+                        valid_max_base_cap,
+                        shape.nanos,
+                    );
+                }
+            }
+        }
     }
 
     fn ensure_spec_min_by_width(&mut self, scheduler: &RequestScheduler) {
@@ -374,25 +572,27 @@ impl RequestScheduler {
         (references, batch_ms)
     }
 
-    /// Stack-backed fixed-width speculative per-slot best-cost scan used when
-    /// `self.speculative_fixed_width.is_some()`. Kept out-of-line so non-fixed-width
-    /// callers never reserve or initialize its stack buffers.
+    /// Fixed-width speculative per-slot best-cost scan used when
+    /// `self.speculative_fixed_width.is_some()`. Uses cached packed shape descriptors,
+    /// an O(1)-per-shape uniform fast path, a bounded `0..=64` counting histogram on
+    /// heterogeneous waves (with automatic sorted fallback above 64), and recycled
+    /// scratch buffers inside `ServiceRateCache`.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn apply_fixed_width_speculative_delivery_references(
         &self,
         mask: LaneMask,
+        streams: usize,
         rates: &[Option<f64>],
-        uniform_best: (f64, f64),
+        mut uniform_best: (f64, f64),
         count: f64,
         base_excluded: f64,
         base_share: f64,
         best_decode: &mut (f64, f64, u64),
         references: &mut [Option<DeliveryReference>],
     ) {
-        let mut best_out = [(f64::INFINITY, 0.0f64); REQUEST_LANES];
-        let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
-        let mut sorted_lengths = [0usize; REQUEST_LANES];
-        let mut prefix = [0usize; REQUEST_LANES + 1];
+        const HIST_MAX_TOKENS: usize = 64;
+        let lanes = self.slots.len();
         let update_best = |entry: &mut (f64, f64), nanos: u64, served: usize| {
             if nanos == 0 || served == 0 {
                 return;
@@ -413,91 +613,262 @@ impl RequestScheduler {
                 *best_decode = (cost, served, nanos);
             }
         };
-        for shape in self.costs.packed_round_shapes() {
-            if shape.nanos == 0 {
-                continue;
-            }
-            let ns = shape.nanos;
-            let grammar_width = self.packed_grammar_width_for_shape(
-                shape.batch,
-                shape.drafts,
-                shape.width,
-                shape.tokens,
-            );
-            let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
-            let mut n = 0usize;
-            let mut total_tokens = 0usize;
+
+        let mut has_per_slot_best = false;
+        {
+            let mut cache_guard = self.service_rate_cache.borrow_mut();
+            cache_guard.ensure_spec_fixed_shapes(self);
+            let ServiceRateCache {
+                ref spec_fixed_shapes,
+                ref mut delivery_scratch,
+                ..
+            } = *cache_guard;
+
+            // Pre-extract per-lane remaining budget once instead of calling
+            // `speculative_tokens_with_grammar` O(shapes * streams) times.
+            delivery_scratch.lanes.clear();
+            let mut grammar_count = 0usize;
+            let mut min_unconstrained_cap = usize::MAX;
+            let mut max_unconstrained_cap = 0usize;
+            let mut min_grammar_cap = usize::MAX;
+            let mut max_grammar_cap = 0usize;
             for slot in policy::bits(mask) {
-                let length = self.speculative_tokens_with_grammar(
-                    self.slots[slot].request.as_ref().unwrap(),
-                    max_tokens,
-                    grammar_width,
-                );
-                if shape.drafts + 1 >= length && shape.tokens >= length {
-                    eligible_lanes[n] = (slot, length);
-                    sorted_lengths[n] = length;
-                    total_tokens += length;
-                    n += 1;
+                let req = self.slots[slot].request.as_ref().unwrap();
+                let context = self.limits.max_sequence_tokens - req.scheduled_consumed as usize;
+                let output = ((req.max_new_tokens - req.generated_tokens) as usize)
+                    .saturating_sub(self.pending_ceiling(req));
+                let base_cap = context.min(output);
+                let gram = req.grammar_constrained;
+                if gram {
+                    grammar_count += 1;
+                    min_grammar_cap = min_grammar_cap.min(base_cap);
+                    max_grammar_cap = max_grammar_cap.max(base_cap);
+                } else {
+                    min_unconstrained_cap = min_unconstrained_cap.min(base_cap);
+                    max_unconstrained_cap = max_unconstrained_cap.max(base_cap);
                 }
+                delivery_scratch.lanes.push((slot, base_cap, gram));
             }
-            if n == 0 {
-                continue;
-            }
-            if total_tokens <= shape.tokens {
-                let served = shape.batch.min(n);
-                consider_decode(ns, served);
-                for &(slot, _) in &eligible_lanes[..n] {
-                    update_best(&mut best_out[slot], ns, served);
-                }
-            } else {
-                let lengths = &mut sorted_lengths[..n];
-                lengths.sort_unstable();
-                prefix[0] = 0;
-                let (mut max_served, mut used) = (0usize, 0usize);
-                for &length in lengths.iter() {
-                    if max_served < shape.batch && used + length <= shape.tokens {
-                        used += length;
-                        max_served += 1;
-                        prefix[max_served] = used;
+
+            for &shape in spec_fixed_shapes {
+                let ns = shape.nanos;
+                // Determine if every lane in `mask` produces the exact same
+                // speculative token length for this shape.
+                let uniform_len = if grammar_count == 0 {
+                    if min_unconstrained_cap >= shape.max_tokens {
+                        Some(shape.max_tokens)
+                    } else if min_unconstrained_cap == max_unconstrained_cap {
+                        Some(min_unconstrained_cap)
                     } else {
-                        break;
+                        None
+                    }
+                } else if grammar_count == streams {
+                    if min_grammar_cap >= shape.grammar_proposal {
+                        Some(shape.grammar_proposal)
+                    } else if min_grammar_cap == max_grammar_cap {
+                        Some(min_grammar_cap)
+                    } else {
+                        None
+                    }
+                } else if shape.grammar_proposal == shape.max_tokens {
+                    let min_all = min_unconstrained_cap.min(min_grammar_cap);
+                    let max_all = max_unconstrained_cap.max(max_grammar_cap);
+                    if min_all >= shape.max_tokens {
+                        Some(shape.max_tokens)
+                    } else if min_all == max_all {
+                        Some(min_all)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(u_len) = uniform_len
+                    && shape.batch >= 1
+                {
+                    if shape.drafts + 1 >= u_len && shape.tokens >= u_len {
+                        let served = if streams.saturating_mul(u_len) <= shape.tokens {
+                            shape.batch.min(streams)
+                        } else {
+                            shape.batch.min(shape.tokens / u_len).min(streams)
+                        };
+                        consider_decode(ns, served);
+                        update_best(&mut uniform_best, ns, served);
+                    }
+                    continue;
+                }
+
+                // Heterogeneous path: scan pre-extracted lane tuples once.
+                let use_hist = shape.max_tokens <= HIST_MAX_TOKENS;
+                let mut hist = [0usize; HIST_MAX_TOKENS + 1];
+                delivery_scratch.eligible.clear();
+                if !use_hist {
+                    delivery_scratch.sorted_lengths.clear();
+                }
+                let mut total_tokens = 0usize;
+                for &(slot, base_cap, gram) in &delivery_scratch.lanes {
+                    let length = if gram {
+                        base_cap.min(shape.grammar_proposal)
+                    } else {
+                        base_cap.min(shape.max_tokens)
+                    };
+                    if shape.drafts + 1 >= length && shape.tokens >= length {
+                        delivery_scratch.eligible.push((slot, length));
+                        if use_hist {
+                            hist[length] += 1;
+                        } else {
+                            delivery_scratch.sorted_lengths.push(length);
+                        }
+                        total_tokens += length;
                     }
                 }
-                consider_decode(ns, max_served);
-                let prefix_slice = &prefix[..=max_served];
-                for &(slot, lane_len) in &eligible_lanes[..n] {
-                    let served = fixed_width_served_for_lane(
-                        lengths,
-                        prefix_slice,
-                        max_served,
-                        shape.batch,
-                        shape.tokens,
-                        lane_len,
-                    );
-                    update_best(&mut best_out[slot], ns, served);
+                let n = delivery_scratch.eligible.len();
+                if n == 0 {
+                    continue;
+                }
+                if total_tokens <= shape.tokens {
+                    let served = shape.batch.min(n);
+                    consider_decode(ns, served);
+                    if n == streams {
+                        update_best(&mut uniform_best, ns, served);
+                    } else {
+                        if !has_per_slot_best {
+                            delivery_scratch.best.clear();
+                            delivery_scratch.best.resize(lanes, (f64::INFINITY, 0.0f64));
+                            has_per_slot_best = true;
+                        }
+                        for &(slot, _) in &delivery_scratch.eligible {
+                            update_best(&mut delivery_scratch.best[slot], ns, served);
+                        }
+                    }
+                } else if use_hist {
+                    if !has_per_slot_best {
+                        delivery_scratch.best.clear();
+                        delivery_scratch.best.resize(lanes, (f64::INFINITY, 0.0f64));
+                        has_per_slot_best = true;
+                    }
+                    let max_t = shape.max_tokens;
+                    delivery_scratch.prefix.clear();
+                    delivery_scratch.prefix.push(0);
+                    let (mut max_served, mut used, mut cutoff_len) = (0usize, 0usize, 0usize);
+                    'hist: for (len, &cnt) in hist[..=max_t].iter().enumerate() {
+                        if cnt == 0 {
+                            continue;
+                        }
+                        for _ in 0..cnt {
+                            if max_served < shape.batch && used + len <= shape.tokens {
+                                used += len;
+                                max_served += 1;
+                                cutoff_len = len;
+                                delivery_scratch.prefix.push(used);
+                            } else {
+                                break 'hist;
+                            }
+                        }
+                    }
+                    consider_decode(ns, max_served);
+                    let mut served_by_len = [0usize; HIST_MAX_TOKENS + 1];
+                    let prefix = &delivery_scratch.prefix;
+                    for (len, &cnt) in hist[..=max_t].iter().enumerate() {
+                        if cnt == 0 {
+                            continue;
+                        }
+                        served_by_len[len] = if shape.batch <= 1 || max_served == 0 {
+                            1
+                        } else if len <= cutoff_len {
+                            max_served
+                        } else {
+                            let budget = shape.tokens - len;
+                            let limit = (max_served - 1).min(shape.batch - 1);
+                            let k = prefix[..=limit].partition_point(|&p| p <= budget) - 1;
+                            1 + k
+                        };
+                    }
+                    for &(slot, lane_len) in &delivery_scratch.eligible {
+                        update_best(
+                            &mut delivery_scratch.best[slot],
+                            ns,
+                            served_by_len[lane_len],
+                        );
+                    }
+                } else {
+                    if !has_per_slot_best {
+                        delivery_scratch.best.clear();
+                        delivery_scratch.best.resize(lanes, (f64::INFINITY, 0.0f64));
+                        has_per_slot_best = true;
+                    }
+                    let lengths = &mut delivery_scratch.sorted_lengths;
+                    lengths.sort_unstable();
+                    delivery_scratch.prefix.clear();
+                    delivery_scratch.prefix.push(0);
+                    let (mut max_served, mut used) = (0usize, 0usize);
+                    for &length in lengths.iter() {
+                        if max_served < shape.batch && used + length <= shape.tokens {
+                            used += length;
+                            max_served += 1;
+                            delivery_scratch.prefix.push(used);
+                        } else {
+                            break;
+                        }
+                    }
+                    consider_decode(ns, max_served);
+                    for &(slot, lane_len) in &delivery_scratch.eligible {
+                        let served = fixed_width_served_for_lane(
+                            lengths,
+                            &delivery_scratch.prefix,
+                            max_served,
+                            shape.batch,
+                            shape.tokens,
+                            lane_len,
+                        );
+                        update_best(&mut delivery_scratch.best[slot], ns, served);
+                    }
                 }
             }
         }
-        for slot in policy::bits(mask) {
-            let mut entry = best_out[slot];
-            if uniform_best.0 < entry.0
-                || (uniform_best.0 == entry.0 && uniform_best.1 > entry.1)
-            {
-                entry = uniform_best;
+
+        if has_per_slot_best {
+            let cache_guard = self.service_rate_cache.borrow();
+            let best = &cache_guard.delivery_scratch.best;
+            for slot in policy::bits(mask) {
+                let mut entry = best[slot];
+                if uniform_best.0 < entry.0
+                    || (uniform_best.0 == entry.0 && uniform_best.1 > entry.1)
+                {
+                    entry = uniform_best;
+                }
+                let (per_delivery_ms, served) = entry;
+                references[slot] = if per_delivery_ms.is_finite() {
+                    Some(DeliveryReference {
+                        excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
+                        served_share: (served / count).min(1.0),
+                    })
+                } else {
+                    let r = rates[slot].unwrap();
+                    Some(DeliveryReference {
+                        excluded_wait_ms: base_excluded / r,
+                        served_share: base_share,
+                    })
+                };
             }
-            let (per_delivery_ms, served) = entry;
-            references[slot] = if per_delivery_ms.is_finite() {
-                Some(DeliveryReference {
-                    excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
-                    served_share: (served / count).min(1.0),
-                })
-            } else {
+        } else if uniform_best.0.is_finite() {
+            let (per_delivery_ms, served) = uniform_best;
+            let reference = Some(DeliveryReference {
+                excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
+                served_share: (served / count).min(1.0),
+            });
+            for slot in policy::bits(mask) {
+                references[slot] = reference;
+            }
+        } else {
+            for slot in policy::bits(mask) {
                 let r = rates[slot].unwrap();
-                Some(DeliveryReference {
+                references[slot] = Some(DeliveryReference {
                     excluded_wait_ms: base_excluded / r,
                     served_share: base_share,
-                })
-            };
+                });
+            }
         }
     }
 
@@ -619,6 +990,7 @@ impl RequestScheduler {
             if matches!(kind, GraphKind::Speculative) && self.speculative_fixed_width.is_some() {
                 self.apply_fixed_width_speculative_delivery_references(
                     mask,
+                    streams,
                     rates,
                     uniform_best,
                     count,
@@ -943,25 +1315,52 @@ impl RequestScheduler {
                     }
                 }
             } else {
-                for &(batch, ref widths) in &self.speculative_catalog {
-                    for &width in widths {
-                        let grammar_width = if request.grammar_constrained {
-                            self.packed_grammar_width_for_batch_width(batch, width)
-                        } else {
-                            0
-                        };
-                        let tokens =
-                            self.speculative_tokens_with_grammar(request, width, grammar_width);
-                        if tokens > 0 {
-                            let curve_ref = curve
-                                .get_or_insert_with(|| self.powered_curve_stack(request, false));
-                            consider(
-                                GraphKind::Speculative,
-                                batch,
-                                width,
-                                super::rounds::forecast_tokens(curve_ref.as_slice(), tokens),
-                                true,
-                            );
+                let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
+                let output = ((request.max_new_tokens - request.generated_tokens) as usize)
+                    .saturating_sub(self.pending_ceiling(request));
+                let base_cap = context.min(output);
+                if base_cap > 0 {
+                    if request.grammar_constrained {
+                        self.service_rate_cache
+                            .borrow_mut()
+                            .ensure_spec_fixed_min_grammar(self);
+                        let cache = self.service_rate_cache.borrow();
+                        for &entry in &cache.spec_fixed_min_grammar {
+                            if base_cap > entry.valid_max_base_cap {
+                                continue;
+                            }
+                            let tokens = base_cap.min(entry.tok_cap);
+                            if tokens > 0 {
+                                let curve_ref = curve.get_or_insert_with(|| {
+                                    self.powered_curve_stack(request, false)
+                                });
+                                let expected =
+                                    super::rounds::forecast_tokens(curve_ref.as_slice(), tokens);
+                                let per_ms = 1e6 / entry.nanos as f64;
+                                token_rate = token_rate.max(expected * per_ms);
+                                delivery_rate = delivery_rate.max(per_ms);
+                            }
+                        }
+                    } else {
+                        self.service_rate_cache
+                            .borrow_mut()
+                            .ensure_spec_fixed_min(self);
+                        let cache = self.service_rate_cache.borrow();
+                        for &entry in &cache.spec_fixed_min {
+                            if base_cap > entry.valid_max_base_cap {
+                                continue;
+                            }
+                            let tokens = base_cap.min(entry.tok_cap);
+                            if tokens > 0 {
+                                let curve_ref = curve.get_or_insert_with(|| {
+                                    self.powered_curve_stack(request, false)
+                                });
+                                let expected =
+                                    super::rounds::forecast_tokens(curve_ref.as_slice(), tokens);
+                                let per_ms = 1e6 / entry.nanos as f64;
+                                token_rate = token_rate.max(expected * per_ms);
+                                delivery_rate = delivery_rate.max(per_ms);
+                            }
                         }
                     }
                 }
@@ -1031,7 +1430,24 @@ impl RequestScheduler {
 
     pub(super) fn projected_service(&self, request: &LiveRequest) -> ServiceAccounting {
         let mut service = request.accounting.service;
+        if self.submissions.is_empty() {
+            return service;
+        }
         let slot = request.handle.slot as usize;
+        if service.tokens.is_none() && service.deliveries.is_none() {
+            #[cfg(debug_assertions)]
+            for submission in self.submissions.values() {
+                if submission.participants[slot].is_some_and(|p| p.handle == request.handle)
+                    && submission.estimated_duration_ns > 0
+                {
+                    debug_assert_eq!(
+                        submission.lane_mask.contains(slot),
+                        submission.lanes.iter().any(|l| l.request == request.handle)
+                    );
+                }
+            }
+            return service;
+        }
         for submission in self.submissions.values() {
             let Some(participant) = submission.participants[slot]
                 .filter(|p| p.handle == request.handle)
@@ -1094,10 +1510,8 @@ impl RequestScheduler {
         for slot in policy::bits(active_mask) {
             if let Some(reference) = references[slot] {
                 let participant = participants[slot].unwrap();
-                let request = self.slots[participant.handle.slot as usize]
-                    .request
-                    .as_mut()
-                    .unwrap();
+                debug_assert_eq!(participant.handle.slot as usize, slot);
+                let request = self.slots[slot].request.as_mut().unwrap();
                 request
                     .accounting
                     .service
@@ -1135,6 +1549,7 @@ impl RequestScheduler {
                 else {
                     continue;
                 };
+                debug_assert_eq!(request.handle.slot as usize, slot);
                 count += 1;
                 active_mask.insert(slot);
                 let key = ctx.key_for(self, request);
@@ -1187,10 +1602,8 @@ impl RequestScheduler {
         }
         for slot in policy::bits(active_mask) {
             let participant = participants[slot].unwrap();
-            let request = self.slots[participant.handle.slot as usize]
-                .request
-                .as_mut()
-                .unwrap();
+            debug_assert_eq!(participant.handle.slot as usize, slot);
+            let request = self.slots[slot].request.as_mut().unwrap();
             let prefill = request.consumed_tokens < request.prompt_tokens as u64;
             let service = &mut request.accounting.service;
             if let Some(rate) = participant.token_rate {
@@ -1987,6 +2400,7 @@ mod tests {
                 else {
                     continue;
                 };
+                debug_assert_eq!(request.handle.slot as usize, slot);
                 count += 1;
                 let (token_rate, delivery_rate) = sched.service_rates_with_context(request, &mut ctx);
                 participants[slot] = Some(ServiceParticipant {
@@ -2727,5 +3141,688 @@ mod tests {
             opt_us[1],
             base_us[1] / opt_us[1]
         );
+    }
+
+    /// Reference implementation of the pre-optimization fixed-width `compute_service_rates`
+    /// decode branch (`speculative_fixed_width.is_some()`, `generated_tokens > 0 && generated_tokens < max_new_tokens`),
+    /// including the mixed-catalog decode contribution.
+    fn reference_fixed_spec_decode_rates(
+        scheduler: &RequestScheduler,
+        request: &LiveRequest,
+    ) -> (Option<f64>, Option<f64>) {
+        let mut token_rate = 0.0f64;
+        let mut delivery_rate = 0.0f64;
+        let mut curve: Option<super::rounds::StackCurve> = None;
+        for &(batch, ref widths) in &scheduler.speculative_catalog {
+            for &width in widths {
+                let grammar_width = if request.grammar_constrained {
+                    scheduler.packed_grammar_width_for_batch_width(batch, width)
+                } else {
+                    0
+                };
+                let tokens =
+                    scheduler.speculative_tokens_with_grammar(request, width, grammar_width);
+                if tokens > 0 {
+                    let curve_ref =
+                        curve.get_or_insert_with(|| scheduler.powered_curve_stack(request, false));
+                    if let Some(ns) = scheduler
+                        .speculative_duration(request, batch, width)
+                        .filter(|n| *n > 0)
+                    {
+                        let per_ms = 1e6 / ns as f64;
+                        let expected = super::rounds::forecast_tokens(curve_ref.as_slice(), tokens);
+                        token_rate = token_rate.max(expected * per_ms);
+                        delivery_rate = delivery_rate.max(per_ms);
+                    }
+                }
+            }
+        }
+        if !scheduler.mixed_catalog.is_empty() {
+            for &(batch, width, capacity) in &scheduler.mixed_catalog {
+                let Some(predictor) = scheduler
+                    .costs
+                    .mixed_entry(batch, width, capacity)
+                    .flatten()
+                else {
+                    continue;
+                };
+                let ns = predictor.predict(0, 0);
+                let tokens = scheduler.speculative_tokens(request, width);
+                if tokens > 0 && ns > 0 {
+                    let per_ms = 1e6 / ns as f64;
+                    let expected = if scheduler.speculative_widths.is_empty() {
+                        1.0
+                    } else {
+                        let curve_ref = curve
+                            .get_or_insert_with(|| scheduler.powered_curve_stack(request, false));
+                        super::rounds::forecast_tokens(curve_ref.as_slice(), tokens)
+                    };
+                    token_rate = token_rate.max(expected * per_ms);
+                    delivery_rate = delivery_rate.max(per_ms);
+                }
+            }
+        }
+        (
+            (token_rate > 0.0).then_some(token_rate),
+            (delivery_rate > 0.0).then_some(delivery_rate),
+        )
+    }
+
+    fn build_packed_spec_scheduler(max_active: usize) -> RequestScheduler {
+        use crate::execution::{GraphDescriptor, GraphKind, PrefixAllocation, SamplingMode};
+        let mut batches = vec![1, 2, 4, 8, 16, 32, 64];
+        if max_active >= 128 {
+            batches.push(128);
+        }
+        if max_active >= 256 {
+            batches.push(256);
+        }
+        if max_active >= 512 {
+            batches.push(512);
+        }
+        batches.retain(|&b| b <= max_active);
+
+        let mut spec_allocs = Vec::new();
+        let mut graphs = Vec::new();
+        let make_g = |name: String, kind, batch, drafts, width, packed, prefill| GraphDescriptor {
+            name,
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: drafts,
+            draft_tokens: drafts,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            prefill_capacity: prefill,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        graphs.push(make_g("init".into(), GraphKind::Init, 1, 0, 1, 0, 0));
+        graphs.push(make_g(
+            "pref512".into(),
+            GraphKind::Prefill,
+            1,
+            0,
+            512,
+            0,
+            0,
+        ));
+        graphs.push(make_g(
+            "tpref512".into(),
+            GraphKind::TerminalPrefill,
+            1,
+            0,
+            512,
+            0,
+            0,
+        ));
+        graphs.push(make_g("resume".into(), GraphKind::Resume, 4, 0, 1, 0, 0));
+        graphs.push(make_g("snap".into(), GraphKind::Snapshot, 1, 0, 1, 0, 0));
+
+        let mut spec_graph_pairs = Vec::new();
+        let mut grammar_shapes = Vec::new();
+        let mut measured_specs = Vec::new();
+
+        for &batch in &batches {
+            // Multiple packed rungs per batch mimicking DeepSeek V4.1 wide/narrow catalogs,
+            // including a tight `packed < width` shape on batch=1 to stress cap-gated shapes.
+            let rung_packeds: Vec<(usize, usize, usize)> = if batch == 1 {
+                vec![(7, 8, 3), (7, 8, 8), (3, 4, 4)]
+            } else {
+                let full_p = batch * 8;
+                let mid_p = (batch * 4).max(batch);
+                let tight_p = (batch * 2).max(batch);
+                vec![
+                    (7, 8, full_p),
+                    (7, 8, mid_p),
+                    (5, 6, tight_p),
+                    (3, 4, mid_p),
+                ]
+            };
+            for &(drafts, width, packed) in &rung_packeds {
+                spec_allocs.push((batch, drafts, width, packed, PrefixAllocation::Gpu));
+                graphs.push(make_g(
+                    format!("spec_b{batch}_d{drafts}_w{width}_p{packed}"),
+                    GraphKind::Speculative,
+                    batch,
+                    drafts,
+                    width,
+                    packed,
+                    0,
+                ));
+                if !spec_graph_pairs.contains(&(batch, width)) {
+                    spec_graph_pairs.push((batch, width));
+                }
+                let gw = if packed <= batch * 2 {
+                    2
+                } else if width >= 8 {
+                    4
+                } else {
+                    3
+                };
+                if !grammar_shapes
+                    .iter()
+                    .any(|&(b, d, w, p, _)| (b, d, w, p) == (batch, drafts, width, packed))
+                {
+                    grammar_shapes.push((batch, drafts, width, packed, gw));
+                }
+                let ns = 850_000u64
+                    + (batch as u64) * 35_000
+                    + (packed as u64) * 9_500
+                    + (width as u64) * 20_000;
+                measured_specs.push((batch, drafts, width, packed, ns));
+            }
+        }
+
+        let caps = SchedulerCapabilities {
+            completion_token_capacity: 8,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: spec_allocs,
+            packed_prefill_query_limits: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        };
+        let mut s = RequestScheduler::new(
+            [41; 32],
+            SchedulerLimits {
+                max_active,
+                request_slots: max_active,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 512,
+                pages: (max_active as u32) * 8 + 1024,
+                snapshots: (max_active as u32) * 2 + 64,
+            },
+            caps,
+        )
+        .unwrap();
+        s.graph_durations(&graphs).unwrap();
+        s.prefill_graphs(&[512]).unwrap();
+        s.terminal_prefill_graphs(&[512]).unwrap();
+        s.enable_speculation(&[1, 4, 6, 8]).unwrap();
+        s.speculative_graphs(&spec_graph_pairs).unwrap();
+        s.set_packed_grammar_shapes(&grammar_shapes).unwrap();
+        s.speculative_fixed_width = Some(8);
+
+        let step_of = |kind, batch, drafts, width, packed| ScheduledStep {
+            draft_tokens: drafts,
+            kind,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        s.costs
+            .set_measured(&step_of(GraphKind::Prefill, 1, 0, 512, 0), 4_000_000);
+        s.costs.set_measured(
+            &step_of(GraphKind::TerminalPrefill, 1, 0, 512, 0),
+            6_000_000,
+        );
+        s.costs
+            .set_measured(&step_of(GraphKind::Resume, 4, 0, 1, 0), 300_000);
+        s.costs
+            .set_measured(&step_of(GraphKind::Snapshot, 1, 0, 1, 0), 400_000);
+        for (batch, drafts, width, packed, ns) in measured_specs {
+            s.costs.set_measured(
+                &step_of(GraphKind::Speculative, batch, drafts, width, packed),
+                ns,
+            );
+        }
+        s
+    }
+
+    #[test]
+    fn delivery_references_and_fixed_spec_rates_match_reference_bit_for_bit() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for &scale in &[16usize, 64, 256] {
+            let mut s = build_packed_spec_scheduler(scale);
+            let mut handles = Vec::with_capacity(scale);
+            for _ in 0..scale {
+                let mut sp = super::super::tests::spec(64, 64);
+                sp.grammar_constrained = false;
+                let h = s.admit(sp).unwrap();
+                let r = s.request_mut(h).unwrap();
+                r.phase = RequestPhase::Decode;
+                r.consumed_tokens = 64;
+                r.scheduled_consumed = 64;
+                r.generated_tokens = 2;
+                r.max_new_tokens = 64;
+                handles.push(h);
+            }
+
+            let scenarios = [
+                "uniform_all_unconstrained",
+                "uniform_all_grammar",
+                "uniform_tight_cap_3",
+                "hetero_mixed_caps_and_grammar",
+                "hetero_with_zero_remaining_and_resume_cleanup",
+                "after_cost_mutation",
+            ];
+            for (sc_idx, tag) in scenarios.iter().enumerate() {
+                match sc_idx {
+                    0 => {
+                        for &h in &handles {
+                            let r = s.request_mut(h).unwrap();
+                            r.phase = RequestPhase::Decode;
+                            r.grammar_constrained = false;
+                            r.generated_tokens = 2;
+                            r.max_new_tokens = 64;
+                            r.consumed_tokens = 64;
+                            r.scheduled_consumed = 64;
+                        }
+                    }
+                    1 => {
+                        for &h in &handles {
+                            let r = s.request_mut(h).unwrap();
+                            r.phase = RequestPhase::Decode;
+                            r.grammar_constrained = true;
+                            r.generated_tokens = 2;
+                            r.max_new_tokens = 64;
+                        }
+                    }
+                    2 => {
+                        for &h in &handles {
+                            let r = s.request_mut(h).unwrap();
+                            r.phase = RequestPhase::Decode;
+                            r.grammar_constrained = false;
+                            r.generated_tokens = 61;
+                            r.max_new_tokens = 64; // base_cap == 3 everywhere
+                        }
+                    }
+                    3 => {
+                        for &h in &handles {
+                            let r = s.request_mut(h).unwrap();
+                            r.phase = RequestPhase::Decode;
+                            let v = next_u64();
+                            r.grammar_constrained = (v & 3) == 0;
+                            let rem = ((v >> 4) % 12) as u32 + 1;
+                            r.generated_tokens = 10;
+                            r.max_new_tokens = 10 + rem;
+                        }
+                    }
+                    4 => {
+                        for (idx, &h) in handles.iter().enumerate() {
+                            let r = s.request_mut(h).unwrap();
+                            let v = next_u64();
+                            if idx % 11 == 0 {
+                                r.phase = RequestPhase::Resume;
+                                r.generated_tokens = 0;
+                                r.max_new_tokens = 32;
+                            } else if idx % 13 == 0 {
+                                r.phase = RequestPhase::Snapshot;
+                                r.boundary_capture = None;
+                                r.consumed_tokens = 64;
+                                r.scheduled_consumed = 64;
+                                r.generated_tokens = 10;
+                                r.max_new_tokens = 10;
+                            } else {
+                                r.phase = RequestPhase::Decode;
+                                r.grammar_constrained = (v & 1) == 0;
+                                let rem = ((v >> 3) % 10) as u32; // includes rem == 0
+                                r.generated_tokens = 10;
+                                r.max_new_tokens = 10 + rem;
+                            }
+                        }
+                    }
+                    5 => {
+                        let step = ScheduledStep {
+                            draft_tokens: 7,
+                            kind: crate::execution::GraphKind::Speculative,
+                            batch_capacity: 1,
+                            token_capacity: 8,
+                            packed_token_capacity: 3,
+                            mixed: None,
+                            lanes: vec![],
+                            requires_feedback: false,
+                        };
+                        // Make the `packed=3 < width=8` shape fastest so cap-gated entries are exercised.
+                        s.costs.set_measured(&step, 50_000);
+                    }
+                    _ => unreachable!(),
+                }
+
+                // Clear cache before comparing fixed-spec `compute_service_rates` vs verbatim reference.
+                s.service_rate_cache.borrow_mut().clear();
+                let mut rates = vec![None; s.slots.len()];
+                for (slot, entry) in s.slots.iter().enumerate() {
+                    let Some(req) = entry.request.as_ref() else {
+                        continue;
+                    };
+                    let got = s.service_rates(req);
+                    if req.phase == RequestPhase::Decode
+                        && req.generated_tokens > 0
+                        && req.generated_tokens < req.max_new_tokens
+                    {
+                        let expected = reference_fixed_spec_decode_rates(&s, req);
+                        assert_eq!(
+                            got.0.map(f64::to_bits),
+                            expected.0.map(f64::to_bits),
+                            "token_rate mismatch scale={scale} scenario={tag} slot={slot}"
+                        );
+                        assert_eq!(
+                            got.1.map(f64::to_bits),
+                            expected.1.map(f64::to_bits),
+                            "delivery_rate mismatch scale={scale} scenario={tag} slot={slot}"
+                        );
+                    }
+                    rates[slot] = got.1;
+                }
+
+                let (got_refs, got_batch_ms) = s.delivery_references_and_decode_batch(&rates);
+                let (ref_refs, ref_batch_ms) =
+                    legacy_delivery_references_and_decode_batch(&s, &rates);
+                assert_eq!(
+                    got_batch_ms.to_bits(),
+                    ref_batch_ms.to_bits(),
+                    "incumbent_decode_batch_ms mismatch scale={scale} scenario={tag}"
+                );
+                assert_eq!(got_refs.len(), ref_refs.len());
+                for (slot, (g, r)) in got_refs.iter().zip(ref_refs.iter()).enumerate() {
+                    assert_eq!(
+                        g.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                        r.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                        "delivery_reference mismatch scale={scale} scenario={tag} slot={slot}"
+                    );
+                }
+
+                // Exercise `service_participants_into()` on both cold delivery init and steady-state skip.
+                let mut first_parts = vec![None; s.slots.len()];
+                let mask1 = s.service_participants_into(&mut first_parts);
+                let deliveries_after_first: Vec<Option<u64>> = s
+                    .slots
+                    .iter()
+                    .map(|e| {
+                        e.request
+                            .as_ref()
+                            .and_then(|r| r.accounting.service.deliveries)
+                            .map(|p| p.log_price(1.0).to_bits())
+                    })
+                    .collect();
+                let mut second_parts = vec![None; s.slots.len()];
+                let mask2 = s.service_participants_into(&mut second_parts);
+                assert_eq!(mask1, mask2);
+                for (slot, (a, b)) in first_parts.iter().zip(second_parts.iter()).enumerate() {
+                    assert_eq!(
+                        a.map(|p| (
+                            p.handle,
+                            p.token_rate.map(f64::to_bits),
+                            p.delivery_rate.map(f64::to_bits)
+                        )),
+                        b.map(|p| (
+                            p.handle,
+                            p.token_rate.map(f64::to_bits),
+                            p.delivery_rate.map(f64::to_bits)
+                        )),
+                        "steady-state service_participants_into mismatch scale={scale} scenario={tag} slot={slot}"
+                    );
+                }
+                let deliveries_after_second: Vec<Option<u64>> = s
+                    .slots
+                    .iter()
+                    .map(|e| {
+                        e.request
+                            .as_ref()
+                            .and_then(|r| r.accounting.service.deliveries)
+                            .map(|p| p.log_price(1.0).to_bits())
+                    })
+                    .collect();
+                assert_eq!(deliveries_after_first, deliveries_after_second);
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_references_fixed_spec_wide_fallback_over_64_matches_reference_bit_for_bit() {
+        use crate::execution::{GraphDescriptor, GraphKind, PrefixAllocation, SamplingMode};
+        // Exercises the `use_hist == false` (`shape.max_tokens > 64`) sorted-lengths fallback
+        // inside `apply_fixed_width_speculative_delivery_references` under heterogeneous budgets
+        // and tight `shape.tokens < total_tokens`.
+        let scale = 32usize;
+        let shapes = [
+            (1usize, 71usize, 72usize, 40usize, 32usize, 400_000u64),
+            (8usize, 71usize, 72usize, 180usize, 32usize, 900_000u64),
+            (16usize, 71usize, 72usize, 360usize, 48usize, 1_400_000u64),
+            (32usize, 71usize, 72usize, 500usize, 66usize, 2_100_000u64),
+        ];
+        let make_g = |name: String, kind, batch, drafts, width, packed| GraphDescriptor {
+            name,
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: drafts,
+            draft_tokens: drafts,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let mut graphs = vec![
+            make_g("init".into(), GraphKind::Init, 1, 0, 1, 0),
+            make_g("pref512".into(), GraphKind::Prefill, 1, 0, 512, 0),
+            make_g("tpref512".into(), GraphKind::TerminalPrefill, 1, 0, 512, 0),
+        ];
+        let mut spec_allocs = Vec::new();
+        let mut spec_pairs = Vec::new();
+        let mut grammar_shapes = Vec::new();
+        for &(b, d, w, p, gw, _) in &shapes {
+            spec_allocs.push((b, d, w, p, PrefixAllocation::Gpu));
+            graphs.push(make_g(
+                format!("spec_b{b}_d{d}_w{w}_p{p}"),
+                GraphKind::Speculative,
+                b,
+                d,
+                w,
+                p,
+            ));
+            spec_pairs.push((b, w));
+            grammar_shapes.push((b, d, w, p, gw));
+        }
+        let caps = SchedulerCapabilities {
+            completion_token_capacity: 72,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: spec_allocs,
+            packed_prefill_query_limits: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        };
+        let mut s = RequestScheduler::new(
+            [43; 32],
+            SchedulerLimits {
+                max_active: scale,
+                request_slots: scale,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 512,
+                pages: 1024,
+                snapshots: 64,
+            },
+            caps,
+        )
+        .unwrap();
+        s.graph_durations(&graphs).unwrap();
+        s.prefill_graphs(&[512]).unwrap();
+        s.terminal_prefill_graphs(&[512]).unwrap();
+        s.enable_speculation(&[1, 72]).unwrap();
+        s.speculative_graphs(&spec_pairs).unwrap();
+        s.set_packed_grammar_shapes(&grammar_shapes).unwrap();
+        s.speculative_fixed_width = Some(72);
+
+        for &(b, d, w, p, _, ns) in &shapes {
+            let step = ScheduledStep {
+                draft_tokens: d,
+                kind: GraphKind::Speculative,
+                batch_capacity: b,
+                token_capacity: w,
+                packed_token_capacity: p,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: false,
+            };
+            s.costs.set_measured(&step, ns);
+        }
+
+        let mut rates = vec![None; s.slots.len()];
+        for i in 0..scale {
+            let rem = ((i * 7 + 5) % 80) as u32 + 1; // spans 1..=80 including > 64 and > 72
+            let h = s.admit(super::super::tests::spec(64, 10 + rem)).unwrap();
+            let slot = h.slot as usize;
+            {
+                let r = s.request_mut(h).unwrap();
+                r.phase = RequestPhase::Decode;
+                r.consumed_tokens = 64;
+                r.scheduled_consumed = 64;
+                r.generated_tokens = 10;
+                r.grammar_constrained = i % 3 == 0;
+            }
+            let r = s.request(h).unwrap();
+            let got = s.service_rates(r);
+            let expected = reference_fixed_spec_decode_rates(&s, r);
+            assert_eq!(got.0.map(f64::to_bits), expected.0.map(f64::to_bits));
+            assert_eq!(got.1.map(f64::to_bits), expected.1.map(f64::to_bits));
+            rates[slot] = got.1;
+        }
+
+        let (got_refs, got_batch_ms) = s.delivery_references_and_decode_batch(&rates);
+        let (ref_refs, ref_batch_ms) = legacy_delivery_references_and_decode_batch(&s, &rates);
+        assert_eq!(got_batch_ms.to_bits(), ref_batch_ms.to_bits());
+        assert_eq!(got_refs.len(), ref_refs.len());
+        for (slot, (g, r)) in got_refs.iter().zip(ref_refs.iter()).enumerate() {
+            assert_eq!(
+                g.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                r.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                "wide fallback mismatch at slot={slot}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for fixed-spec service accounting A/B"]
+    fn bench_service_accounting_c64_c256_c512() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for &scale in &[64usize, 256, 512] {
+            let mut s = build_packed_spec_scheduler(scale);
+            let mut handles = Vec::with_capacity(scale);
+            for _ in 0..scale {
+                let h = s.admit(super::super::tests::spec(64, 512)).unwrap();
+                let r = s.request_mut(h).unwrap();
+                r.phase = RequestPhase::Decode;
+                r.consumed_tokens = 64;
+                r.scheduled_consumed = 64;
+                r.generated_tokens = 8;
+                r.max_new_tokens = 512;
+                handles.push(h);
+            }
+
+            // Warm initial participants so `deliveries` is initialized for steady-state bench.
+            let mut pooled = vec![None; s.slots.len()];
+            let init_mask = s.service_participants_into(&mut pooled);
+            let rates: Vec<Option<f64>> = pooled
+                .iter()
+                .map(|p| p.and_then(|p| p.delivery_rate))
+                .collect();
+            for slot in policy::bits(init_mask) {
+                pooled[slot] = None;
+            }
+
+            let iters = match scale {
+                64 => 2_000usize,
+                256 => 600,
+                _ => 300,
+            };
+
+            // 1. Uniform steady-state `delivery_references_and_decode_batch`.
+            let t0 = Instant::now();
+            let mut acc_u = 0u64;
+            for _ in 0..iters {
+                let (refs, ms) = s.delivery_references_and_decode_batch(black_box(&rates));
+                let sample = ms.to_bits()
+                    ^ refs[0]
+                        .map(|r| r.excluded_wait_ms.to_bits() ^ r.served_share.to_bits())
+                        .unwrap_or(0)
+                    ^ refs[scale - 1]
+                        .map(|r| r.excluded_wait_ms.to_bits() ^ r.served_share.to_bits())
+                        .unwrap_or(0);
+                acc_u = acc_u.rotate_left(5).wrapping_add(sample);
+            }
+            let uniform_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_ne!(acc_u, 0);
+
+            // 2. Steady-state `service_participants_into` after per-wave slot invalidation.
+            let t1 = Instant::now();
+            let mut acc_p = 0u64;
+            for _ in 0..iters {
+                {
+                    let mut rc = s.service_rate_cache.borrow_mut();
+                    for slot in 0..scale {
+                        rc.invalidate_slot(slot);
+                    }
+                }
+                let mask = s.service_participants_into(&mut pooled);
+                let sample = pooled[0]
+                    .and_then(|p| p.token_rate)
+                    .map(f64::to_bits)
+                    .unwrap_or(0)
+                    ^ pooled[scale - 1]
+                        .and_then(|p| p.delivery_rate)
+                        .map(f64::to_bits)
+                        .unwrap_or(0);
+                for slot in policy::bits(mask) {
+                    pooled[slot] = None;
+                }
+                acc_p = acc_p.rotate_left(5).wrapping_add(sample);
+            }
+            let participants_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_ne!(acc_p, 0);
+
+            // 3. Heterogeneous mixed remaining budgets + 25% grammar-constrained `delivery_references`.
+            for (idx, &h) in handles.iter().enumerate() {
+                let r = s.request_mut(h).unwrap();
+                r.grammar_constrained = idx % 4 == 0;
+                let rem = ((idx % 10) + 1) as u32;
+                r.generated_tokens = 10;
+                r.max_new_tokens = 10 + rem;
+            }
+            let t2 = Instant::now();
+            let mut acc_h = 0u64;
+            for _ in 0..iters {
+                let (refs, ms) = s.delivery_references_and_decode_batch(black_box(&rates));
+                let sample = ms.to_bits()
+                    ^ refs[0]
+                        .map(|r| r.excluded_wait_ms.to_bits() ^ r.served_share.to_bits())
+                        .unwrap_or(0)
+                    ^ refs[scale - 1]
+                        .map(|r| r.excluded_wait_ms.to_bits() ^ r.served_share.to_bits())
+                        .unwrap_or(0);
+                acc_h = acc_h.rotate_left(5).wrapping_add(sample);
+            }
+            let hetero_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_ne!(acc_h, 0);
+
+            eprintln!(
+                "SERVICE_BENCH scale={scale} uniform_refs_us={uniform_us:.2} hetero_refs_us={hetero_us:.2} steady_participants_us={participants_us:.2} chk_u={acc_u:016x} chk_h={acc_h:016x} chk_p={acc_p:016x}"
+            );
+        }
     }
 }
