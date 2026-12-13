@@ -2219,11 +2219,13 @@ impl RequestScheduler {
         if target_tokens != anchor && self.policy.checkpoint_extra_work_fraction == 0.0 {
             return false;
         }
-        if let Some(next_cut) = self.estimated_checkpoint_cut(request) {
+        let (next_cut, unknown) = self.estimated_checkpoint_cut_with_unknown(request);
+        if let Some(next_cut) = next_cut {
             if next_cut == target_tokens {
                 return true;
             }
-            if next_cut > target_tokens
+            if !unknown
+                && next_cut > target_tokens
                 && self
                     .costs
                     .measured_duration(GraphKind::Snapshot, 1)

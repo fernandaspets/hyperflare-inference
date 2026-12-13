@@ -1909,27 +1909,38 @@ impl RequestScheduler {
         (accounting, unknown, budget)
     }
 
-    fn next_checkpoint_cut(&self, request: &LiveRequest, quote_storage: bool) -> Option<usize> {
+    fn next_checkpoint_cut_with_unknown(
+        &self,
+        request: &LiveRequest,
+        quote_storage: bool,
+    ) -> (Option<usize>, bool) {
         let start = Self::prefill_cursor(request);
         if let Some(cache) = self.checkpoint_selections.borrow().as_ref()
-            && let Some((accounting, _, _)) = cache.selections.get(request.handle, quote_storage)
+            && let Some((accounting, unknown, _)) =
+                cache.selections.get(request.handle, quote_storage)
         {
-            return accounting
-                .cuts
-                .iter()
-                .find(|cut| cut.endpoint > start)
-                .map(|cut| cut.endpoint);
+            return (
+                accounting
+                    .cuts
+                    .iter()
+                    .find(|cut| cut.endpoint > start)
+                    .map(|cut| cut.endpoint),
+                *unknown,
+            );
         }
         if Self::has_reusable_cuts(request, start) {
-            return request
-                .checkpoints
-                .cuts
-                .iter()
-                .find(|cut| cut.endpoint > start)
-                .map(|cut| cut.endpoint);
+            return (
+                request
+                    .checkpoints
+                    .cuts
+                    .iter()
+                    .find(|cut| cut.endpoint > start)
+                    .map(|cut| cut.endpoint),
+                false,
+            );
         }
         if self.limits.snapshots == 0 {
-            return None;
+            return (None, false);
         }
         let selection = self.checkpoint_selection_uncached(request, quote_storage);
         let cut = selection
@@ -1938,20 +1949,29 @@ impl RequestScheduler {
             .iter()
             .find(|cut| cut.endpoint > start)
             .map(|cut| cut.endpoint);
+        let unknown = selection.1;
         if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
             cache
                 .selections
                 .insert(request.handle, quote_storage, selection);
         }
-        cut
+        (cut, unknown)
     }
 
     pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
-        self.next_checkpoint_cut(request, false)
+        self.next_checkpoint_cut_with_unknown(request, false).0
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn estimated_checkpoint_cut_with_unknown(
+        &self,
+        request: &LiveRequest,
+    ) -> (Option<usize>, bool) {
+        self.next_checkpoint_cut_with_unknown(request, false)
     }
 
     pub(super) fn checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
-        self.next_checkpoint_cut(request, true)
+        self.next_checkpoint_cut_with_unknown(request, true).0
     }
 
     pub(super) fn plan_checkpoints(&self, step: &ScheduledStep) -> Vec<CapturePlan> {
