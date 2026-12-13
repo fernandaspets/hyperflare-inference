@@ -235,7 +235,10 @@ impl PrefixHistory {
             return Err("seeded prefix exceeds prompt token length".into());
         }
         for (block_idx, boundary) in seeded_boundaries.iter().enumerate() {
-            let expected = (block_idx * HASH_BLOCK_TOKENS) as u64;
+            let expected = block_idx
+                .checked_mul(HASH_BLOCK_TOKENS)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or("seeded prefix length overflow")?;
             if boundary.consumed_tokens != expected {
                 return Err("seeded prefix boundary token count mismatch".into());
             }

@@ -462,9 +462,22 @@ continuation-row extent (never model names or per-model flags). Admission
 reserves the prompt plus one output page (including image/conditioned requests)
 without pre-reserving full output history; reservations grow a page ahead of
 decode rounds, evicting unpinned prefix pages first while admission waits in
-the bounded queue during shortage. Blocked reservations never prevent smaller
-queued requests from using available resources; initial reservations exceeding
-the whole pool fail admission. When a running request still cannot continue,
+the bounded queue during shortage. Blocked reservations never prevent smaller queued requests from using available
+resources; initial reservations exceeding the whole pool fail admission. In
+`server::ModelRuntime`, pending admission takes an O(1) FIFO fast path when
+`eligible_count <= 1`, when request slots and KV headroom are uncontested, when
+the prefix cache is empty and KV headroom is comfortable (`!has_cached_prefixes
+&& !kv_tight`), or once `PENDING_ADMISSION_FIFO_BYPASS_LIMIT` (`3`) consecutive
+bypasses have occurred. Under slot contention (`eligible_count > free_slots`) or
+tight KV headroom (`< 25%` free pages or a pending capacity block), it scans up
+to `PENDING_ADMISSION_SCAN_WINDOW` (`128`) eligible queued requests to prioritize
+warm prefix continuations (breaking ties by smaller uncached KV footprint when
+cached or KV is tight) while skipping permanently invalid or unsupported entries
+behind the FIFO head up to `PENDING_ADMISSION_INVALID_PROBE_LIMIT` (`512`) per
+pass; if a larger invalid burst precedes a warm continuation, the scan stops at
+that bound and falls back to the best candidate found so far (or the FIFO head)
+so per-pass host work remains strictly O(1). When a running request still cannot
+continue,
 the newest eligible decoder publishes its terminal checkpoint when backing
 allows and is readmitted with its history and remaining output budget (eviction
 can require recomputing history; shared handling extends text-position and

@@ -146,13 +146,18 @@ one native model thread owns `RequestScheduler`, `GraphExecutor`, and a private
 before ordered completion processing, terminal publication, and submission;
 completion-triggered retirement runs before polling another completion, and
 message/prompt publication stays atomic inside `RequestScheduler::complete`.
-When eligible queued requests exceed free request slots or free KV headroom
-falls below 25%, pending admission scans up to 128 eligible queued requests
-(`PENDING_ADMISSION_SCAN_WINDOW`) to favor warm prefix continuations (bounded
-to 3 consecutive FIFO bypasses via `PENDING_ADMISSION_FIFO_BYPASS_LIMIT`) and
-caps skipped invalid or unsupported entries behind the FIFO head at 512 per
-pass (`PENDING_ADMISSION_INVALID_PROBE_LIMIT`), stopping the scan and falling
-back to the best candidate found so far (or the FIFO head) when a larger
+Pending admission takes an O(1) FIFO fast path when at most one queued request
+is eligible (`eligible_count <= 1`), when neither request slots nor KV headroom
+are contested, when the prefix cache is empty while KV headroom is comfortable
+(`!has_cached_prefixes && !kv_tight`), or after 3 consecutive FIFO bypasses
+(`PENDING_ADMISSION_FIFO_BYPASS_LIMIT`). Otherwise, when eligible queued
+requests exceed free request slots or free KV headroom falls below 25% (or a
+queued request is capacity-blocked), pending admission scans up to 128 eligible
+queued requests (`PENDING_ADMISSION_SCAN_WINDOW`) to favor warm prefix
+continuations (breaking ties by smaller uncached KV footprint when cached or KV
+is tight) and caps skipped invalid or unsupported entries behind the FIFO head
+at 512 per pass (`PENDING_ADMISSION_INVALID_PROBE_LIMIT`), stopping the scan and
+falling back to the best candidate found so far (or the FIFO head) when a larger
 invalid burst precedes a warm continuation so per-pass traversal stays O(1).
 The model thread retains `GraphExecutor` outside the `catch_unwind` closure
 running `Worker`: on worker failure or panic, active, pending, and queued
