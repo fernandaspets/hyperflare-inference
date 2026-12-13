@@ -212,6 +212,27 @@ const HOST_TIME_BUCKETS: [u64; 8] = [
 ];
 const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX];
 
+const fn is_strictly_ascending(bounds: &[u64]) -> bool {
+    let mut i = 1;
+    while i < bounds.len() {
+        if bounds[i - 1] >= bounds[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// `partition_point` bucketing requires strictly ascending bounds; host buckets additionally
+// terminate in `u64::MAX` so every `u64` value maps to a valid in-bounds index.
+const _: () = {
+    assert!(is_strictly_ascending(&HOST_TIME_BUCKETS));
+    assert!(HOST_TIME_BUCKETS[HOST_TIME_BUCKETS.len() - 1] == u64::MAX);
+    assert!(is_strictly_ascending(&HOST_TOKEN_BUCKETS));
+    assert!(HOST_TOKEN_BUCKETS[HOST_TOKEN_BUCKETS.len() - 1] == u64::MAX);
+    assert!(is_strictly_ascending(&Metrics::ITL_BUCKET_BOUNDS_NS));
+};
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
@@ -520,6 +541,15 @@ impl Metrics {
         self.sampling_launches[sampling_index].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Increments both a `(batch, width)` round counter and the aggregate `verify_steps` counter
+    /// in one place so `verify_steps` stays coupled to every `RoundMetrics::rounds` increment
+    /// (quiescent `verify_steps == sum(speculative[*][*].rounds)` across all batches including 0).
+    #[inline]
+    fn record_speculative_round(&self, counters: &RoundMetrics) {
+        counters.rounds.fetch_add(1, Ordering::Relaxed);
+        self.verify_steps.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn speculative_completed(
         &self,
         batch: usize,
@@ -539,8 +569,11 @@ impl Metrics {
         else {
             return;
         };
-        counters.rounds.fetch_add(1, Ordering::Relaxed);
-        self.verify_steps.fetch_add(1, Ordering::Relaxed);
+        self.record_speculative_round(counters);
+        // Mark `batch` active in the render bitmap. A concurrent `/metrics` scrape that loads the
+        // bitmap word between `record_speculative_round` and this `fetch_or(Release)` omits the
+        // newly activated batch for that one scrape; the next scrape observes the set bit and
+        // counters remain monotonic (self-healing one-sample exposition gap).
         if batch != 0 {
             let word_idx = batch >> 6;
             let bit = 1u64 << (batch & 63);
@@ -946,6 +979,9 @@ impl Metrics {
 
         // Collect 1-based active speculative batch indices once from the compact bitmap
         // (O(words + active_batches) instead of 5 full scans over the batch x width matrix).
+        // `Acquire` pairs with `speculative_completed`'s `fetch_or(Release)`: a scrape that races
+        // ahead of the first `fetch_or` for a batch skips that batch for one scrape and self-heals
+        // on the next scrape with monotonic totals.
         let mut active_spec_stack = [0usize; 64];
         let mut active_spec_len = 0usize;
         let mut active_spec_heap: Vec<usize> = Vec::new();
@@ -3259,6 +3295,160 @@ mod tests {
             );
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn speculative_prometheus_golden_and_heap_spill_order_no_duplicates() {
+        let make_rec = |emitted: i64, offered: i64, accepted: i64| CompletionRecord {
+            status: 1,
+            vector: Some(crate::execution::TokenVector {
+                emitted_count: emitted,
+                offered_drafts: offered,
+                accepted_drafts: accepted,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // 1. Frozen golden Prometheus output pinning exact format and ascending batch order
+        //    (recorded out of order: batch 7, then batch 2, plus batch 0 excluded from render).
+        let golden_m = Metrics::with_request_capacity(64, 128, 0, 2, 8);
+        let r7 = [make_rec(2, 1, 1), make_rec(2, 1, 1)];
+        let r2 = [make_rec(2, 1, 0), make_rec(1, 1, 1)];
+        golden_m.speculative_completed(0, 1, 1, 999, &r2);
+        golden_m.speculative_completed(7, 2, 1, 12_345, &r7);
+        golden_m.speculative_completed(2, 1, 1, 4_567, &r2);
+
+        let rendered = golden_m.render();
+        let start = rendered
+            .find("# HELP flare_speculative_rounds_total")
+            .expect("speculative rounds header missing");
+        let end = rendered
+            .find("# HELP flare_speculative_drafts_total")
+            .expect("speculative drafts header missing");
+        let actual_section = &rendered[start..end];
+        let expected_golden = concat!(
+            "# HELP flare_speculative_rounds_total Completed speculative generation programs, including terminal no-op rounds.\n",
+            "# TYPE flare_speculative_rounds_total counter\n",
+            "flare_speculative_rounds_total{batch=\"2\",width=\"1\"} 1\n",
+            "flare_speculative_rounds_total{batch=\"2\",width=\"2\"} 0\n",
+            "flare_speculative_rounds_total{batch=\"7\",width=\"1\"} 0\n",
+            "flare_speculative_rounds_total{batch=\"7\",width=\"2\"} 1\n",
+            "# HELP flare_speculative_gpu_nanoseconds_total CUDA event duration of complete speculative generation programs, including proposal and verification work; excludes transport.\n",
+            "# TYPE flare_speculative_gpu_nanoseconds_total counter\n",
+            "flare_speculative_gpu_nanoseconds_total{batch=\"2\",width=\"1\"} 4567\n",
+            "flare_speculative_gpu_nanoseconds_total{batch=\"2\",width=\"2\"} 0\n",
+            "flare_speculative_gpu_nanoseconds_total{batch=\"7\",width=\"1\"} 0\n",
+            "flare_speculative_gpu_nanoseconds_total{batch=\"7\",width=\"2\"} 12345\n",
+            "# HELP flare_speculative_emitted_tokens_total Raw emitted tokens in completed speculative records, including lanes cancelled after submission.\n",
+            "# TYPE flare_speculative_emitted_tokens_total counter\n",
+            "flare_speculative_emitted_tokens_total{batch=\"2\",width=\"1\"} 3\n",
+            "flare_speculative_emitted_tokens_total{batch=\"2\",width=\"2\"} 0\n",
+            "flare_speculative_emitted_tokens_total{batch=\"7\",width=\"1\"} 0\n",
+            "flare_speculative_emitted_tokens_total{batch=\"7\",width=\"2\"} 4\n",
+            "# HELP flare_speculative_offered_drafts_total Drafts offered in completed speculative records.\n",
+            "# TYPE flare_speculative_offered_drafts_total counter\n",
+            "flare_speculative_offered_drafts_total{batch=\"2\",width=\"1\"} 2\n",
+            "flare_speculative_offered_drafts_total{batch=\"2\",width=\"2\"} 0\n",
+            "flare_speculative_offered_drafts_total{batch=\"7\",width=\"1\"} 0\n",
+            "flare_speculative_offered_drafts_total{batch=\"7\",width=\"2\"} 2\n",
+            "# HELP flare_speculative_accepted_drafts_total Accepted draft tokens after EOS and output-budget clipping.\n",
+            "# TYPE flare_speculative_accepted_drafts_total counter\n",
+            "flare_speculative_accepted_drafts_total{batch=\"2\",width=\"1\"} 1\n",
+            "flare_speculative_accepted_drafts_total{batch=\"2\",width=\"2\"} 0\n",
+            "flare_speculative_accepted_drafts_total{batch=\"7\",width=\"1\"} 0\n",
+            "flare_speculative_accepted_drafts_total{batch=\"7\",width=\"2\"} 2\n",
+        );
+        assert_eq!(actual_section, expected_golden);
+
+        // 2. Explicitly verify the 64-slot stack -> heap spill transition (`64`, `65`, `80` active
+        //    batches spanning two 64-bit bitmap words) produces strictly ascending batches with
+        //    zero double-counting across every speculative metric family.
+        let parse_rounds_batches = |text: &str| -> Vec<(usize, u64)> {
+            text.lines()
+                .filter_map(|line| {
+                    let rest = line.strip_prefix("flare_speculative_rounds_total{batch=\"")?;
+                    let (b_str, tail) = rest.split_once("\",width=\"1\"} ")?;
+                    Some((
+                        b_str.parse::<usize>().unwrap(),
+                        tail.parse::<u64>().unwrap(),
+                    ))
+                })
+                .collect()
+        };
+
+        let spill = Metrics::with_request_capacity(64, 128, 0, 1, 96);
+        // Populate 1..=64 in reverse order (exact stack capacity, zero heap spill).
+        for b in (1..=64).rev() {
+            spill.speculative_completed(b, 1, 1, 100, &[]);
+        }
+        let at_64 = parse_rounds_batches(&spill.render());
+        let expected_64: Vec<(usize, u64)> = (1..=64).map(|b| (b, 1)).collect();
+        assert_eq!(at_64, expected_64, "exact 64-batch stack boundary mismatch");
+
+        // Trigger the exact first heap spill at 65 active batches (word 1, bit 1).
+        spill.speculative_completed(65, 1, 1, 100, &[]);
+        let at_65 = parse_rounds_batches(&spill.render());
+        let expected_65: Vec<(usize, u64)> = (1..=65).map(|b| (b, 1)).collect();
+        assert_eq!(
+            at_65, expected_65,
+            "65-batch heap spill must not duplicate batches 1..=64 or scramble order"
+        );
+
+        // Populate 66..=80 in reverse order plus a second round on batch 1 and batch 80.
+        for b in (66..=80).rev() {
+            spill.speculative_completed(b, 1, 1, 100, &[]);
+        }
+        spill.speculative_completed(1, 1, 1, 100, &[]);
+        spill.speculative_completed(80, 1, 1, 100, &[]);
+        let rendered_80 = spill.render();
+        let at_80 = parse_rounds_batches(&rendered_80);
+        let expected_80: Vec<(usize, u64)> = (1..=80)
+            .map(|b| (b, if b == 1 || b == 80 { 2 } else { 1 }))
+            .collect();
+        assert_eq!(at_80, expected_80, "80-batch multi-word spill mismatch");
+        for prefix in [
+            "flare_speculative_rounds_total{",
+            "flare_speculative_gpu_nanoseconds_total{",
+            "flare_speculative_emitted_tokens_total{",
+            "flare_speculative_offered_drafts_total{",
+            "flare_speculative_accepted_drafts_total{",
+        ] {
+            let count = rendered_80
+                .lines()
+                .filter(|line| line.starts_with(prefix))
+                .count();
+            assert_eq!(count, 80, "expected exactly 80 series for {prefix}");
+        }
+    }
+
+    #[test]
+    fn verify_steps_stays_coupled_to_rounds_sum_across_batches() {
+        let sum_rounds = |m: &Metrics| -> u64 {
+            m.speculative
+                .iter()
+                .flat_map(|widths| widths.iter())
+                .map(|c| c.rounds.load(Ordering::Relaxed))
+                .sum()
+        };
+        let m = Metrics::with_request_capacity(64, 128, 0, 4, 12);
+        // Valid calls across batch 0 and non-zero batches, plus out-of-range no-ops.
+        m.speculative_completed(0, 1, 0, 10, &[]);
+        m.speculative_completed(1, 1, 1, 20, &[]);
+        m.speculative_completed(12, 4, 3, 30, &[]);
+        m.speculative_completed(13, 1, 1, 40, &[]); // out-of-range batch -> ignored
+        m.speculative_completed(1, 0, 1, 50, &[]); // width 0 -> ignored
+        m.speculative_completed(1, 5, 1, 60, &[]); // out-of-range width -> ignored
+
+        assert_eq!(sum_rounds(&m), 3);
+        assert_eq!(m.snapshot(true).verify_steps, sum_rounds(&m));
+
+        // Direct mutation bypassing `record_speculative_round` breaks the coupling invariant.
+        m.speculative[2][0].rounds.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(m.snapshot(true).verify_steps, sum_rounds(&m));
+        // Calling `record_speculative_round` increments both counters in lockstep.
+        m.record_speculative_round(&m.speculative[2][1]);
+        assert_eq!(m.snapshot(true).verify_steps + 1, sum_rounds(&m));
     }
 }
 
