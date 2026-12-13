@@ -8,14 +8,147 @@
 //! lockstep wave election, and cross-rank coordinator.
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    hash::Hasher,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, hash_map::Entry},
+    hash::{BuildHasherDefault, Hasher},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
+
+#[inline]
+fn dp_ep_mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Zero-`unsafe` SplitMix64 hasher for internal 64-bit prefix-hash dedup maps
+/// (`should_escalate_narrow_prefill_burst`). Keys are internal XxHash3_64
+/// prefix hashes, never attacker-controlled raw strings.
+#[derive(Default)]
+struct FastDpEpHasher(u64);
+
+impl Hasher for FastDpEpHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = dp_ep_mix64(self.0 ^ i.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+type FastPrefixWorkMap = HashMap<u64, (usize, usize), BuildHasherDefault<FastDpEpHasher>>;
+
+thread_local! {
+    static NARROW_BURST_PREFIX_SCRATCH: RefCell<FastPrefixWorkMap> =
+        RefCell::new(FastPrefixWorkMap::default());
+}
+
+/// Zero-`unsafe` stack-backed buffer for small `Copy` per-rank wave election
+/// scratch arrays (inline up to `N` ranks, spilling to `Vec<T>` beyond `N`).
+enum SmallCopyBuf<T: Copy, const N: usize> {
+    Inline { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallCopyBuf<T, N> {
+    #[inline]
+    fn new(fill: T) -> Self {
+        Self::Inline {
+            buf: [fill; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn with_filled(len: usize, fill: T) -> Self {
+        if len <= N {
+            Self::Inline {
+                buf: [fill; N],
+                len,
+            }
+        } else {
+            Self::Heap(vec![fill; len])
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { buf, len } if *len < N => {
+                buf[*len] = value;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(N * 2);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(value);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {
+        match self {
+            Self::Inline { buf, len } => {
+                let mut write = 0usize;
+                for read in 0..*len {
+                    let item = buf[read];
+                    if keep(&item) {
+                        buf[write] = item;
+                        write += 1;
+                    }
+                }
+                *len = write;
+            }
+            Self::Heap(vec) => vec.retain(keep),
+        }
+    }
+}
 
 use twox_hash::XxHash3_64;
 
@@ -404,13 +537,59 @@ impl SplitWorldRate {
     }
 }
 
+/// Compact per-rank arrival tracker for `PendingSplitOutcome`: zero-alloc
+/// `u64` bitmask for `world_size <= 64` (every production DP-EP cluster), with
+/// a `Vec<bool>` fallback beyond 64 ranks.
+#[derive(Clone, Debug)]
+enum ReportedRanks {
+    Mask(u64),
+    Wide(Vec<bool>),
+}
+
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+impl ReportedRanks {
+    #[inline]
+    fn new(world_size: usize) -> Self {
+        if world_size <= 64 {
+            Self::Mask(0)
+        } else {
+            Self::Wide(vec![false; world_size])
+        }
+    }
+
+    /// Marks `rank` as reported, returning `true` on first arrival and `false`
+    /// if `rank` had already reported.
+    #[inline]
+    fn mark(&mut self, rank: usize) -> bool {
+        match self {
+            Self::Mask(bits) => {
+                let bit = 1u64 << rank;
+                if (*bits & bit) != 0 {
+                    false
+                } else {
+                    *bits |= bit;
+                    true
+                }
+            }
+            Self::Wide(flags) => {
+                if flags[rank] {
+                    false
+                } else {
+                    flags[rank] = true;
+                    true
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingSplitOutcome {
     batch: usize,
     token_capacity: usize,
     draft_tokens: usize,
     packed: usize,
-    reported_ranks: Vec<bool>,
+    reported_ranks: ReportedRanks,
     count: usize,
     fleet_lanes: usize,
     fleet_emitted: usize,
@@ -455,9 +634,13 @@ impl DpEpSplitWorldController {
         let seq = outcome.wave_step & !CHAINED_TAG_BIT;
         let floor = seq.saturating_sub(4);
         // Prune only within the same wave-step tag space so bit-63 chained wave outcomes
-        // never evict in-flight non-chained midpoint outcomes.
-        self.pending_outcomes
-            .retain(|&step, _| (step & CHAINED_TAG_BIT) != tag || (step & !CHAINED_TAG_BIT) >= floor);
+        // never evict in-flight non-chained midpoint outcomes. Skip `retain` completely
+        // when no stale entries exist in `[tag, tag | floor)` (steady-state fast path).
+        if floor > 0 && self.pending_outcomes.range(tag..(tag | floor)).next().is_some() {
+            self.pending_outcomes.retain(|&step, _| {
+                (step & CHAINED_TAG_BIT) != tag || (step & !CHAINED_TAG_BIT) >= floor
+            });
+        }
 
         let world_size = self.world_size;
         let entry = self
@@ -468,7 +651,7 @@ impl DpEpSplitWorldController {
                 token_capacity: outcome.token_capacity,
                 draft_tokens: outcome.draft_tokens,
                 packed: outcome.packed,
-                reported_ranks: vec![false; world_size],
+                reported_ranks: ReportedRanks::new(world_size),
                 count: 0,
                 fleet_lanes: 0,
                 fleet_emitted: 0,
@@ -482,10 +665,9 @@ impl DpEpSplitWorldController {
         {
             return;
         }
-        if entry.reported_ranks[rank] {
+        if !entry.reported_ranks.mark(rank) {
             return;
         }
-        entry.reported_ranks[rank] = true;
         entry.count += 1;
         entry.fleet_lanes = entry.fleet_lanes.saturating_add(outcome.submitted_lanes);
         entry.fleet_emitted = entry.fleet_emitted.saturating_add(outcome.emitted_tokens);
@@ -3234,44 +3416,114 @@ pub(crate) fn should_escalate_narrow_prefill_burst(
     if world_size < 2 || prefill_chunk_size == 0 {
         return false;
     }
+    let total_items: usize = per_rank_work.iter().map(|items| items.len()).sum();
+    if total_items < 2 {
+        return false;
+    }
     let threshold = world_size
         .saturating_mul(prefill_chunk_size)
         .saturating_mul(NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK);
-    let mut unique_prefixes: Vec<(u64, usize, usize)> = Vec::new();
-    for (rank, items) in per_rank_work.iter().enumerate() {
-        for item in *items {
-            if item.uncached_tokens == 0 {
-                continue;
-            }
-            if let Some(existing) = unique_prefixes
-                .iter_mut()
-                .find(|(hash, _, _)| *hash == item.prefix_hash)
-            {
-                if item.uncached_tokens > existing.2 {
-                    existing.1 = rank;
-                    existing.2 = item.uncached_tokens;
+
+    let mut owner_stack = [0usize; 16];
+    let mut owner_heap: Vec<usize> = Vec::new();
+    let per_owner_tokens: &mut [usize] = if world_size <= owner_stack.len() {
+        &mut owner_stack[..world_size]
+    } else {
+        owner_heap.resize(world_size, 0);
+        owner_heap.as_mut_slice()
+    };
+
+    if total_items <= 8 {
+        let mut unique: [(u64, usize, usize); 8] = [(0, 0, 0); 8];
+        let mut unique_len = 0usize;
+        for (rank, items) in per_rank_work.iter().enumerate() {
+            for item in *items {
+                if item.uncached_tokens == 0 {
+                    continue;
                 }
+                if let Some(existing) = unique[..unique_len]
+                    .iter_mut()
+                    .find(|(hash, _, _)| *hash == item.prefix_hash)
+                {
+                    if item.uncached_tokens > existing.2 {
+                        existing.1 = rank;
+                        existing.2 = item.uncached_tokens;
+                    }
+                } else {
+                    unique[unique_len] = (item.prefix_hash, rank, item.uncached_tokens);
+                    unique_len += 1;
+                }
+            }
+        }
+        if unique_len < 2 {
+            return false;
+        }
+        for &(_, owner_rank, tokens) in &unique[..unique_len] {
+            per_owner_tokens[owner_rank] = per_owner_tokens[owner_rank].saturating_add(tokens);
+        }
+    } else {
+        let accumulate = |seen: &mut FastPrefixWorkMap, per_owner: &mut [usize]| -> bool {
+            seen.clear();
+            seen.reserve(total_items);
+            for (rank, items) in per_rank_work.iter().enumerate() {
+                for item in *items {
+                    if item.uncached_tokens == 0 {
+                        continue;
+                    }
+                    match seen.entry(item.prefix_hash) {
+                        Entry::Occupied(mut e) => {
+                            let existing = e.get_mut();
+                            if item.uncached_tokens > existing.1 {
+                                *existing = (rank, item.uncached_tokens);
+                            }
+                        }
+                        Entry::Vacant(e) => {
+                            e.insert((rank, item.uncached_tokens));
+                        }
+                    }
+                }
+            }
+            if seen.len() < 2 {
+                return false;
+            }
+            // `usize::saturating_add` is commutative and associative, so hash
+            // iteration order cannot affect per-owner sums even at saturation.
+            for &(owner_rank, tokens) in seen.values() {
+                per_owner[owner_rank] = per_owner[owner_rank].saturating_add(tokens);
+            }
+            true
+        };
+        let enough = NARROW_BURST_PREFIX_SCRATCH.with(|cell| {
+            if let Ok(mut seen) = cell.try_borrow_mut() {
+                accumulate(&mut seen, per_owner_tokens)
             } else {
-                unique_prefixes.push((item.prefix_hash, rank, item.uncached_tokens));
+                let mut seen = FastPrefixWorkMap::with_capacity_and_hasher(
+                    total_items,
+                    BuildHasherDefault::default(),
+                );
+                accumulate(&mut seen, per_owner_tokens)
+            }
+        });
+        if !enough {
+            return false;
+        }
+    }
+
+    let mut active_owners = 0usize;
+    let mut total_tokens = 0usize;
+    let mut max_owner_tokens = 0usize;
+    for &t in per_owner_tokens.iter() {
+        if t > 0 {
+            active_owners += 1;
+            total_tokens = total_tokens.saturating_add(t);
+            if t > max_owner_tokens {
+                max_owner_tokens = t;
             }
         }
     }
-    if unique_prefixes.len() < 2 {
-        return false;
-    }
-    let mut per_owner_tokens = vec![0usize; world_size];
-    for (_, owner_rank, tokens) in unique_prefixes {
-        per_owner_tokens[owner_rank] = per_owner_tokens[owner_rank].saturating_add(tokens);
-    }
-    let active_owners = per_owner_tokens.iter().filter(|&&t| t > 0).count();
     if active_owners < 2 {
         return false;
     }
-    let total_tokens: usize = per_owner_tokens
-        .iter()
-        .copied()
-        .fold(0usize, usize::saturating_add);
-    let max_owner_tokens = per_owner_tokens.iter().copied().max().unwrap_or(0);
     let parallelizable_tokens = total_tokens.saturating_sub(max_owner_tokens);
     parallelizable_tokens >= threshold
 }
@@ -3461,46 +3713,55 @@ fn try_decide_hetero_prefill_wave(
         return None;
     }
 
+    const INLINE_RANKS: usize = 16;
     let world = proposals.len();
-    let mut actions: Vec<Option<DpEpRankAction>> = vec![None; world];
+    let mut actions: SmallCopyBuf<Option<DpEpRankAction>, INLINE_RANKS> =
+        SmallCopyBuf::with_filled(world, None);
     let mut remaining = catalog.ep_hetero_recv_tokens;
 
     // Pass 1: admit same-class single-strip prefills (winner first, then largest
     // live work_tokens descending) using actual live token counts rather than padded
     // graph capacities.
-    let mut prefill_candidates: Vec<(usize, PrefillProposal)> = proposals
-        .iter()
-        .enumerate()
-        .filter_map(|(r, p)| {
-            if r == win_rank {
-                return Some((r, win_prefill));
-            }
-            p.prefills()
-                .filter(|pf| {
-                    let info = catalog.graph(pf.graph_index);
-                    info.collective_class == win_class && info.single_strip
-                })
-                .max_by_key(|pf| (pf.packed && pf.lanes > 1, pf.work_tokens, std::cmp::Reverse(pf.graph_index)))
-                .map(|pf| (r, pf))
-        })
-        .collect();
-    prefill_candidates.sort_by_key(|&(r, pf)| {
-        (
-            r != win_rank,
-            std::cmp::Reverse(pf.work_tokens),
-            r,
-        )
+    let mut prefill_candidates: SmallCopyBuf<(usize, PrefillProposal), INLINE_RANKS> =
+        SmallCopyBuf::new((0, win_prefill));
+    for (r, p) in proposals.iter().enumerate() {
+        if r == win_rank {
+            prefill_candidates.push((r, win_prefill));
+            continue;
+        }
+        if let Some(pf) = p
+            .prefills()
+            .filter(|pf| {
+                let info = catalog.graph(pf.graph_index);
+                info.collective_class == win_class && info.single_strip
+            })
+            .max_by_key(|pf| {
+                (
+                    pf.packed && pf.lanes > 1,
+                    pf.work_tokens,
+                    std::cmp::Reverse(pf.graph_index),
+                )
+            })
+        {
+            prefill_candidates.push((r, pf));
+        }
+    }
+    prefill_candidates.as_mut_slice().sort_by_key(|&(r, pf)| {
+        (r != win_rank, std::cmp::Reverse(pf.work_tokens), r)
     });
     let mut hetero_prefill_tokens = 0usize;
-    for &(r, pf) in &prefill_candidates {
-        let toks = pf.work_tokens.max(1);
-        if toks <= remaining {
-            actions[r] = Some(DpEpRankAction::Prefill {
-                graph_index: pf.graph_index,
-                packed: pf.packed,
-            });
-            remaining -= toks;
-            hetero_prefill_tokens = hetero_prefill_tokens.saturating_add(toks);
+    {
+        let actions_slice = actions.as_mut_slice();
+        for &(r, pf) in prefill_candidates.as_slice() {
+            let toks = pf.work_tokens.max(1);
+            if toks <= remaining {
+                actions_slice[r] = Some(DpEpRankAction::Prefill {
+                    graph_index: pf.graph_index,
+                    packed: pf.packed,
+                });
+                remaining -= toks;
+                hetero_prefill_tokens = hetero_prefill_tokens.saturating_add(toks);
+            }
         }
     }
 
@@ -3539,7 +3800,7 @@ fn try_decide_hetero_prefill_wave(
             .max_by_key(|pf| pf.work_tokens)
     };
     let parked_same_graph_owner = proposals.iter().enumerate().any(|(r, p)| {
-        actions[r].is_none() && compatible_for_homog(p).is_some()
+        actions.as_slice()[r].is_none() && compatible_for_homog(p).is_some()
     });
     if parked_same_graph_owner {
         // Never fall back to `Homogeneous { win_prefill }` when a span-bearing rank with
@@ -3547,7 +3808,7 @@ fn try_decide_hetero_prefill_wave(
         let span_excluded_homog_rank = proposals.iter().enumerate().any(|(r, p)| {
             p.has_prefill_spans
                 && p.prefill_for_graph(win_prefill.graph_index).is_none()
-                && (actions[r].is_some()
+                && (actions.as_slice()[r].is_some()
                     || p.prefills()
                         .any(|pf| catalog.graph(pf.graph_index).collective_class == win_class))
         });
@@ -3572,11 +3833,14 @@ fn try_decide_hetero_prefill_wave(
     //   into a full-fleet homogeneous wave with `W * cap_small` receive capacity.
     if win_class == CollectiveClass::EncoderOnly
         && !win_info.packed_prefill
-        && prefill_candidates.iter().any(|&(r, _)| actions[r].is_none())
+        && prefill_candidates
+            .as_slice()
+            .iter()
+            .any(|&(r, _)| actions.as_slice()[r].is_none())
     {
-        let hetero_active_ranks = actions.iter().filter(|a| a.is_some()).count();
+        let hetero_active_ranks = actions.as_slice().iter().filter(|a| a.is_some()).count();
         let mut best_down_homog: Option<(usize, usize, usize, usize)> = None;
-        for &(_, cand_pf) in &prefill_candidates {
+        for &(_, cand_pf) in prefill_candidates.as_slice() {
             let cand_info = catalog.graph(cand_pf.graph_index);
             if cand_info.packed_prefill
                 || cand_info.kind != win_info.kind
@@ -3649,8 +3913,8 @@ fn try_decide_hetero_prefill_wave(
         catalog,
         proposals,
         win_prefill,
-        &prefill_candidates,
-        &actions,
+        prefill_candidates.as_slice(),
+        actions.as_slice(),
     ) {
         return None;
     }
@@ -3658,181 +3922,232 @@ fn try_decide_hetero_prefill_wave(
     // Pass 2 (`FullMainOnly` only): overlap decode riders on unassigned sibling ranks.
     let mut hetero_split_ladder: Option<&DpEpSplitLadder> = None;
     if win_class == CollectiveClass::FullMainOnly && remaining > 0 {
+        let dummy_sd = SplitDecodeProposal {
+            lanes: 0,
+            width: 0,
+            drafts: 0,
+        };
         // Sub-pass 2a: full-width `SplitVerify` riders sharing one wide split ladder.
-        let mut split_candidates: Vec<(usize, SplitDecodeProposal)> = proposals
-            .iter()
-            .enumerate()
-            .filter_map(|(r, p)| {
-                if actions[r].is_some() {
-                    return None;
-                }
-                p.split_decode
-                    .filter(|sd| sd.lanes > 0 && sd.lanes <= remaining)
-                    .map(|sd| (r, sd))
-            })
-            .collect();
-        split_candidates.sort_by_key(|&(r, sd)| {
-            (
-                std::cmp::Reverse(proposals[r].decode_wait_waves),
-                std::cmp::Reverse(sd.lanes),
-                r,
-            )
-        });
-
-        struct SplitRider {
-            rank: usize,
-            lanes: usize,
-            budget: usize,
-            max_rung: usize,
+        let mut split_candidates: SmallCopyBuf<(usize, SplitDecodeProposal), INLINE_RANKS> =
+            SmallCopyBuf::new((0, dummy_sd));
+        for (r, p) in proposals.iter().enumerate() {
+            if actions.as_slice()[r].is_some() {
+                continue;
+            }
+            if let Some(sd) = p.split_decode.filter(|sd| sd.lanes > 0 && sd.lanes <= remaining) {
+                split_candidates.push((r, sd));
+            }
         }
+        if !split_candidates.is_empty() {
+            split_candidates.as_mut_slice().sort_by_key(|&(r, sd)| {
+                (
+                    std::cmp::Reverse(proposals[r].decode_wait_waves),
+                    std::cmp::Reverse(sd.lanes),
+                    r,
+                )
+            });
 
-        while !split_candidates.is_empty() {
-            let max_lanes = split_candidates
-                .iter()
-                .map(|&(_, sd)| sd.lanes)
-                .max()
-                .unwrap();
-            let want_width = split_candidates
-                .iter()
-                .map(|&(_, sd)| sd.width)
-                .max()
-                .unwrap();
-            let Some(ladder) = catalog.split_ladder_covering(false, max_lanes, want_width) else {
-                split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
-                continue;
-            };
-            let Some(min_max_lane_rung) = ladder.min_single_strip_verify_budget(catalog, max_lanes)
-            else {
-                split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
-                continue;
-            };
-            if min_max_lane_rung > remaining {
-                split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
-                continue;
+            #[derive(Clone, Copy)]
+            struct SplitRider {
+                rank: usize,
+                lanes: usize,
+                budget: usize,
+                max_rung: usize,
             }
-            let mut admitted_raw: Vec<(usize, SplitDecodeProposal)> = Vec::new();
-            let mut min_used = 0usize;
-            for &(r, sd) in &split_candidates {
-                if let Some(min_r) = ladder.min_single_strip_verify_budget(catalog, sd.lanes)
-                    && min_used.saturating_add(min_r) <= remaining
-                {
-                    min_used += min_r;
-                    admitted_raw.push((r, sd));
+
+            while !split_candidates.is_empty() {
+                let mut max_lanes = 0usize;
+                let mut want_width = 0usize;
+                for &(_, sd) in split_candidates.as_slice() {
+                    max_lanes = max_lanes.max(sd.lanes);
+                    want_width = want_width.max(sd.width);
                 }
-            }
-            if admitted_raw.is_empty() {
-                split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
-                continue;
-            }
-            // Tighten the proposal ladder to the admitted riders' actual max lanes.
-            let admitted_max_lanes = admitted_raw.iter().map(|&(_, sd)| sd.lanes).max().unwrap();
-            let admitted_width = admitted_raw.iter().map(|&(_, sd)| sd.width).max().unwrap();
-            let active_ladder = catalog
-                .split_ladder_covering(false, admitted_max_lanes, admitted_width)
-                .unwrap_or(ladder);
-            let mut riders: Vec<SplitRider> = Vec::with_capacity(admitted_raw.len());
-            let mut base_used = 0usize;
-            for (r, sd) in admitted_raw {
-                if let Some(min_r) = active_ladder.min_single_strip_verify_budget(catalog, sd.lanes)
-                    && base_used.saturating_add(min_r) <= remaining
-                {
-                    let demand_cap = sd.lanes.saturating_mul(active_ladder.token_capacity);
-                    let wanted_cap = active_ladder
-                        .verifier_for_demand(demand_cap)
-                        .packed_token_capacity;
-                    let max_rung = active_ladder
-                        .max_single_strip_verify_budget(catalog, min_r, wanted_cap)
-                        .unwrap_or(min_r);
-                    base_used += min_r;
-                    riders.push(SplitRider {
-                        rank: r,
-                        lanes: sd.lanes,
-                        budget: min_r,
-                        max_rung,
+                let Some(ladder) = catalog.split_ladder_covering(false, max_lanes, want_width)
+                else {
+                    split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
+                    continue;
+                };
+                let Some(min_max_lane_rung) =
+                    ladder.min_single_strip_verify_budget(catalog, max_lanes)
+                else {
+                    split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
+                    continue;
+                };
+                if min_max_lane_rung > remaining {
+                    split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
+                    continue;
+                }
+                let mut admitted_raw: SmallCopyBuf<(usize, SplitDecodeProposal), INLINE_RANKS> =
+                    SmallCopyBuf::new((0, dummy_sd));
+                let mut min_used = 0usize;
+                for &(r, sd) in split_candidates.as_slice() {
+                    if let Some(min_r) = ladder.min_single_strip_verify_budget(catalog, sd.lanes)
+                        && min_used.saturating_add(min_r) <= remaining
+                    {
+                        min_used += min_r;
+                        admitted_raw.push((r, sd));
+                    }
+                }
+                if admitted_raw.is_empty() {
+                    split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
+                    continue;
+                }
+                // Tighten the proposal ladder to the admitted riders' actual max lanes.
+                let mut admitted_max_lanes = 0usize;
+                let mut admitted_width = 0usize;
+                for &(_, sd) in admitted_raw.as_slice() {
+                    admitted_max_lanes = admitted_max_lanes.max(sd.lanes);
+                    admitted_width = admitted_width.max(sd.width);
+                }
+                let active_ladder = catalog
+                    .split_ladder_covering(false, admitted_max_lanes, admitted_width)
+                    .unwrap_or(ladder);
+                let mut riders: SmallCopyBuf<SplitRider, INLINE_RANKS> =
+                    SmallCopyBuf::new(SplitRider {
+                        rank: 0,
+                        lanes: 0,
+                        budget: 0,
+                        max_rung: 0,
                     });
-                }
-            }
-            if !riders.is_empty() {
-                remaining -= base_used;
-                // Fair rung-by-rung water-filling up to each rider's useful max rung.
-                loop {
-                    let mut progressed = false;
-                    for rider in &mut riders {
-                        let next_rung = active_ladder.verifiers.iter().find(|v| {
-                            v.packed_token_capacity > rider.budget
-                                && v.packed_token_capacity <= rider.max_rung
-                                && {
-                                    let info = catalog.graph(v.graph_index);
-                                    info.collective_class == CollectiveClass::FullMainOnly
-                                        && info.single_strip
-                                }
+                let mut base_used = 0usize;
+                for &(r, sd) in admitted_raw.as_slice() {
+                    if let Some(min_r) =
+                        active_ladder.min_single_strip_verify_budget(catalog, sd.lanes)
+                        && base_used.saturating_add(min_r) <= remaining
+                    {
+                        let demand_cap = sd.lanes.saturating_mul(active_ladder.token_capacity);
+                        let wanted_cap = active_ladder
+                            .verifier_for_demand(demand_cap)
+                            .packed_token_capacity;
+                        let max_rung = active_ladder
+                            .max_single_strip_verify_budget(catalog, min_r, wanted_cap)
+                            .unwrap_or(min_r);
+                        base_used += min_r;
+                        riders.push(SplitRider {
+                            rank: r,
+                            lanes: sd.lanes,
+                            budget: min_r,
+                            max_rung,
                         });
-                        if let Some(next_v) = next_rung {
-                            let delta = next_v.packed_token_capacity - rider.budget;
-                            if delta <= remaining {
-                                rider.budget = next_v.packed_token_capacity;
-                                remaining -= delta;
-                                progressed = true;
+                    }
+                }
+                if !riders.is_empty() {
+                    remaining -= base_used;
+                    // Fair rung-by-rung water-filling up to each rider's useful max rung.
+                    loop {
+                        let mut progressed = false;
+                        for rider in riders.as_mut_slice() {
+                            let next_rung = active_ladder.verifiers.iter().find(|v| {
+                                v.packed_token_capacity > rider.budget
+                                    && v.packed_token_capacity <= rider.max_rung
+                                    && {
+                                        let info = catalog.graph(v.graph_index);
+                                        info.collective_class == CollectiveClass::FullMainOnly
+                                            && info.single_strip
+                                    }
+                            });
+                            if let Some(next_v) = next_rung {
+                                let delta = next_v.packed_token_capacity - rider.budget;
+                                if delta <= remaining {
+                                    rider.budget = next_v.packed_token_capacity;
+                                    remaining -= delta;
+                                    progressed = true;
+                                }
                             }
                         }
+                        if !progressed {
+                            break;
+                        }
                     }
-                    if !progressed {
-                        break;
+                    let actions_slice = actions.as_mut_slice();
+                    for rider in riders.as_slice() {
+                        debug_assert!(rider.budget >= rider.lanes);
+                        actions_slice[rider.rank] = Some(DpEpRankAction::SplitVerify {
+                            verify_budget: rider.budget,
+                        });
                     }
+                    hetero_split_ladder = Some(active_ladder);
                 }
-                for rider in &riders {
-                    debug_assert!(rider.budget >= rider.lanes);
-                    actions[rider.rank] = Some(DpEpRankAction::SplitVerify {
-                        verify_budget: rider.budget,
-                    });
-                }
-                hetero_split_ladder = Some(active_ladder);
+                break;
             }
-            break;
         }
 
         // Sub-pass 2b: dense `Decode` and `SpecWidthOne` riders on remaining ranks.
-        let mut fallback_ranks: Vec<usize> = (0..world)
-            .filter(|&r| actions[r].is_none())
-            .collect();
-        fallback_ranks.sort_by_key(|&r| (std::cmp::Reverse(proposals[r].decode_wait_waves), r));
-        for r in fallback_ranks {
-            let prop = &proposals[r];
-            if let Some(dec) = prop.decode {
-                let info = catalog.graph(dec.graph_index);
-                let toks = dec.lanes.max(1);
-                if info.kind == GraphKind::Decode
-                    && info.collective_class == CollectiveClass::FullMainOnly
-                    && info.single_strip
-                    && toks <= remaining
-                {
-                    actions[r] = Some(DpEpRankAction::Decode {
-                        graph_index: dec.graph_index,
-                    });
-                    remaining -= toks;
-                    continue;
+        if remaining > 0 {
+            let mut fallback_ranks: SmallCopyBuf<usize, INLINE_RANKS> = SmallCopyBuf::new(0);
+            for (r, act) in actions.as_slice().iter().enumerate() {
+                if act.is_none() {
+                    fallback_ranks.push(r);
                 }
             }
-            if let Some(w1) = prop.width_one_decode {
-                let info = catalog.graph(w1.graph_index);
-                let toks = w1.lanes.max(1);
-                if info.collective_class == CollectiveClass::FullMainOnly
-                    && info.single_strip
-                    && toks <= remaining
-                {
-                    actions[r] = Some(DpEpRankAction::SpecWidthOne {
-                        graph_index: w1.graph_index,
-                    });
-                    remaining -= toks;
+            if !fallback_ranks.is_empty() {
+                fallback_ranks
+                    .as_mut_slice()
+                    .sort_by_key(|&r| (std::cmp::Reverse(proposals[r].decode_wait_waves), r));
+                let actions_slice = actions.as_mut_slice();
+                for &r in fallback_ranks.as_slice() {
+                    let prop = &proposals[r];
+                    if let Some(dec) = prop.decode {
+                        let info = catalog.graph(dec.graph_index);
+                        let toks = dec.lanes.max(1);
+                        if info.kind == GraphKind::Decode
+                            && info.collective_class == CollectiveClass::FullMainOnly
+                            && info.single_strip
+                            && toks <= remaining
+                        {
+                            actions_slice[r] = Some(DpEpRankAction::Decode {
+                                graph_index: dec.graph_index,
+                            });
+                            remaining -= toks;
+                            continue;
+                        }
+                    }
+                    if let Some(w1) = prop.width_one_decode {
+                        let info = catalog.graph(w1.graph_index);
+                        let toks = w1.lanes.max(1);
+                        if info.collective_class == CollectiveClass::FullMainOnly
+                            && info.single_strip
+                            && toks <= remaining
+                        {
+                            actions_slice[r] = Some(DpEpRankAction::SpecWidthOne {
+                                graph_index: w1.graph_index,
+                            });
+                            remaining -= toks;
+                        }
+                    }
                 }
             }
         }
     }
 
+    // If every rank ended on `win_prefill.graph_index` with no decode riders, stay on
+    // standard `Homogeneous` without allocating `final_actions`.
+    if hetero_split_ladder.is_none() {
+        let all_same_prefill_graph = actions.as_slice().iter().all(|opt| {
+            let a = opt.unwrap_or(DpEpRankAction::ZeroLive {
+                graph_index: zero_graph,
+            });
+            matches!(
+                a,
+                DpEpRankAction::Prefill { graph_index, .. }
+                    | DpEpRankAction::ZeroLive { graph_index }
+                    if graph_index == win_prefill.graph_index
+            )
+        });
+        if all_same_prefill_graph {
+            return None;
+        }
+    }
+
     // Pass 3: idle fill (`ZeroLive` contributes 0 live tokens to the EP wire budget).
     let final_actions: Vec<DpEpRankAction> = actions
-        .into_iter()
-        .map(|opt| opt.unwrap_or(DpEpRankAction::ZeroLive { graph_index: zero_graph }))
+        .as_slice()
+        .iter()
+        .map(|opt| {
+            opt.unwrap_or(DpEpRankAction::ZeroLive {
+                graph_index: zero_graph,
+            })
+        })
         .collect();
 
     if let Some(ladder) = hetero_split_ladder {
@@ -3843,20 +4158,6 @@ fn try_decide_hetero_prefill_wave(
             proposal_graph: ladder.proposal_graph,
             actions: final_actions,
         });
-    }
-
-    // If every rank ended on `win_prefill.graph_index` with no decode riders, stay on
-    // standard `Homogeneous` for cleaner execution and telemetry.
-    let all_same_prefill_graph = final_actions.iter().all(|a| {
-        matches!(
-            a,
-            DpEpRankAction::Prefill { graph_index, .. }
-                | DpEpRankAction::ZeroLive { graph_index }
-                if *graph_index == win_prefill.graph_index
-        )
-    });
-    if all_same_prefill_graph {
-        return None;
     }
 
     Some(DpEpWaveDecision::Hetero {
@@ -14463,5 +14764,295 @@ mod tests {
         assert_eq!(saw_panic, 1);
         assert_eq!(saw_abort, 3);
         assert!(coord.is_aborted().is_some());
+    }
+
+    #[test]
+    fn dp_ep_narrow_escalation_reported_ranks_and_small_buf_match_legacy_oracles() {
+        fn legacy_should_escalate(
+            per_rank_work: &[&[NarrowOwnedPrefillWork]],
+            prefill_chunk_size: usize,
+        ) -> bool {
+            let world_size = per_rank_work.len();
+            if world_size < 2 || prefill_chunk_size == 0 {
+                return false;
+            }
+            let threshold = world_size
+                .saturating_mul(prefill_chunk_size)
+                .saturating_mul(NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK);
+            let mut unique_prefixes: Vec<(u64, usize, usize)> = Vec::new();
+            for (rank, items) in per_rank_work.iter().enumerate() {
+                for item in *items {
+                    if item.uncached_tokens == 0 {
+                        continue;
+                    }
+                    if let Some(existing) = unique_prefixes
+                        .iter_mut()
+                        .find(|(hash, _, _)| *hash == item.prefix_hash)
+                    {
+                        if item.uncached_tokens > existing.2 {
+                            existing.1 = rank;
+                            existing.2 = item.uncached_tokens;
+                        }
+                    } else {
+                        unique_prefixes.push((item.prefix_hash, rank, item.uncached_tokens));
+                    }
+                }
+            }
+            if unique_prefixes.len() < 2 {
+                return false;
+            }
+            let mut per_owner_tokens = vec![0usize; world_size];
+            for (_, owner_rank, tokens) in unique_prefixes {
+                per_owner_tokens[owner_rank] = per_owner_tokens[owner_rank].saturating_add(tokens);
+            }
+            let active_owners = per_owner_tokens.iter().filter(|&&t| t > 0).count();
+            if active_owners < 2 {
+                return false;
+            }
+            let total_tokens: usize = per_owner_tokens
+                .iter()
+                .copied()
+                .fold(0usize, usize::saturating_add);
+            let max_owner_tokens = per_owner_tokens.iter().copied().max().unwrap_or(0);
+            let parallelizable_tokens = total_tokens.saturating_sub(max_owner_tokens);
+            parallelizable_tokens >= threshold
+        }
+
+        // 1. Randomized differential parity of `should_escalate_narrow_prefill_burst`
+        //    across inline (<=8 items), map (>8 items), stack owners (<=16 ranks),
+        //    and heap-spill owners (>16 ranks), including saturation & ties.
+        let mut rng = 0x5EED_C0DE_CAFE_BABEu64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for &world in &[1usize, 2, 4, 8, 16, 20] {
+            for trial in 0..48usize {
+                let per_rank_cap = match trial % 4 {
+                    0 => 2,
+                    1 => 5,
+                    2 => 24,
+                    _ => 64,
+                };
+                let hash_domain = ((next_u64() as usize) % 64).max(1) as u64;
+                let mut owned: Vec<Vec<NarrowOwnedPrefillWork>> = Vec::with_capacity(world);
+                for _ in 0..world {
+                    let len = (next_u64() as usize) % (per_rank_cap + 1);
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let h = next_u64() % hash_domain;
+                        let toks = if next_u64().is_multiple_of(7) {
+                            0
+                        } else if next_u64().is_multiple_of(19) {
+                            usize::MAX / 2
+                        } else {
+                            ((next_u64() as usize) % 24_000) + 1
+                        };
+                        v.push(NarrowOwnedPrefillWork {
+                            prefix_hash: h,
+                            uncached_tokens: toks,
+                        });
+                    }
+                    owned.push(v);
+                }
+                let slices: Vec<&[NarrowOwnedPrefillWork]> =
+                    owned.iter().map(Vec::as_slice).collect();
+                let chunk = if trial == 0 { 0 } else { 4096 };
+                assert_eq!(
+                    should_escalate_narrow_prefill_burst(&slices, chunk),
+                    legacy_should_escalate(&slices, chunk),
+                    "world={world} trial={trial}"
+                );
+            }
+        }
+
+        // 2. `ReportedRanks` bitmask (<=64) vs wide (>64) + tag-scoped prune parity
+        //    on `DpEpSplitWorldController::record_outcome`.
+        for &world in &[1usize, 4, 64, 65, 70] {
+            let mut rr = ReportedRanks::new(world);
+            let mut ref_flags = vec![false; world];
+            for r in [0, world - 1, world / 2, 0, world - 1] {
+                let got = rr.mark(r);
+                let want = !ref_flags[r];
+                ref_flags[r] = true;
+                assert_eq!(got, want, "world={world} rank={r}");
+            }
+            let mut ctrl = DpEpSplitWorldController::new(world);
+            // Interleave non-chained wave 10 and chained wave (bit63 | 2) so chained
+            // arrivals never prune non-chained entries and stale wave 1 gets pruned at wave 10.
+            let mk_out = |wave_step: u64| DpEpSplitRankOutcome {
+                wave_step,
+                batch: 8,
+                token_capacity: 6,
+                draft_tokens: 5,
+                packed: 48,
+                submitted_lanes: 4,
+                emitted_tokens: 12,
+                wall_us: 1000,
+                steady: true,
+            };
+            ctrl.record_outcome(0, mk_out(1));
+            ctrl.record_outcome(0, mk_out((1u64 << 63) | 2));
+            if world == 1 {
+                assert!(ctrl.pending_outcomes.is_empty());
+                continue;
+            }
+            assert_eq!(ctrl.pending_outcomes.len(), 2);
+            // Wave 10 (floor=6) prunes non-chained wave 1, keeps chained wave (bit63 | 2).
+            ctrl.record_outcome(0, mk_out(10));
+            assert!(!ctrl.pending_outcomes.contains_key(&1));
+            assert!(ctrl.pending_outcomes.contains_key(&((1u64 << 63) | 2)));
+            assert!(ctrl.pending_outcomes.contains_key(&10));
+            // Complete wave 10 across all ranks (including duplicate rank-0 arrival ignored).
+            ctrl.record_outcome(0, mk_out(10));
+            for r in 1..world {
+                ctrl.record_outcome(r, mk_out(10));
+            }
+            assert!(!ctrl.pending_outcomes.contains_key(&10));
+            assert!(ctrl.pending_outcomes.contains_key(&((1u64 << 63) | 2)));
+        }
+
+        // 3. `SmallCopyBuf` inline-to-heap spill + retain parity.
+        let mut buf: SmallCopyBuf<usize, 16> = SmallCopyBuf::new(0);
+        for i in 0..24 {
+            buf.push(i);
+        }
+        buf.retain(|&x| x % 2 == 0);
+        let expected: Vec<usize> = (0..24).filter(|x| x % 2 == 0).collect();
+        assert_eq!(buf.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for dp_ep narrow escalation, hetero wave election, and split outcome tracking"]
+    fn bench_dp_ep_high_concurrency_scaling() {
+        use std::hint::black_box;
+
+        // 1. `should_escalate_narrow_prefill_burst` across C64 / C256 / C1024 / C2048 distinct cold bursts.
+        for &(label, per_rank, iters) in &[
+            ("C64", 16usize, 40_000usize),
+            ("C256", 64, 8_000),
+            ("C1024", 256, 1_500),
+            ("C2048", 512, 400),
+        ] {
+            let owned: Vec<Vec<NarrowOwnedPrefillWork>> = (0..4usize)
+                .map(|r| {
+                    (0..per_rank)
+                        .map(|i| NarrowOwnedPrefillWork {
+                            prefix_hash: ((r as u64) << 32) ^ (i as u64) ^ 0x9e37_79b9_7f4a_7c15,
+                            uncached_tokens: 2_048 + (i % 512),
+                        })
+                        .collect()
+                })
+                .collect();
+            let slices: Vec<&[NarrowOwnedPrefillWork]> = owned.iter().map(Vec::as_slice).collect();
+            let mut hits = 0u64;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                if should_escalate_narrow_prefill_burst(black_box(&slices), 4096) {
+                    hits += 1;
+                }
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("BENCH_DP_EP_ESCALATE_{label} us={us:.2} chk={hits}");
+        }
+
+        // 2. `try_decide_hetero_prefill_wave` (DP4-EP4 hetero split + homogeneous rescue).
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("decode64", GraphKind::Decode, 64, 1, 0, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 8192,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let pf_idx = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.collective_class == CollectiveClass::FullMainOnly
+                    && g.single_strip
+                    && matches!(g.kind, GraphKind::TerminalPrefill | GraphKind::Prefill)
+            })
+            .expect("FullMainOnly single-strip prefill in dp_ep_manifest");
+        let dec_idx = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Decode
+                    && g.collective_class == CollectiveClass::FullMainOnly
+                    && g.single_strip
+            })
+            .expect("FullMainOnly single-strip decode in dp_ep_manifest");
+        let win_pf = PrefillProposal {
+            graph_index: pf_idx,
+            lanes: 1,
+            work_tokens: 1024,
+            packed: false,
+        };
+        let mut mixed_props = vec![DpEpRankProposal::default(); 4];
+        mixed_props[0].prefill = Some(win_pf);
+        for (r, p) in mixed_props.iter_mut().enumerate().skip(1) {
+            p.decode = Some(DecodeProposal {
+                graph_index: dec_idx,
+                lanes: 16 + r,
+            });
+            p.decode_wait_waves = r;
+        }
+        let mut homog_props = vec![DpEpRankProposal::default(); 4];
+        for p in &mut homog_props {
+            p.prefill = Some(win_pf);
+        }
+        const WAVE_ITERS: usize = 200_000;
+        let mut wave_chk = 0u64;
+        let t_wave = Instant::now();
+        for _ in 0..WAVE_ITERS {
+            if let Some(DpEpWaveDecision::Hetero { actions, .. }) =
+                try_decide_hetero_prefill_wave(&catalog, black_box(&mixed_props), 0, win_pf)
+            {
+                wave_chk += actions.len() as u64;
+            }
+            if try_decide_hetero_prefill_wave(&catalog, black_box(&homog_props), 0, win_pf)
+                .is_none()
+            {
+                wave_chk += 1;
+            }
+        }
+        let wave_ns = t_wave.elapsed().as_secs_f64() * 1e9 / WAVE_ITERS as f64;
+
+        // 3. `DpEpSplitWorldController::record_outcome` (DP4-EP4 steady waves).
+        const OUT_ITERS: usize = 100_000;
+        let mut ctrl = DpEpSplitWorldController::new(4);
+        let t_out = Instant::now();
+        for step in 1..=(OUT_ITERS as u64) {
+            for r in 0..4 {
+                ctrl.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 64,
+                        token_capacity: 6,
+                        draft_tokens: 5,
+                        packed: 384,
+                        submitted_lanes: 32,
+                        emitted_tokens: 96,
+                        wall_us: 12_000,
+                        steady: true,
+                    },
+                );
+            }
+        }
+        let out_ns = t_out.elapsed().as_secs_f64() * 1e9 / OUT_ITERS as f64;
+        let out_chk = ctrl.rungs.values().map(|s| s.total_attempts).sum::<u64>();
+        println!(
+            "BENCH_DP_EP_WAVE_AND_OUTCOME hetero_pair_ns={wave_ns:.1} record_4ranks_ns={out_ns:.1} chk=({wave_chk},{out_chk})"
+        );
     }
 }
