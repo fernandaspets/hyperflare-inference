@@ -15,10 +15,11 @@ use crate::{AdmissionError, Error, Result};
 /// sharing stop lists reuse a single `Arc` instead of rebuilding and retaining
 /// `O(C)` copies (~56 KiB each at the 4,096-byte stop budget).
 const STOP_AC_CACHE_CAP: usize = 64;
-/// Hard retained-byte ceiling for the shared `StringAc` cache (~4 MiB, enough for
-/// 64 worst-case 4 KiB stop automata).
+/// Hard retained-byte ceiling for the shared `StringAc` cache (~4 MiB, defense-in-depth
+/// upper bound above `STOP_AC_CACHE_CAP` × worst-case 4 KiB `validate_strings` automaton).
 const STRING_AC_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Hard retained-byte ceiling for the shared `TokenAc` cache (~2 MiB).
+/// Hard retained-byte ceiling for the shared `TokenAc` cache (~2 MiB, defense-in-depth
+/// upper bound above `STOP_AC_CACHE_CAP` typical token stop automata).
 const TOKEN_AC_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 const AC_NONE_SLOT: u32 = u32::MAX;
 
@@ -78,14 +79,20 @@ fn hash_token_stops(sequences: &[Vec<u32>]) -> u64 {
     h
 }
 
-/// Identity hasher for pre-mixed, per-process randomly seeded `u64` digests.
-/// Private to `SharedAcCache` buckets where every key is already `mix64`-finalized.
+/// Identity hasher restricted exclusively to `HashMap<u64, _, PreHashedU64BuildHasher>`
+/// inside `SharedAcCache`, where every key is a pre-mixed, per-process randomly seeded
+/// `u64` digest hashed via `write_u64`. Non-`u64` keys are disallowed in debug builds
+/// and fall back to byte mixing in release so they cannot silently collide at `0`.
 #[derive(Default)]
 struct PreHashedU64Hasher(u64);
 
 impl Hasher for PreHashedU64Hasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
+        debug_assert!(
+            false,
+            "PreHashedU64Hasher is restricted to pre-hashed u64 keys via write_u64"
+        );
         for &b in bytes {
             self.0 = mix64(self.0 ^ u64::from(b));
         }
@@ -102,6 +109,7 @@ impl Hasher for PreHashedU64Hasher {
     }
 }
 
+/// `BuildHasher` paired strictly with `HashMap<u64, _>` pre-hashed bucket keys.
 #[derive(Clone, Copy, Default)]
 struct PreHashedU64BuildHasher;
 
@@ -201,12 +209,18 @@ impl<K, V> SharedAcCache<K, V> {
             (s.prev, s.next)
         };
         if prev != AC_NONE_SLOT {
-            self.slots[prev as usize].as_mut().expect("prev ac slot").next = next;
+            self.slots[prev as usize]
+                .as_mut()
+                .expect("prev ac slot")
+                .next = next;
         } else {
             self.head = next;
         }
         if next != AC_NONE_SLOT {
-            self.slots[next as usize].as_mut().expect("next ac slot").prev = prev;
+            self.slots[next as usize]
+                .as_mut()
+                .expect("next ac slot")
+                .prev = prev;
         } else {
             self.tail = prev;
         }
@@ -224,14 +238,17 @@ impl<K, V> SharedAcCache<K, V> {
             s.next = old_head;
         }
         if old_head != AC_NONE_SLOT {
-            self.slots[old_head as usize].as_mut().expect("head ac slot").prev = slot;
+            self.slots[old_head as usize]
+                .as_mut()
+                .expect("head ac slot")
+                .prev = slot;
         } else {
             self.tail = slot;
         }
         self.head = slot;
     }
 
-    fn find_slot<Q>(&self, hash: u64, eq: impl Fn(&K) -> bool, _q: &Q) -> Option<u32> {
+    fn find_slot(&self, hash: u64, eq: impl Fn(&K) -> bool) -> Option<u32> {
         let bucket = self.buckets.get(&hash)?;
         for &slot in bucket.as_slice() {
             if let Some(entry) = self.slots[slot as usize].as_ref()
@@ -243,14 +260,17 @@ impl<K, V> SharedAcCache<K, V> {
         None
     }
 
-    fn get<Q>(&mut self, hash: u64, eq: impl Fn(&K) -> bool, q: &Q) -> Option<Arc<V>> {
-        let slot = self.find_slot(hash, eq, q)?;
+    fn get(&mut self, hash: u64, eq: impl Fn(&K) -> bool) -> Option<Arc<V>> {
+        let slot = self.find_slot(hash, eq)?;
         if self.head != slot {
             self.unlink(slot);
             self.push_front(slot);
         }
         Some(Arc::clone(
-            &self.slots[slot as usize].as_ref().expect("live ac slot").val,
+            &self.slots[slot as usize]
+                .as_ref()
+                .expect("live ac slot")
+                .val,
         ))
     }
 
@@ -277,16 +297,15 @@ impl<K, V> SharedAcCache<K, V> {
     /// Inserts `(hash, key, val, bytes)` or returns an existing deduplicated `Arc<V>`
     /// if a concurrent builder already populated the same key. Returns `(canonical_val, evicted)`
     /// so the caller can drop evicted automata outside the mutex.
-    fn insert_or_dedup<Q>(
+    fn insert_or_dedup(
         &mut self,
         hash: u64,
         key: K,
         val: Arc<V>,
         bytes: usize,
         eq: impl Fn(&K) -> bool,
-        q: &Q,
     ) -> (Arc<V>, Vec<Arc<V>>) {
-        if let Some(existing) = self.get(hash, eq, q) {
+        if let Some(existing) = self.get(hash, eq) {
             return (existing, Vec::new());
         }
         if bytes > self.max_bytes {
@@ -294,7 +313,8 @@ impl<K, V> SharedAcCache<K, V> {
         }
         let mut evicted = Vec::new();
         while self.len > 0
-            && (self.len >= self.max_entries || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+            && (self.len >= self.max_entries
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
         {
             if let Some(v) = self.evict_tail() {
                 evicted.push(v);
@@ -372,38 +392,51 @@ fn token_key_matches(key: &TokenAcKey, query: &[Vec<u32>]) -> bool {
             .all(|(cached, req)| cached.as_ref() == req.as_slice())
 }
 
-fn get_or_build_string_ac(strings: &[String]) -> Arc<StringAc> {
+fn get_or_build_string_ac_in(
+    cache_lock: &Mutex<SharedAcCache<StringAcKey, StringAc>>,
+    strings: &[String],
+) -> Arc<StringAc> {
     let hash = hash_string_stops(strings);
     {
-        let mut cache = string_ac_cache()
+        let mut cache = cache_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(hit) = cache.get(hash, |k| string_key_matches(k, strings), &strings) {
+        if let Some(hit) = cache.get(hash, |k| string_key_matches(k, strings)) {
             return hit;
         }
     }
     // Build outside the mutex so concurrent cold misses never serialize.
     let built = Arc::new(StringAc::build(strings));
     let key: StringAcKey = strings.iter().map(|s| s.as_str().into()).collect();
-    let key_bytes: usize = key.iter().map(|s| s.len() + std::mem::size_of::<Box<str>>()).sum();
+    let key_bytes: usize = key
+        .iter()
+        .map(|s| s.len() + std::mem::size_of::<Box<str>>())
+        .sum();
     let bytes = built.approx_bytes() + key_bytes;
     let (canonical, evicted) = {
-        let mut cache = string_ac_cache()
+        let mut cache = cache_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        cache.insert_or_dedup(hash, key, built, bytes, |k| string_key_matches(k, strings), &strings)
+        cache.insert_or_dedup(hash, key, built, bytes, |k| string_key_matches(k, strings))
     };
     drop(evicted);
     canonical
 }
 
-fn get_or_build_token_ac(sequences: &[Vec<u32>]) -> Arc<TokenAc> {
+fn get_or_build_string_ac(strings: &[String]) -> Arc<StringAc> {
+    get_or_build_string_ac_in(string_ac_cache(), strings)
+}
+
+fn get_or_build_token_ac_in(
+    cache_lock: &Mutex<SharedAcCache<TokenAcKey, TokenAc>>,
+    sequences: &[Vec<u32>],
+) -> Arc<TokenAc> {
     let hash = hash_token_stops(sequences);
     {
-        let mut cache = token_ac_cache()
+        let mut cache = cache_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(hit) = cache.get(hash, |k| token_key_matches(k, sequences), &sequences) {
+        if let Some(hit) = cache.get(hash, |k| token_key_matches(k, sequences)) {
             return hit;
         }
     }
@@ -415,20 +448,17 @@ fn get_or_build_token_ac(sequences: &[Vec<u32>]) -> Arc<TokenAc> {
         .sum();
     let bytes = built.approx_bytes() + key_bytes;
     let (canonical, evicted) = {
-        let mut cache = token_ac_cache()
+        let mut cache = cache_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        cache.insert_or_dedup(
-            hash,
-            key,
-            built,
-            bytes,
-            |k| token_key_matches(k, sequences),
-            &sequences,
-        )
+        cache.insert_or_dedup(hash, key, built, bytes, |k| token_key_matches(k, sequences))
     };
     drop(evicted);
     canonical
+}
+
+fn get_or_build_token_ac(sequences: &[Vec<u32>]) -> Arc<TokenAc> {
+    get_or_build_token_ac_in(token_ac_cache(), sequences)
 }
 
 /// Compact Aho-Corasick automaton over `u32` token sequences (`<= 16` sequences,
@@ -2689,47 +2719,61 @@ pub(super) mod string_tests {
     fn shared_ac_cache_deduplicates_c1024_stops_and_enforces_lru_and_byte_bounds() {
         // 1,024 concurrent-style requests sharing max-budget 4,096-byte stop strings
         // must all share a single Arc<StringAc> allocation (~56 KiB total, not ~57 MiB).
+        // Tested against an isolated cache so sibling parallel tests cannot evict entries.
         let shared_long = vec![
             format!("\n{}", "a".repeat(1023)),
             format!("`{}", "b".repeat(1023)),
             format!("<{}", "c".repeat(1023)),
             format!("|{}", "d".repeat(1023)),
         ];
-        let first = StringStops::new(shared_long.clone()).unwrap();
-        let first_ac = first.ac.as_ref().expect("StringAc built");
+        let local_str_cache = Mutex::new(SharedAcCache::new(
+            STOP_AC_CACHE_CAP,
+            STRING_AC_CACHE_MAX_BYTES,
+        ));
+        let first_ac = get_or_build_string_ac_in(&local_str_cache, &shared_long);
         let per_ac_bytes = first_ac.approx_bytes();
         assert!(
             per_ac_bytes < 96 * 1024,
             "single 4 KiB StringAc should stay compact (~56 KiB), got {per_ac_bytes}"
         );
         for _ in 0..1024usize {
-            let s = StringStops::new(shared_long.clone()).unwrap();
+            let ac = get_or_build_string_ac_in(&local_str_cache, &shared_long);
             assert!(
-                Arc::ptr_eq(first_ac, s.ac.as_ref().unwrap()),
+                Arc::ptr_eq(&first_ac, &ac),
                 "shared stop lists must reuse the same Arc<StringAc>"
             );
         }
+        assert_eq!(local_str_cache.lock().unwrap().len, 1);
 
         // Distinct partitions of the same concatenated bytes must never alias.
-        let split_a = StringStops::new(vec!["ab".to_owned(), "c".to_owned()]).unwrap();
-        let split_b = StringStops::new(vec!["a".to_owned(), "bc".to_owned()]).unwrap();
+        let split_a =
+            get_or_build_string_ac_in(&local_str_cache, &["ab".to_owned(), "c".to_owned()]);
+        let split_b =
+            get_or_build_string_ac_in(&local_str_cache, &["a".to_owned(), "bc".to_owned()]);
+        assert!(!Arc::ptr_eq(&split_a, &split_b));
+
+        // Production StringStops::new smoke check (does not assume global cache residency
+        // across concurrent tests, only validates construction and partition distinctness).
+        let prod_a = StringStops::new(vec!["ab".to_owned(), "c".to_owned()]).unwrap();
+        let prod_b = StringStops::new(vec!["a".to_owned(), "bc".to_owned()]).unwrap();
         assert!(!Arc::ptr_eq(
-            split_a.ac.as_ref().unwrap(),
-            split_b.ac.as_ref().unwrap()
+            prod_a.ac.as_ref().unwrap(),
+            prod_b.ac.as_ref().unwrap()
         ));
 
         // TokenStops multi-token sequences share a single Arc<TokenAc> too.
-        let seqs = vec![vec![10u32, 20, 30], vec![40, 50, 60]];
-        let t0 = TokenStops::new(seqs.clone(), 128).unwrap();
-        let t1 = TokenStops::new(seqs, 128).unwrap();
-        assert!(Arc::ptr_eq(
-            t0.ac.as_ref().unwrap(),
-            t1.ac.as_ref().unwrap()
+        let local_tok_cache = Mutex::new(SharedAcCache::new(
+            STOP_AC_CACHE_CAP,
+            TOKEN_AC_CACHE_MAX_BYTES,
         ));
+        let seqs = vec![vec![10u32, 20, 30], vec![40, 50, 60]];
+        let t0 = get_or_build_token_ac_in(&local_tok_cache, &seqs);
+        let t1 = get_or_build_token_ac_in(&local_tok_cache, &seqs);
+        assert!(Arc::ptr_eq(&t0, &t1));
+        assert!(TokenStops::new(seqs, 128).unwrap().ac.is_some());
 
-        // Isolated SharedAcCache LRU eviction + byte-cap + hash-collision verification.
-        let mut cache: SharedAcCache<StringAcKey, StringAc> =
-            SharedAcCache::new(4, 1024 * 1024);
+        // Isolated SharedAcCache LRU eviction + hash-collision verification.
+        let mut cache: SharedAcCache<StringAcKey, StringAc> = SharedAcCache::new(4, 1024 * 1024);
         let mk = |tag: &str| {
             let v = vec![format!("stop_{tag}")];
             let ac = Arc::new(StringAc::build(&v));
@@ -2743,36 +2787,92 @@ pub(super) mod string_tests {
         let (v4, k4, ac4) = mk("4");
 
         // Force hash collision between v0 and v1 in the same bucket.
-        let (c0, ev) = cache.insert_or_dedup(77, k0, Arc::clone(&ac0), 100, |k| string_key_matches(k, &v0), &v0);
+        let (c0, ev) = cache.insert_or_dedup(77, k0, Arc::clone(&ac0), 100, |k| {
+            string_key_matches(k, &v0)
+        });
         assert!(ev.is_empty() && Arc::ptr_eq(&c0, &ac0));
-        let (c1, ev) = cache.insert_or_dedup(77, k1, Arc::clone(&ac1), 100, |k| string_key_matches(k, &v1), &v1);
+        let (c1, ev) = cache.insert_or_dedup(77, k1, Arc::clone(&ac1), 100, |k| {
+            string_key_matches(k, &v1)
+        });
         assert!(ev.is_empty() && Arc::ptr_eq(&c1, &ac1));
-        assert!(Arc::ptr_eq(&cache.get(77, |k| string_key_matches(k, &v0), &v0).unwrap(), &ac0));
-        assert!(Arc::ptr_eq(&cache.get(77, |k| string_key_matches(k, &v1), &v1).unwrap(), &ac1));
+        assert!(Arc::ptr_eq(
+            &cache.get(77, |k| string_key_matches(k, &v0)).unwrap(),
+            &ac0
+        ));
+        assert!(Arc::ptr_eq(
+            &cache.get(77, |k| string_key_matches(k, &v1)).unwrap(),
+            &ac1
+        ));
 
-        // Concurrent-insert dedup returns existing Arc instead of replacing.
+        // Concurrent-insert dedup returns existing Arc and promotes v0 to MRU.
         let dup_k0: StringAcKey = v0.iter().map(|s| s.as_str().into()).collect();
         let dup_ac0 = Arc::new(StringAc::build(&v0));
-        let (dedup, ev) = cache.insert_or_dedup(77, dup_k0, dup_ac0, 100, |k| string_key_matches(k, &v0), &v0);
+        let (dedup, ev) =
+            cache.insert_or_dedup(77, dup_k0, dup_ac0, 100, |k| string_key_matches(k, &v0));
         assert!(ev.is_empty() && Arc::ptr_eq(&dedup, &ac0));
 
-        // Fill to capacity (4), touch v1 so v0 becomes LRU? Wait: dedup touched v0,
-        // so order is MRU [v0, v1] -> insert v2, v3 -> order [v3, v2, v0, v1].
-        let _ = cache.insert_or_dedup(2, k2, Arc::clone(&ac2), 100, |k| string_key_matches(k, &v2), &v2);
-        let _ = cache.insert_or_dedup(3, k3, Arc::clone(&ac3), 100, |k| string_key_matches(k, &v3), &v3);
-        // Inserting v4 must evict LRU tail v1.
-        let (_, ev) = cache.insert_or_dedup(4, k4, Arc::clone(&ac4), 100, |k| string_key_matches(k, &v4), &v4);
+        // After dedup promoted v0, LRU order is [v0, v1]; inserting v2 and v3 gives
+        // [v3, v2, v0, v1], so inserting v4 must evict LRU tail v1.
+        let _ = cache.insert_or_dedup(2, k2, Arc::clone(&ac2), 100, |k| string_key_matches(k, &v2));
+        let _ = cache.insert_or_dedup(3, k3, Arc::clone(&ac3), 100, |k| string_key_matches(k, &v3));
+        let (_, ev) =
+            cache.insert_or_dedup(4, k4, Arc::clone(&ac4), 100, |k| string_key_matches(k, &v4));
         assert_eq!(ev.len(), 1);
         assert!(Arc::ptr_eq(&ev[0], &ac1));
-        assert!(cache.get(77, |k| string_key_matches(k, &v1), &v1).is_none());
-        assert!(cache.get(77, |k| string_key_matches(k, &v0), &v0).is_some());
+        assert!(cache.get(77, |k| string_key_matches(k, &v1)).is_none());
+        assert!(cache.get(77, |k| string_key_matches(k, &v0)).is_some());
         assert_eq!(cache.len, 4);
         assert_eq!(cache.total_bytes, 400);
+
+        // Byte-budget eviction and oversized-entry short-circuit (max_entries=16, max_bytes=250).
+        let mut byte_cache: SharedAcCache<StringAcKey, StringAc> = SharedAcCache::new(16, 250);
+        let (bv0, bk0, bac0) = mk("b0");
+        let (bv1, bk1, bac1) = mk("b1");
+        let (bv2, bk2, bac2) = mk("b2");
+        let (bv_big, bk_big, bac_big) = mk("big");
+
+        let (r, ev) = byte_cache.insert_or_dedup(10, bk0, Arc::clone(&bac0), 100, |k| {
+            string_key_matches(k, &bv0)
+        });
+        assert!(ev.is_empty() && Arc::ptr_eq(&r, &bac0));
+        let (r, ev) = byte_cache.insert_or_dedup(11, bk1, Arc::clone(&bac1), 100, |k| {
+            string_key_matches(k, &bv1)
+        });
+        assert!(ev.is_empty() && Arc::ptr_eq(&r, &bac1));
+        assert_eq!(byte_cache.total_bytes, 200);
+
+        // Inserting 100 B more exceeds max_bytes=250 (while len=2 << max_entries=16),
+        // evicting LRU tail bv0 to stay within budget.
+        let (r, ev) = byte_cache.insert_or_dedup(12, bk2, Arc::clone(&bac2), 100, |k| {
+            string_key_matches(k, &bv2)
+        });
+        assert!(Arc::ptr_eq(&r, &bac2));
+        assert_eq!(ev.len(), 1);
+        assert!(Arc::ptr_eq(&ev[0], &bac0));
+        assert_eq!(byte_cache.len, 2);
+        assert_eq!(byte_cache.total_bytes, 200);
+
+        // Entry larger than max_bytes=250 short-circuits without caching or evicting residents.
+        let (r, ev) = byte_cache.insert_or_dedup(13, bk_big, Arc::clone(&bac_big), 300, |k| {
+            string_key_matches(k, &bv_big)
+        });
+        assert!(ev.is_empty() && Arc::ptr_eq(&r, &bac_big));
+        assert_eq!(byte_cache.len, 2);
+        assert_eq!(byte_cache.total_bytes, 200);
+        assert!(
+            byte_cache
+                .get(13, |k| string_key_matches(k, &bv_big))
+                .is_none()
+        );
     }
 
     #[test]
     fn shared_ac_cache_concurrent_cold_storm_deduplicates_onto_single_arc() {
         use std::sync::Barrier;
+        let local_cache = Arc::new(Mutex::new(SharedAcCache::new(
+            STOP_AC_CACHE_CAP,
+            STRING_AC_CACHE_MAX_BYTES,
+        )));
         let unique_stops = vec![
             format!("storm_stop_a_{}", std::process::id()),
             format!("storm_stop_b_{}", std::process::id()),
@@ -2783,10 +2883,10 @@ pub(super) mod string_tests {
             .map(|_| {
                 let stops = unique_stops.clone();
                 let b = Arc::clone(&barrier);
+                let cache = Arc::clone(&local_cache);
                 std::thread::spawn(move || {
                     b.wait();
-                    let s = StringStops::new(stops).unwrap();
-                    Arc::clone(s.ac.as_ref().unwrap())
+                    get_or_build_string_ac_in(&cache, &stops)
                 })
             })
             .collect();
@@ -2794,6 +2894,7 @@ pub(super) mod string_tests {
         for a in &arcs[1..] {
             assert!(Arc::ptr_eq(&arcs[0], a));
         }
+        assert_eq!(local_cache.lock().unwrap().len, 1);
     }
 
     #[test]
