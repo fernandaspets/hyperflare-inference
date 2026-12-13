@@ -1701,6 +1701,91 @@ impl Metrics {
     }
 }
 
+pub(super) fn insert_grammar_cache_json(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    stats: crate::grammar::GrammarCacheStats,
+) {
+    object.insert(
+        "grammar_cache".into(),
+        serde_json::to_value(stats).unwrap_or_default(),
+    );
+}
+
+pub(super) fn render_grammar_cache_metrics(
+    text: &mut String,
+    stats: crate::grammar::GrammarCacheStats,
+) {
+    let pools = [
+        ("request", stats.request),
+        ("text", stats.text),
+        ("validation_regex", stats.validation_regex),
+    ];
+    for (name, kind, help, extract) in [
+        (
+            "grammar_cache_hits_total",
+            "counter",
+            "Compiled grammar cache hits served from bounded LRU storage.",
+            (|p: crate::grammar::GrammarCachePoolStats| p.hits)
+                as fn(crate::grammar::GrammarCachePoolStats) -> u64,
+        ),
+        (
+            "grammar_cache_misses_total",
+            "counter",
+            "Grammar cache misses requiring compilation.",
+            |p| p.misses,
+        ),
+        (
+            "grammar_cache_coalesced_total",
+            "counter",
+            "Concurrent grammar misses coalesced onto an in-flight leader compile.",
+            |p| p.coalesced,
+        ),
+        (
+            "grammar_cache_evictions_total",
+            "counter",
+            "Compiled grammar cache entries evicted by count or byte budget.",
+            |p| p.evictions,
+        ),
+        (
+            "grammar_cache_entries",
+            "gauge",
+            "Compiled grammar templates currently resident in cache.",
+            |p| p.entries as u64,
+        ),
+        (
+            "grammar_cache_resident_bytes",
+            "gauge",
+            "Estimated heap bytes currently charged to resident grammar cache entries.",
+            |p| p.resident_bytes as u64,
+        ),
+    ] {
+        let _ = writeln!(
+            text,
+            "# HELP flare_{name} {help}\n# TYPE flare_{name} {kind}"
+        );
+        for (pool, pool_stats) in pools {
+            let value = extract(pool_stats);
+            let _ = writeln!(text, "flare_{name}{{pool=\"{pool}\"}} {value}");
+        }
+    }
+    text.push_str(
+        "# HELP flare_grammar_cache_skipped_oversize_total Grammar compiles bypassed from LRU storage because the canonical key or compiled entry exceeded cache bounds.\n\
+         # TYPE flare_grammar_cache_skipped_oversize_total counter\n",
+    );
+    for (pool, pool_stats) in pools {
+        let _ = writeln!(
+            text,
+            "flare_grammar_cache_skipped_oversize_total{{pool=\"{pool}\",reason=\"key\"}} {}",
+            pool_stats.skipped_oversize_key
+        );
+        let _ = writeln!(
+            text,
+            "flare_grammar_cache_skipped_oversize_total{{pool=\"{pool}\",reason=\"value\"}} {}",
+            pool_stats.skipped_oversize_value
+        );
+    }
+}
+
 pub(super) fn metric(text: &mut String, name: &str, kind: &str, help: &str, value: u64) {
     let _ = writeln!(
         text,
@@ -2497,6 +2582,65 @@ mod tests {
                 .render()
                 .contains("flare_host_cache_restores_total{tier=\"dram\"} 12\n")
         );
+    }
+
+    #[test]
+    fn grammar_cache_metrics_render_all_pools_and_oversize_reasons() {
+        use crate::grammar::{GrammarCachePoolStats, GrammarCacheStats};
+        let stats = GrammarCacheStats {
+            request: GrammarCachePoolStats {
+                hits: 100,
+                misses: 5,
+                coalesced: 12,
+                evictions: 1,
+                skipped_oversize_key: 2,
+                skipped_oversize_value: 3,
+                entries: 4,
+                resident_bytes: 600_000,
+            },
+            text: GrammarCachePoolStats {
+                hits: 250,
+                misses: 11,
+                coalesced: 30,
+                evictions: 0,
+                skipped_oversize_key: 0,
+                skipped_oversize_value: 1,
+                entries: 11,
+                resident_bytes: 1_335_743,
+            },
+            validation_regex: GrammarCachePoolStats {
+                hits: 40,
+                misses: 3,
+                coalesced: 0,
+                evictions: 0,
+                skipped_oversize_key: 1,
+                skipped_oversize_value: 0,
+                entries: 2,
+                resident_bytes: 40_960,
+            },
+        };
+        let mut text = String::new();
+        render_grammar_cache_metrics(&mut text, stats);
+        for expected in [
+            "# TYPE flare_grammar_cache_hits_total counter\n",
+            "flare_grammar_cache_hits_total{pool=\"request\"} 100\n",
+            "flare_grammar_cache_hits_total{pool=\"text\"} 250\n",
+            "flare_grammar_cache_hits_total{pool=\"validation_regex\"} 40\n",
+            "flare_grammar_cache_misses_total{pool=\"request\"} 5\n",
+            "flare_grammar_cache_coalesced_total{pool=\"text\"} 30\n",
+            "flare_grammar_cache_evictions_total{pool=\"request\"} 1\n",
+            "flare_grammar_cache_entries{pool=\"text\"} 11\n",
+            "flare_grammar_cache_resident_bytes{pool=\"text\"} 1335743\n",
+            "# TYPE flare_grammar_cache_skipped_oversize_total counter\n",
+            "flare_grammar_cache_skipped_oversize_total{pool=\"request\",reason=\"key\"} 2\n",
+            "flare_grammar_cache_skipped_oversize_total{pool=\"request\",reason=\"value\"} 3\n",
+            "flare_grammar_cache_skipped_oversize_total{pool=\"text\",reason=\"key\"} 0\n",
+            "flare_grammar_cache_skipped_oversize_total{pool=\"text\",reason=\"value\"} 1\n",
+            "flare_grammar_cache_skipped_oversize_total{pool=\"validation_regex\",reason=\"key\"} 1\n",
+            "flare_grammar_cache_skipped_oversize_total{pool=\"validation_regex\",reason=\"value\"} 0\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected}\n{text}");
+        }
     }
 }
 

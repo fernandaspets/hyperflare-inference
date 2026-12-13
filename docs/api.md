@@ -157,8 +157,8 @@ state only:
 - `GET /metrics`: Prometheus text 0.0.4 by default, or JSON via `?format=json`
   or `Accept` ranking `application/json` ahead of `text/plain` (`?format=prometheus`
   forces text; invalid `format` returns HTTP 400). `flare_helios::server::Snapshot`
-  deserializes JSON (including `first_response`, input/image metrics, and
-  optional `persistent_worker`); `flare_helios::server::view` keeps rate history.
+  deserializes JSON (including `first_response`, input/image metrics,
+  `grammar_cache`, and optional `persistent_worker`); `flare_helios::server::view` keeps rate history.
 
 See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
@@ -179,10 +179,15 @@ offload, and async-transfer series. Key invariants:
   excluding prefill, resume sampling, padding, failed lanes, and non-progressing
   terminal rounds).
 - **Grammar metrics.** `flare_mixed_grammar_decode_steps_total` (successful
-  decode/speculative submissions mixing constrained and unconstrained lanes)
-  and `flare_constrained_max_inflight` (max outstanding executor frames right
+  decode/speculative submissions mixing constrained and unconstrained lanes),
+  `flare_constrained_max_inflight` (max outstanding executor frames right
   after a constrained submission: `0` before any constrained submission, must
-  stay `1` afterward).
+  stay `1` afterward), and per-pool (`pool="request"|"text"|"validation_regex"`)
+  compiler cache series: `flare_grammar_cache_hits_total`,
+  `flare_grammar_cache_misses_total`, `flare_grammar_cache_coalesced_total`,
+  `flare_grammar_cache_evictions_total`,
+  `flare_grammar_cache_skipped_oversize_total` (`reason="key"|"value"`),
+  `flare_grammar_cache_entries`, and `flare_grammar_cache_resident_bytes`.
 
 ## Administration: VMM sleep, wake, and cache reset
 
