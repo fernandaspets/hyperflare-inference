@@ -373,6 +373,7 @@ struct LiveTurnMeta {
 struct RankState {
     rank: usize,
     max_active_per_rank: usize,
+    prefill_chunk_size: usize,
     kv_pages: u32,
     usable_kv_pages: u32,
     scheduler: RequestScheduler,
@@ -568,6 +569,7 @@ impl RankState {
         Ok(Self {
             rank,
             max_active_per_rank,
+            prefill_chunk_size: profile.prefill_chunk_size,
             kv_pages,
             usable_kv_pages,
             scheduler,
@@ -892,21 +894,15 @@ fn build_wide_proposal(
     }
 
     if summary.ready_prefill_lanes > 0 {
-        // Call the live production wide prefill selector directly so `dp_ep_trace_sim`
+        // Call the live production wide prefill selector directly with the exact
+        // `rank.prefill_chunk_size` configured on `rank.scheduler` so `dp_ep_trace_sim`
         // shares `EncoderOnly` backlog uncapping, collective-class proposal ordering,
         // strict `joiner_cap`, `TerminalPrefill` completion tiers, and zero-completion
-        // rejection without maintaining a separate mirror.
-        let prefill_chunk_size = catalog
-            .graphs
-            .iter()
-            .filter(|g| !g.is_narrow && g.kind.is_prefill() && g.batch_capacity == 1)
-            .map(|g| g.token_capacity)
-            .max()
-            .unwrap_or(4_096);
+        // rejection without maintaining a separate mirror or re-deriving chunk limits.
         let (primary, alt) =
             crate::server::runtime::dp_ep_runtime::select_wide_prefill_proposals_for_scheduler(
                 &rank.scheduler,
-                prefill_chunk_size,
+                rank.prefill_chunk_size,
                 catalog,
                 summary,
             );
@@ -2650,6 +2646,7 @@ mod wide_selector_parity_tests {
             .expect("wide packed catalog");
         let mut rank = RankState::new(0, &profile, &manifest, 32, 8_192, 64, None, None)
             .expect("rank state");
+        assert_eq!(rank.prefill_chunk_size, profile.prefill_chunk_size);
 
         // Advance 6 short prompts into active decode so joiner_cap=2048 is active.
         for s in 0..6u32 {
@@ -2737,6 +2734,65 @@ mod wide_selector_parity_tests {
         assert!(fm.work_tokens <= 2_048);
         let enc = sim_mixed.alt_prefill.expect("mixed EncoderOnly alt");
         assert_eq!(enc.work_tokens, 4_096);
+
+        // 3. Configured `profile.prefill_chunk_size` must flow into `build_wide_proposal`
+        //    directly rather than being re-derived from catalog max graph capacity (4,096):
+        //    configure a 2,048-token chunk profile and pass BOTH its matching 2k catalog and
+        //    the wider 4k-capable `catalog` to confirm `rank_2k.prefill_chunk_size` (2,048)
+        //    drives `select_wide_prefill_proposals_for_scheduler`.
+        let mut profile_2k = profile.clone();
+        profile_2k.prefill_chunk_size = 2_048;
+        let (manifest_2k, catalog_2k) = profile_2k
+            .build_manifest_and_catalog_with_options(true, false, true)
+            .expect("2k wide packed catalog");
+        let mut rank_2k = RankState::new(0, &profile_2k, &manifest_2k, 32, 8_192, 64, None, None)
+            .expect("2k chunk rank state");
+        assert_eq!(rank_2k.prefill_chunk_size, 2_048);
+        for s in 30..34u32 {
+            let prompt: Vec<u32> = (0..8_192).map(|k| 10 + ((s * 47 + k) % 240)).collect();
+            admit_and_init_prompt(&mut rank_2k, prompt);
+        }
+        let summary_2k = rank_2k.scheduler.dp_ep_ready_summary();
+        let sim_2k = build_wide_proposal(&rank_2k, &catalog_2k, 8, true);
+        let (live_2k_p, live_2k_a) =
+            crate::server::runtime::dp_ep_runtime::select_wide_prefill_proposals_for_scheduler(
+                &rank_2k.scheduler,
+                2_048,
+                &catalog_2k,
+                summary_2k,
+            );
+        assert_eq!(sim_2k.prefill, live_2k_p);
+        assert_eq!(sim_2k.alt_prefill, live_2k_a);
+        let enc_2k = sim_2k.prefill.expect("2k configured chunk primary");
+        assert_eq!(
+            catalog_2k.graph(enc_2k.graph_index).collective_class,
+            crate::execution::CollectiveClass::EncoderOnly
+        );
+        assert_eq!(
+            enc_2k.work_tokens, 2_048,
+            "build_wide_proposal must honor configured profile.prefill_chunk_size (2,048)"
+        );
+        assert_eq!(
+            manifest_2k.graphs[enc_2k.graph_index].token_capacity, 2_048,
+            "configured prefill_chunk_size = 2,048 must select the 2,048-token graph rather than 4,096"
+        );
+        // Even when evaluated against the 4,096-capable `catalog`, `build_wide_proposal` uses
+        // `rank_2k.prefill_chunk_size` (2,048) instead of deriving 4,096 from `catalog`.
+        let sim_2k_on_4k_cat = build_wide_proposal(&rank_2k, &catalog, 8, true);
+        let (live_2k_on_4k_p, live_2k_on_4k_a) =
+            crate::server::runtime::dp_ep_runtime::select_wide_prefill_proposals_for_scheduler(
+                &rank_2k.scheduler,
+                2_048,
+                &catalog,
+                summary_2k,
+            );
+        assert_eq!(sim_2k_on_4k_cat.prefill, live_2k_on_4k_p);
+        assert_eq!(sim_2k_on_4k_cat.alt_prefill, live_2k_on_4k_a);
+        let enc_2k_on_4k = sim_2k_on_4k_cat
+            .prefill
+            .expect("2k chunk rank evaluated on 4k catalog");
+        assert_eq!(enc_2k_on_4k.work_tokens, 2_048);
+        assert_eq!(manifest.graphs[enc_2k_on_4k.graph_index].token_capacity, 2_048);
     }
 
     #[test]
