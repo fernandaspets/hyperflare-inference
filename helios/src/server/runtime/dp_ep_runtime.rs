@@ -5930,10 +5930,9 @@ fn execute_hetero_split_wave<B: RankBackend>(
                         .and_then(Option::as_ref)
                         .is_some_and(|admission| admission.grammar.mask().is_some())
                 });
-                let has_draft_dependent_lane = plan
-                    .lanes
-                    .iter()
-                    .any(|lane| lane_has_draft_dependent_grammar_mask_for_step(worker, &plan, lane));
+                let has_draft_dependent_lane = plan.lanes.iter().any(|lane| {
+                    lane_has_draft_dependent_grammar_mask_for_step(worker, false, &plan, lane)
+                });
                 let prefill_floor_ns = coordinator.hetero_split_prefill_floor_ns();
                 let max_lane_ceiling = draft_tokens
                     .min(super::super::split_speculative::MAX_CALIBRATION_DRAFTS)
@@ -5949,12 +5948,13 @@ fn execute_hetero_split_wave<B: RankBackend>(
                 {
                     let pred = worker
                         .split_depth
-                        .predict_hetero_prestage(
+                        .predict_hetero_prestage_for_grammar(
                             split_ladder,
                             plan.lanes.len(),
                             total_ceiling,
                             verify_budget,
                             prefill_floor_ns,
+                            has_draft_dependent_lane,
                         )
                         .map(|(entry, needs_audit)| {
                             (
@@ -5968,9 +5968,16 @@ fn execute_hetero_split_wave<B: RankBackend>(
                         });
                     (true, pred)
                 } else {
+                    let prefer_binding = has_draft_dependent_lane
+                        && ladder.verifiers.iter().any(|entry| {
+                            entry.binds_packed_grammar_mask
+                                && entry.packed_token_capacity >= plan.lanes.len()
+                                && entry.packed_token_capacity <= verify_budget
+                        });
                     let mut eligible = ladder.verifiers.iter().copied().filter(|entry| {
                         entry.packed_token_capacity >= plan.lanes.len()
                             && entry.packed_token_capacity <= verify_budget
+                            && (!prefer_binding || entry.binds_packed_grammar_mask)
                     });
                     let pred = match (eligible.next(), eligible.next()) {
                         (Some(first), None) => Some((first, false)),
@@ -5995,10 +6002,11 @@ fn execute_hetero_split_wave<B: RankBackend>(
                             token_capacity,
                             draft_tokens,
                         ) {
-                            worker.split_depth.invalidate_hetero_prestage(
+                            worker.split_depth.invalidate_hetero_prestage_for_grammar(
                                 split_ladder,
                                 verify_budget,
                                 prefill_floor_ns,
+                                has_draft_dependent_lane,
                             );
                         }
                         None
@@ -6016,12 +6024,20 @@ fn execute_hetero_split_wave<B: RankBackend>(
                                 draft_tokens,
                                 agreed.packed_token_capacity,
                             )?;
-                            validate_split_verify_grammar_binding(
-                                worker,
-                                &verify_plan,
-                                agreed.binds_packed_grammar_mask,
-                                "pre-staged hetero-split verifier does not bind packed_grammar_mask for draft-dependent grammar lane",
-                            )?;
+                            // Enclosing `!has_draft_dependent_lane` guarantees no lane in `plan`
+                            // has a draft-dependent grammar mask, and `retarget_split_verify` only
+                            // preserves or tightens per-lane token counts.
+                            debug_assert!(
+                                !verify_plan.lanes.iter().any(|lane| {
+                                    lane_has_draft_dependent_grammar_mask_for_step(
+                                        worker,
+                                        false,
+                                        &verify_plan,
+                                        lane,
+                                    )
+                                }),
+                                "retarget_split_verify must not introduce a draft-dependent grammar lane"
+                            );
                             if has_any_constrained_lane {
                                 fill_packed_grammar_for_verify(
                                     worker,
@@ -6256,10 +6272,11 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     if entry.packed_token_capacity >= plan.lanes.len()
                         && entry.packed_token_capacity <= verify_budget
                     {
-                        worker.split_depth.observe_hetero_midpoint(
+                        worker.split_depth.observe_hetero_midpoint_for_grammar(
                             split_ladder,
                             verify_budget,
                             prefill_floor_ns,
+                            has_draft_dependent_lane,
                             entry.packed_token_capacity,
                         );
                         DpEpVerifyEntry {
@@ -6268,10 +6285,11 @@ fn execute_hetero_split_wave<B: RankBackend>(
                             binds_packed_grammar_mask: entry.binds_packed_grammar_mask,
                         }
                     } else {
-                        worker.split_depth.invalidate_hetero_prestage(
+                        worker.split_depth.invalidate_hetero_prestage_for_grammar(
                             split_ladder,
                             verify_budget,
                             prefill_floor_ns,
+                            has_draft_dependent_lane,
                         );
                         let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
                         let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens)
@@ -6309,6 +6327,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                 )?;
                 validate_split_verify_grammar_binding(
                     worker,
+                    false,
                     &verify_plan,
                     chosen.binds_packed_grammar_mask,
                     "hetero-split verifier does not bind packed_grammar_mask for draft-dependent grammar lane",
@@ -6609,7 +6628,8 @@ fn effective_grammar_token_budget_with_width(
     raw_token_budget.min(grammar_width.max(1))
 }
 
-fn decode_grammar_token_budget(
+#[inline]
+fn decode_raw_grammar_token_budget(
     worker: &Worker<'_>,
     max_new_tokens: u32,
     req: &crate::scheduler::LiveRequest,
@@ -6624,12 +6644,7 @@ fn decode_grammar_token_budget(
         .limits
         .max_sequence_tokens
         .saturating_sub(req.scheduled_consumed() as usize);
-    // `pre_wave_split_chain_state` governs Wide `DpEpSplitChain` waves, so mirror
-    // `SplitCatalog::packed_grammar_shapes` + `speculative_tokens_for_shape` on Wide ladders.
-    effective_grammar_token_budget_with_width(
-        remaining.min(seq_remaining),
-        worker.split_catalog.max_packed_grammar_width_for_family(false),
-    )
+    remaining.min(seq_remaining)
 }
 
 fn slot_has_draft_dependent_grammar_mask_with_width(
@@ -6661,13 +6676,14 @@ fn slot_has_draft_dependent_grammar_mask_with_width(
 
 fn lane_has_draft_dependent_grammar_mask_for_step(
     worker: &Worker<'_>,
+    is_narrow: bool,
     step: &ScheduledStep,
     lane: &crate::scheduler::ScheduledLane,
 ) -> bool {
     let step_width = step.token_capacity.min(step.draft_tokens.saturating_add(1));
     let grammar_width = worker
         .split_catalog
-        .max_packed_grammar_width()
+        .max_packed_grammar_width_for_family(is_narrow)
         .min(step_width);
     slot_has_draft_dependent_grammar_mask_with_width(
         worker,
@@ -6686,7 +6702,7 @@ fn lane_has_draft_dependent_grammar_mask(
         worker,
         lane.request.slot as usize,
         lane.tokens,
-        worker.split_catalog.max_packed_grammar_width(),
+        worker.split_catalog.max_packed_grammar_width_for_family(false),
     )
 }
 
@@ -6698,6 +6714,7 @@ fn lane_has_draft_dependent_grammar_mask(
 /// without aborting the cluster; this check fails closed only on an out-of-contract mismatch.
 fn validate_split_verify_grammar_binding(
     worker: &Worker<'_>,
+    is_narrow: bool,
     verify_plan: &ScheduledStep,
     binds_packed_grammar_mask: bool,
     error_context: &'static str,
@@ -6712,7 +6729,7 @@ fn validate_split_verify_grammar_binding(
             .is_some_and(|admission| admission.grammar.mask().is_some())
         {
             has_any_mask = true;
-            if lane_has_draft_dependent_grammar_mask_for_step(worker, verify_plan, lane) {
+            if lane_has_draft_dependent_grammar_mask_for_step(worker, is_narrow, verify_plan, lane) {
                 has_draft_dependent_mask = true;
             }
         }
@@ -6891,6 +6908,9 @@ fn observe_split_round(
 /// all remain eligible for full zero-midpoint stream chaining, while any draft-dependent masked
 /// `Decode` lane signals `masked_midpoint_defer` (or midpoint sync during warmup/audit).
 fn pre_wave_split_chain_state(worker: &Worker<'_>) -> (bool, usize) {
+    let wide_grammar_width = worker
+        .split_catalog
+        .max_packed_grammar_width_for_family(false);
     let mut active_decode = 0usize;
     let mut active_grammar = false;
     for active in worker.active.iter().flatten() {
@@ -6898,11 +6918,8 @@ fn pre_wave_split_chain_state(worker: &Worker<'_>) -> (bool, usize) {
             && req.phase == crate::scheduler::RequestPhase::Decode
         {
             active_decode += 1;
-            if !active_grammar {
-                let wide_grammar_width = worker
-                    .split_catalog
-                    .max_packed_grammar_width_for_family(false);
-                let token_budget = decode_grammar_token_budget(
+            if !active_grammar && wide_grammar_width > 1 {
+                let raw_budget = decode_raw_grammar_token_budget(
                     worker,
                     active.incoming.prompt.max_new_tokens,
                     req,
@@ -6910,7 +6927,7 @@ fn pre_wave_split_chain_state(worker: &Worker<'_>) -> (bool, usize) {
                 if slot_has_draft_dependent_grammar_mask_with_width(
                     worker,
                     active.request.slot as usize,
-                    token_budget,
+                    raw_budget,
                     wide_grammar_width,
                 ) {
                     active_grammar = true;
@@ -7312,6 +7329,7 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                 let (has_any_mask, has_draft_dependent_mask) =
                     validate_split_verify_grammar_binding(
                         worker,
+                        false,
                         &verify_plan,
                         agreed.binds_packed_grammar_mask,
                         "chained split verifier does not bind packed_grammar_mask for draft-dependent grammar lane",
@@ -8363,11 +8381,17 @@ fn submit_staged_backend_with_grammar_readback<B: RankBackend>(
                 }
             }
         }
+        let graph_is_narrow = coordinator.catalog().graph(graph_index).is_narrow;
         let read_grammar_drafts = allow_grammar_readback
             && step.is_some_and(|step| {
-                step.lanes
-                    .iter()
-                    .any(|lane| lane_has_draft_dependent_grammar_mask_for_step(worker, step, lane))
+                step.lanes.iter().any(|lane| {
+                    lane_has_draft_dependent_grammar_mask_for_step(
+                        worker,
+                        graph_is_narrow,
+                        step,
+                        lane,
+                    )
+                })
             });
         backend.submit_step_with_options(
             graph_index,
@@ -25562,6 +25586,7 @@ mod tests {
         assert_eq!(
             validate_split_verify_grammar_binding(
                 &worker,
+                false,
                 &retargeted_non_binding,
                 false,
                 "non-binding mismatch"
@@ -25575,6 +25600,7 @@ mod tests {
         //    proving the post-retarget guard is non-vacuous.
         let err = validate_split_verify_grammar_binding(
             &worker,
+            false,
             &plan,
             false,
             "non-binding mismatch",
@@ -25592,6 +25618,7 @@ mod tests {
         assert_eq!(
             validate_split_verify_grammar_binding(
                 &worker,
+                false,
                 &retargeted_binding,
                 true,
                 "binding mismatch"
@@ -25600,10 +25627,14 @@ mod tests {
             (true, true)
         );
 
-        // 5. Removing `packed_grammar_mask` from ALL Wide verifiers (even while the global
-        //    `packed_grammar_mask` layout buffer stays in the manifest!) must make Wide
-        //    `pre_wave_split_chain_state` report `(false, 1)`, closing telemetry drift when no
-        //    Wide verifier binds or has `token_capacity > 1`.
+        // 5. Removing `packed_grammar_mask` from ALL Wide verifiers while Narrow STILL binds
+        //    `packed_grammar_mask` must keep Wide family-isolated:
+        //    - `packed_grammar_shapes_for_family(false)` is empty while `(true)` stays populated;
+        //    - Wide `pre_wave_split_chain_state` reports `(false, 1)`;
+        //    - Wide `lane_has_draft_dependent_grammar_mask_for_step(..., false, ...)` is `false`
+        //      and `validate_split_verify_grammar_binding(..., false, ...)` does NOT spuriously
+        //      fail closed due to Narrow's binding, while Narrow (`is_narrow = true`) still
+        //      detects draft-dependence (`true` / `Err`).
         let mut no_wide_bind = manifest.clone();
         for g in &mut no_wide_bind.graphs {
             if !g.is_narrow() {
@@ -25613,7 +25644,46 @@ mod tests {
         }
         worker.split_catalog = SplitCatalog::from_manifest(&no_wide_bind);
         assert_eq!(worker.split_catalog.max_packed_grammar_width_for_family(false), 0);
+        assert!(
+            worker.split_catalog.max_packed_grammar_width_for_family(true) >= 2,
+            "fixture must retain Narrow packed_grammar_mask bindings for cross-family isolation check"
+        );
+        assert!(worker.split_catalog.packed_grammar_shapes_for_family(false).is_empty());
+        assert!(!worker.split_catalog.packed_grammar_shapes_for_family(true).is_empty());
         assert_eq!(pre_wave_split_chain_state(&worker), (false, 1));
+        assert!(!lane_has_draft_dependent_grammar_mask_for_step(
+            &worker,
+            false,
+            &plan,
+            &plan.lanes[0]
+        ));
+        assert_eq!(
+            validate_split_verify_grammar_binding(
+                &worker,
+                false,
+                &plan,
+                false,
+                "wide family must not cross-contaminate from narrow bindings"
+            )
+            .unwrap(),
+            (true, false)
+        );
+        assert!(lane_has_draft_dependent_grammar_mask_for_step(
+            &worker,
+            true,
+            &plan,
+            &plan.lanes[0]
+        ));
+        assert!(
+            validate_split_verify_grammar_binding(
+                &worker,
+                true,
+                &plan,
+                false,
+                "narrow family still rejects unclamped non-binding step"
+            )
+            .is_err()
+        );
 
         // 6. A Wide binding ladder whose `token_capacity == 1` (while `layout.width == 8`) must
         //    likewise clamp `max_packed_grammar_width_for_family(false)` to 1 -> `(false, 1)`.
