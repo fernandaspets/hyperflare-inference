@@ -76,6 +76,7 @@ pub(crate) fn tensor_layout(
     Ok(layout)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare(
     config: &ModelConfig,
     handle: RequestHandle,
@@ -83,190 +84,664 @@ pub(crate) fn prepare(
     image: usize,
     destination_feature_offset: usize,
 ) -> Result<UploadBatch> {
-    let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
-    if destination_feature_offset.checked_add(geometry.tokens)
-        .is_none_or(|end| end > config.contract.vision.features_per_request) {
-        return Err("invalid destination vision feature extent".into());
-    }
-    i32::try_from(destination_feature_offset).map_err(|_| "vision feature offset exceeds int32")?;
-    match config.contract.frontend.image_layout
-        .ok_or("image layout is not prepared")? {
-        ImageLayoutKind::Bracketed => bracketed(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::Qwen | ImageLayoutKind::Glm => qwen(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::Mimo => mimo(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor => deepseek(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::Moonvit | ImageLayoutKind::Radio => spatial_merge(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::Step => step(config, handle, images, image, destination_feature_offset),
-        ImageLayoutKind::ClassToken => class_token(config, handle, images, image, destination_feature_offset),
-    }
+    let validated = validate(config, handle, images, image, destination_feature_offset)?;
+    let mut staging = UploadBatch::default();
+    validated.write_all(&mut staging);
+    Ok(staging)
 }
 
-fn qwen(
+enum LayoutExtra {
+    Qwen,
+    Glm,
+    Bracketed,
+    ClassToken,
+    Deepseek { h: usize, w: usize, actual: usize },
+    SpatialMerge { h: usize, w: usize },
+    Mimo { h: usize, w: usize },
+    Step { local: usize },
+}
+
+/// Validated, zero-copy view of one image's tensors ready to write directly into an
+/// [`UploadBatch`] without allocating an intermediate staging copy.
+pub(crate) struct ValidatedVision<'a> {
+    pixels: &'a [f32],
+    positions: &'a [[i64; 2]],
+    interp_indices: Option<&'a [[i64; 4]]>,
+    interp_weights: Option<&'a [[f32; 4]]>,
+    patches: usize,
+    tokens: usize,
+    destination_feature_offset: usize,
+    extra: LayoutExtra,
+}
+
+pub(crate) fn validate<'a>(
     config: &ModelConfig,
     handle: RequestHandle,
-    images: &ProcessedImages,
+    images: &'a ProcessedImages,
     image: usize,
     destination_feature_offset: usize,
-) -> Result<UploadBatch> {
-    let pixel_width = if matches!(
-        config.contract.frontend.image_layout,
-        Some(ImageLayoutKind::Moonvit | ImageLayoutKind::Step)
-    ) {
-        588
-    } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::Radio) {
-        768
-    } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::Glm) {
-        1176
-    } else {
-        1536
-    };
-    let mut staging = UploadBatch::default();
-    let geometry = images
-        .geometry
-        .get(image)
-        .ok_or("missing scheduled image")?;
-    let start: usize = images.geometry[..image]
-        .iter()
-        .map(|geometry| geometry.patches)
-        .sum();
+) -> Result<ValidatedVision<'a>> {
+    let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
+    if destination_feature_offset
+        .checked_add(geometry.tokens)
+        .is_none_or(|end| end > config.contract.vision.features_per_request)
+    {
+        return Err("invalid destination vision feature extent".into());
+    }
+    i32::try_from(destination_feature_offset)
+        .map_err(|_| "vision feature offset exceeds int32")?;
+    let layout = config
+        .contract
+        .frontend
+        .image_layout
+        .ok_or("image layout is not prepared")?;
+    let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
     let end = start + geometry.patches;
-    if geometry.patches == 0
-        || geometry.patches
-            > *config
+    match layout {
+        ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor => {
+            let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
+            let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
+            let capacity = *config
                 .contract
                 .vision
                 .patch_capacities
                 .last()
-                .ok_or("missing vision capacities")?
-        || end / config.contract.vision.patches_per_feature
-            > config.contract.vision.features_per_request
-        || handle.slot as usize >= config.limits.max_active
-        || handle.generation == 0
-        || handle.generation > i64::MAX as u64
-    {
-        return Err("invalid vision graph input extent".into());
-    }
-    staging.put(
-        "vision_pixel_values",
-        0,
-        images
-            .pixel_values
-            .get(start * pixel_width..end * pixel_width)
-            .ok_or("truncated vision pixels")?
-            .iter()
-            .copied()
-            .flat_map(f32::to_le_bytes),
-    );
-    if config.contract.frontend.image_layout != Some(ImageLayoutKind::Glm) {
-        staging.i64(
-            "vision_interpolation_indices",
-            0,
-            images
+                .ok_or("missing vision capacities")?;
+            let actual = h
+                .checked_mul(w)
+                .filter(|n| *n > 0 && *n <= capacity)
+                .ok_or("invalid vision grid")?;
+            if geometry.patches > capacity
+                || geometry.patches != h.div_ceil(3) * w.div_ceil(3) * 9
+                || geometry.tokens != geometry.patches / 9
+                || end / 9 > config.contract.vision.features_per_request
+                || handle.slot as usize >= config.limits.max_active
+                || handle.generation == 0
+                || handle.generation > i64::MAX as u64
+            {
+                return Err("invalid DeepSeek vision graph extent".into());
+            }
+            let pixels = images
+                .pixel_values
+                .get(start * 588..end * 588)
+                .ok_or("truncated vision pixels")?;
+            let positions = images
+                .position_ids
+                .get(start..end)
+                .ok_or("truncated vision positions")?;
+            Ok(ValidatedVision {
+                pixels,
+                positions,
+                interp_indices: None,
+                interp_weights: None,
+                patches: geometry.patches,
+                tokens: geometry.tokens,
+                destination_feature_offset,
+                extra: LayoutExtra::Deepseek { h, w, actual },
+            })
+        }
+        ImageLayoutKind::Qwen
+        | ImageLayoutKind::Glm
+        | ImageLayoutKind::Moonvit
+        | ImageLayoutKind::Radio
+        | ImageLayoutKind::Step => {
+            let extra = match layout {
+                ImageLayoutKind::Moonvit | ImageLayoutKind::Radio => {
+                    let h =
+                        usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
+                    let w =
+                        usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
+                    let max_side = if layout == ImageLayoutKind::Radio {
+                        13312
+                    } else {
+                        512
+                    };
+                    if h == 0
+                        || w == 0
+                        || h > max_side
+                        || w > max_side
+                        || h % 2 != 0
+                        || w % 2 != 0
+                        || geometry.grid_thw[0] != 1
+                        || h.checked_mul(w) != Some(geometry.patches)
+                        || geometry.tokens != geometry.patches / 4
+                    {
+                        return Err("invalid spatial merge vision grid".into());
+                    }
+                    LayoutExtra::SpatialMerge { h, w }
+                }
+                ImageLayoutKind::Step => {
+                    let ny =
+                        usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid crop rows")?;
+                    let nx = usize::try_from(geometry.grid_thw[2])
+                        .map_err(|_| "invalid crop columns")?;
+                    let local = ny
+                        .checked_mul(nx)
+                        .filter(|n| *n < super::step::MAX_VIEWS)
+                        .ok_or("too many image crops")?;
+                    if geometry.grid_thw[0] != 1
+                        || (nx == 0) != (ny == 0)
+                        || geometry.patches != local * 1296 + 2704
+                        || geometry.tokens != geometry.patches / 16
+                    {
+                        return Err("invalid Step image geometry".into());
+                    }
+                    LayoutExtra::Step { local }
+                }
+                ImageLayoutKind::Glm => LayoutExtra::Glm,
+                _ => LayoutExtra::Qwen,
+            };
+            let pixel_width = match layout {
+                ImageLayoutKind::Moonvit | ImageLayoutKind::Step => 588,
+                ImageLayoutKind::Radio => 768,
+                ImageLayoutKind::Glm => 1176,
+                _ => 1536,
+            };
+            if geometry.patches == 0
+                || geometry.patches
+                    > *config
+                        .contract
+                        .vision
+                        .patch_capacities
+                        .last()
+                        .ok_or("missing vision capacities")?
+                || end / config.contract.vision.patches_per_feature
+                    > config.contract.vision.features_per_request
+                || handle.slot as usize >= config.limits.max_active
+                || handle.generation == 0
+                || handle.generation > i64::MAX as u64
+            {
+                return Err("invalid vision graph input extent".into());
+            }
+            let pixels = images
+                .pixel_values
+                .get(start * pixel_width..end * pixel_width)
+                .ok_or("truncated vision pixels")?;
+            let (interp_indices, interp_weights) = if layout != ImageLayoutKind::Glm {
+                (
+                    Some(
+                        images
+                            .interpolation_indices
+                            .get(start..end)
+                            .ok_or("truncated vision interpolation indices")?,
+                    ),
+                    Some(
+                        images
+                            .interpolation_weights
+                            .get(start..end)
+                            .ok_or("truncated vision interpolation weights")?,
+                    ),
+                )
+            } else {
+                (None, None)
+            };
+            let positions = images
+                .position_ids
+                .get(start..end)
+                .ok_or("truncated vision positions")?;
+            Ok(ValidatedVision {
+                pixels,
+                positions,
+                interp_indices,
+                interp_weights,
+                patches: geometry.patches,
+                tokens: geometry.tokens,
+                destination_feature_offset,
+                extra,
+            })
+        }
+        ImageLayoutKind::Mimo => {
+            let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
+            let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
+            if h == 0
+                || w == 0
+                || h % 2 != 0
+                || w % 2 != 0
+                || geometry.grid_thw[0] != 1
+                || geometry.patches > 16384
+                || h.checked_mul(w) != Some(geometry.patches)
+                || geometry.tokens != geometry.patches / 4
+                || end / 4 > config.contract.vision.features_per_request
+                || handle.slot as usize >= config.limits.max_active
+                || handle.generation == 0
+                || handle.generation > i64::MAX as u64
+            {
+                return Err("invalid MiMo vision graph extent".into());
+            }
+            let pixels = images
+                .pixel_values
+                .get(start * 1536..end * 1536)
+                .ok_or("truncated vision pixels")?;
+            let positions = images
+                .position_ids
+                .get(start..end)
+                .ok_or("truncated vision positions")?;
+            Ok(ValidatedVision {
+                pixels,
+                positions,
+                interp_indices: None,
+                interp_weights: None,
+                patches: geometry.patches,
+                tokens: geometry.tokens,
+                destination_feature_offset,
+                extra: LayoutExtra::Mimo { h, w },
+            })
+        }
+        ImageLayoutKind::Bracketed => {
+            let [t, h, w] = geometry.grid_thw;
+            if t != 1
+                || h <= 0
+                || w <= 0
+                || h % 2 != 0
+                || w % 2 != 0
+                || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
+                || geometry.tokens != geometry.patches / 4
+                || config.contract.vision.patches_per_feature != 4
+                || geometry.patches
+                    > *config
+                        .contract
+                        .vision
+                        .patch_capacities
+                        .last()
+                        .ok_or("missing vision capacities")?
+                || handle.slot as usize >= config.limits.max_active
+                || handle.generation == 0
+                || handle.generation > i64::MAX as u64
+            {
+                return Err("invalid temporal patch-merge image extent".into());
+            }
+            let pixels = images
+                .pixel_values
+                .get(start * 1176..end * 1176)
+                .ok_or("truncated vision pixels")?;
+            let positions = images
+                .position_ids
+                .get(start..end)
+                .ok_or("truncated vision positions")?;
+            Ok(ValidatedVision {
+                pixels,
+                positions,
+                interp_indices: None,
+                interp_weights: None,
+                patches: geometry.patches,
+                tokens: geometry.tokens,
+                destination_feature_offset,
+                extra: LayoutExtra::Bracketed,
+            })
+        }
+        ImageLayoutKind::ClassToken => {
+            let [t, h, w] = geometry.grid_thw;
+            if t != 1
+                || h <= 0
+                || w <= 0
+                || h % 2 != 0
+                || w % 2 != 0
+                || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
+                || geometry.tokens.checked_mul(4) != Some(geometry.patches)
+                || config.contract.vision.patches_per_feature != 4
+                || geometry.patches
+                    > *config
+                        .contract
+                        .vision
+                        .patch_capacities
+                        .last()
+                        .ok_or("missing vision capacities")?
+                || geometry.patches >= i32::MAX as usize
+                || handle.slot as usize >= config.limits.max_active
+                || handle.generation == 0
+                || handle.generation > i64::MAX as u64
+            {
+                return Err("invalid class-token image extent".into());
+            }
+            let width = super::padded_grid::FEATURES;
+            let pixels = images
+                .pixel_values
+                .get(start * width..end * width)
+                .ok_or("truncated vision pixels")?;
+            let positions = images
+                .position_ids
+                .get(start..end)
+                .ok_or("truncated vision positions")?;
+            let interp_indices = images
                 .interpolation_indices
                 .get(start..end)
-                .ok_or("truncated vision interpolation indices")?
-                .iter()
-                .flatten()
-                .copied(),
-        );
-        staging.put(
-            "vision_interpolation_weights",
-            0,
-            images
+                .ok_or("truncated vision interpolation indices")?;
+            let interp_weights = images
                 .interpolation_weights
                 .get(start..end)
-                .ok_or("truncated vision interpolation weights")?
-                .iter()
-                .flatten()
-                .copied()
-                .flat_map(f32::to_le_bytes),
-        );
+                .ok_or("truncated vision interpolation weights")?;
+            Ok(ValidatedVision {
+                pixels,
+                positions,
+                interp_indices: Some(interp_indices),
+                interp_weights: Some(interp_weights),
+                patches: geometry.patches,
+                tokens: geometry.tokens,
+                destination_feature_offset,
+                extra: LayoutExtra::ClassToken,
+            })
+        }
     }
-    staging.i64(
-        "vision_position_ids",
-        0,
-        images
-            .position_ids
-            .get(start..end)
-            .ok_or("truncated vision positions")?
-            .iter()
-            .flatten()
-            .copied(),
-    );
-    if config.contract.frontend.image_layout != Some(ImageLayoutKind::Step) {
-        staging.i32("vision_cu_seqlens", 0, [0, geometry.patches as i32]);
-    }
-    staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
-    staging.i32(
-        "vision_feature_offset",
-        0,
-        [destination_feature_offset as i32],
-    );
-    Ok(staging)
 }
 
-fn mimo(
-    config: &ModelConfig,
-    handle: RequestHandle,
-    images: &ProcessedImages,
-    image: usize,
-    destination_feature_offset: usize,
-) -> Result<UploadBatch> {
-    let mut staging = UploadBatch::default();
-    let geometry = images
-        .geometry
-        .get(image)
-        .ok_or("missing scheduled image")?;
-    let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
-    let end = start + geometry.patches;
-    let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
-    let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
-    if h == 0
-        || w == 0
-        || h % 2 != 0
-        || w % 2 != 0
-        || geometry.grid_thw[0] != 1
-        || geometry.patches > 16384
-        || h.checked_mul(w) != Some(geometry.patches)
-        || geometry.tokens != geometry.patches / 4
-        || end / 4 > config.contract.vision.features_per_request
-        || handle.slot as usize >= config.limits.max_active
-        || handle.generation == 0
-        || handle.generation > i64::MAX as u64
-    {
-        return Err("invalid MiMo vision graph extent".into());
+impl ValidatedVision<'_> {
+    fn tensor_byte_len(&self, name: &str) -> Option<usize> {
+        match name {
+            "vision_pixel_values" => Some(self.pixels.len() * size_of::<f32>()),
+            "vision_position_ids" => match self.extra {
+                LayoutExtra::ClassToken => Some((self.positions.len() + 1) * 2 * size_of::<i64>()),
+                _ => Some(self.positions.len() * 2 * size_of::<i64>()),
+            },
+            "vision_interpolation_indices" => self
+                .interp_indices
+                .map(|s| s.len() * 4 * size_of::<i64>()),
+            "vision_interpolation_weights" => self
+                .interp_weights
+                .map(|s| s.len() * 4 * size_of::<f32>()),
+            "vision_cu_seqlens" => match self.extra {
+                LayoutExtra::Step { .. } => Some((super::step::MAX_VIEWS + 1) * size_of::<i32>()),
+                _ => Some(2 * size_of::<i32>()),
+            },
+            "vision_num_patches" | "vision_feature_offset" => Some(size_of::<i32>()),
+            "vision_num_features" => match self.extra {
+                LayoutExtra::Qwen | LayoutExtra::Glm => None,
+                _ => Some(size_of::<i32>()),
+            },
+            "vision_merge_indices" => match self.extra {
+                LayoutExtra::Deepseek { .. } | LayoutExtra::SpatialMerge { .. } => {
+                    Some(self.patches * size_of::<i32>())
+                }
+                _ => None,
+            },
+            "vision_column_indices" | "vision_row_indices" => match self.extra {
+                LayoutExtra::Mimo { h, w } => Some((h / 2) * (w / 2) * size_of::<i32>()),
+                _ => None,
+            },
+            "vision_downsample1_indices" => match self.extra {
+                LayoutExtra::Step { .. } => Some(self.patches / 4 * 9 * size_of::<i32>()),
+                _ => None,
+            },
+            "vision_downsample2_indices" => match self.extra {
+                LayoutExtra::Step { .. } => Some(self.patches / 16 * 9 * size_of::<i32>()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
-    staging.put(
-        "vision_pixel_values",
-        0,
-        images
-            .pixel_values
-            .get(start * 1536..end * 1536)
-            .ok_or("truncated vision pixels")?
-            .iter()
-            .copied()
-            .flat_map(f32::to_le_bytes),
-    );
-    staging.i64(
-        "vision_position_ids",
-        0,
-        images
-            .position_ids
-            .get(start..end)
-            .ok_or("truncated vision positions")?
-            .iter()
-            .flatten()
-            .copied(),
-    );
-    let (columns, rows) = column_permutation(h / 2, w / 2);
-    staging.i32("vision_column_indices", 0, columns);
-    staging.i32("vision_row_indices", 0, rows);
-    staging.i32("vision_cu_seqlens", 0, [0, geometry.patches as i32]);
-    staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
-    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
-    staging.i32("vision_feature_offset", 0, [destination_feature_offset as i32]);
-    Ok(staging)
+
+    pub(crate) fn write_tensor(
+        &self,
+        tensor_name: &str,
+        buffer_name: &str,
+        max_bytes: usize,
+        staging: &mut UploadBatch,
+    ) -> Result<()> {
+        let byte_len = self
+            .tensor_byte_len(tensor_name)
+            .ok_or("image layout did not produce a required tensor")?;
+        if byte_len > max_bytes {
+            return Err("image tensor exceeds prepared graph capacity".into());
+        }
+        self.write_tensor_unchecked(tensor_name, buffer_name, staging);
+        Ok(())
+    }
+
+    fn write_tensor_unchecked(
+        &self,
+        tensor_name: &str,
+        buffer_name: &str,
+        staging: &mut UploadBatch,
+    ) {
+        match tensor_name {
+            "vision_pixel_values" => staging.put_f32_slice(buffer_name, 0, self.pixels),
+            "vision_position_ids" => match self.extra {
+                LayoutExtra::ClassToken => {
+                    staging.i64(
+                        buffer_name,
+                        0,
+                        [0, 0]
+                            .into_iter()
+                            .chain(self.positions.iter().flat_map(|[r, c]| [r + 1, c + 1])),
+                    );
+                }
+                _ => staging.put_i64_slice(buffer_name, 0, self.positions.as_flattened()),
+            },
+            "vision_interpolation_indices" => {
+                let slice = self.interp_indices.unwrap();
+                staging.put_i64_slice(buffer_name, 0, slice.as_flattened());
+            }
+            "vision_interpolation_weights" => {
+                let slice = self.interp_weights.unwrap();
+                staging.put_f32_slice(buffer_name, 0, slice.as_flattened());
+            }
+            "vision_cu_seqlens" => match self.extra {
+                LayoutExtra::Deepseek { actual, .. } => {
+                    staging.i32(buffer_name, 0, [0, actual as i32]);
+                }
+                LayoutExtra::ClassToken => {
+                    staging.i32(buffer_name, 0, [0, self.patches as i32 + 1]);
+                }
+                LayoutExtra::Step { local } => {
+                    let mut cu = Vec::with_capacity(super::step::MAX_VIEWS + 1);
+                    cu.push(0i32);
+                    let mut base = 0usize;
+                    for view in 0..=local {
+                        let side = if view == local { 52 } else { 36 };
+                        base += side * side;
+                        cu.push(base as i32);
+                    }
+                    cu.resize(super::step::MAX_VIEWS + 1, base as i32);
+                    staging.put_i32_slice(buffer_name, 0, &cu);
+                }
+                _ => staging.i32(buffer_name, 0, [0, self.patches as i32]),
+            },
+            "vision_num_patches" => match self.extra {
+                LayoutExtra::Deepseek { actual, .. } => {
+                    staging.i32(buffer_name, 0, [actual as i32]);
+                }
+                _ => staging.i32(buffer_name, 0, [self.patches as i32]),
+            },
+            "vision_num_features" => {
+                staging.i32(buffer_name, 0, [self.tokens as i32]);
+            }
+            "vision_feature_offset" => {
+                staging.i32(buffer_name, 0, [self.destination_feature_offset as i32]);
+            }
+            "vision_merge_indices" => match self.extra {
+                LayoutExtra::Deepseek { h, w, .. } => {
+                    let dst =
+                        staging.put_zeroed_mut(buffer_name, 0, self.patches * size_of::<i32>());
+                    let (chunks, _) = dst.as_chunks_mut::<4>();
+                    let mut idx = 0usize;
+                    let row_blocks = h.div_ceil(3);
+                    let col_blocks = w.div_ceil(3);
+                    for row in 0..row_blocks {
+                        let y0 = row * 3;
+                        let full_row = y0 + 2 < h;
+                        for col in 0..col_blocks {
+                            let x0 = col * 3;
+                            if full_row && x0 + 2 < w {
+                                let r0 = y0 * w + x0;
+                                let r1 = r0 + w;
+                                let r2 = r1 + w;
+                                chunks[idx] = (r0 as i32).to_le_bytes();
+                                chunks[idx + 1] = ((r0 + 1) as i32).to_le_bytes();
+                                chunks[idx + 2] = ((r0 + 2) as i32).to_le_bytes();
+                                chunks[idx + 3] = (r1 as i32).to_le_bytes();
+                                chunks[idx + 4] = ((r1 + 1) as i32).to_le_bytes();
+                                chunks[idx + 5] = ((r1 + 2) as i32).to_le_bytes();
+                                chunks[idx + 6] = (r2 as i32).to_le_bytes();
+                                chunks[idx + 7] = ((r2 + 1) as i32).to_le_bytes();
+                                chunks[idx + 8] = ((r2 + 2) as i32).to_le_bytes();
+                                idx += 9;
+                            } else {
+                                for dy in 0..3 {
+                                    let y = y0 + dy;
+                                    for dx in 0..3 {
+                                        let x = x0 + dx;
+                                        chunks[idx] = if y < h && x < w {
+                                            ((y * w + x) as i32).to_le_bytes()
+                                        } else {
+                                            (-1i32).to_le_bytes()
+                                        };
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    debug_assert_eq!(idx, self.patches);
+                }
+                LayoutExtra::SpatialMerge { h, w } => {
+                    let dst =
+                        staging.put_zeroed_mut(buffer_name, 0, self.patches * size_of::<i32>());
+                    let (chunks, _) = dst.as_chunks_mut::<4>();
+                    let mut idx = 0usize;
+                    for y in (0..h).step_by(2) {
+                        let r0 = y * w;
+                        let r1 = r0 + w;
+                        for x in (0..w).step_by(2) {
+                            chunks[idx] = ((r0 + x) as i32).to_le_bytes();
+                            chunks[idx + 1] = ((r0 + x + 1) as i32).to_le_bytes();
+                            chunks[idx + 2] = ((r1 + x) as i32).to_le_bytes();
+                            chunks[idx + 3] = ((r1 + x + 1) as i32).to_le_bytes();
+                            idx += 4;
+                        }
+                    }
+                    debug_assert_eq!(idx, self.patches);
+                }
+                _ => unreachable!(),
+            },
+            "vision_column_indices" => {
+                let LayoutExtra::Mimo { h, w } = self.extra else {
+                    unreachable!()
+                };
+                let (columns, _) = column_permutation(h / 2, w / 2);
+                staging.put_i32_slice(buffer_name, 0, &columns);
+            }
+            "vision_row_indices" => {
+                let LayoutExtra::Mimo { h, w } = self.extra else {
+                    unreachable!()
+                };
+                let (_, rows) = column_permutation(h / 2, w / 2);
+                staging.put_i32_slice(buffer_name, 0, &rows);
+            }
+            "vision_downsample1_indices" => {
+                let LayoutExtra::Step { local } = self.extra else {
+                    unreachable!()
+                };
+                let mut first = Vec::with_capacity(self.patches / 4 * 9);
+                let mut base = 0;
+                for view in 0..=local {
+                    let side = if view == local { 52 } else { 36 };
+                    first.extend(convolution_indices(side, base));
+                    base += side * side;
+                }
+                staging.put_i32_slice(buffer_name, 0, &first);
+            }
+            "vision_downsample2_indices" => {
+                let LayoutExtra::Step { local } = self.extra else {
+                    unreachable!()
+                };
+                let mut second = Vec::with_capacity(self.patches / 16 * 9);
+                let mut base = 0;
+                for view in 0..=local {
+                    let side = if view == local { 52 } else { 36 };
+                    second.extend(convolution_indices(side / 2, base / 4));
+                    base += side * side;
+                }
+                staging.put_i32_slice(buffer_name, 0, &second);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(test)]
+    fn write_all(&self, staging: &mut UploadBatch) {
+        let names: &[&str] = match self.extra {
+            LayoutExtra::Deepseek { .. } => &[
+                "vision_pixel_values",
+                "vision_position_ids",
+                "vision_merge_indices",
+                "vision_cu_seqlens",
+                "vision_num_patches",
+                "vision_num_features",
+                "vision_feature_offset",
+            ],
+            LayoutExtra::Qwen => &[
+                "vision_pixel_values",
+                "vision_interpolation_indices",
+                "vision_interpolation_weights",
+                "vision_position_ids",
+                "vision_cu_seqlens",
+                "vision_num_patches",
+                "vision_feature_offset",
+            ],
+            LayoutExtra::Glm => &[
+                "vision_pixel_values",
+                "vision_position_ids",
+                "vision_cu_seqlens",
+                "vision_num_patches",
+                "vision_feature_offset",
+            ],
+            LayoutExtra::SpatialMerge { .. } => &[
+                "vision_pixel_values",
+                "vision_interpolation_indices",
+                "vision_interpolation_weights",
+                "vision_position_ids",
+                "vision_cu_seqlens",
+                "vision_num_patches",
+                "vision_feature_offset",
+                "vision_merge_indices",
+                "vision_num_features",
+            ],
+            LayoutExtra::Step { .. } => &[
+                "vision_pixel_values",
+                "vision_interpolation_indices",
+                "vision_interpolation_weights",
+                "vision_position_ids",
+                "vision_num_patches",
+                "vision_feature_offset",
+                "vision_cu_seqlens",
+                "vision_downsample1_indices",
+                "vision_downsample2_indices",
+                "vision_num_features",
+            ],
+            LayoutExtra::Mimo { .. } => &[
+                "vision_pixel_values",
+                "vision_position_ids",
+                "vision_column_indices",
+                "vision_row_indices",
+                "vision_cu_seqlens",
+                "vision_num_patches",
+                "vision_num_features",
+                "vision_feature_offset",
+            ],
+            LayoutExtra::Bracketed => &[
+                "vision_pixel_values",
+                "vision_position_ids",
+                "vision_cu_seqlens",
+                "vision_num_patches",
+                "vision_num_features",
+                "vision_feature_offset",
+            ],
+            LayoutExtra::ClassToken => &[
+                "vision_pixel_values",
+                "vision_position_ids",
+                "vision_interpolation_indices",
+                "vision_interpolation_weights",
+                "vision_cu_seqlens",
+                "vision_num_patches",
+                "vision_num_features",
+                "vision_feature_offset",
+            ],
+        };
+        for &name in names {
+            self.write_tensor_unchecked(name, name, staging);
+        }
+    }
 }
+
 fn column_permutation(height: usize, width: usize) -> (Vec<i32>, Vec<i32>) {
     let columns: Vec<_> = (0..width)
         .flat_map(|x| (0..height).map(move |y| (y * width + x) as i32))
@@ -276,128 +751,6 @@ fn column_permutation(height: usize, width: usize) -> (Vec<i32>, Vec<i32>) {
         rows[*column as usize] = index as i32;
     }
     (columns, rows)
-}
-
-fn deepseek(
-    config: &ModelConfig,
-    handle: RequestHandle,
-    images: &ProcessedImages,
-    image: usize,
-    destination_feature_offset: usize,
-) -> Result<UploadBatch> {
-    let mut staging = UploadBatch::default();
-    let geometry = images
-        .geometry
-        .get(image)
-        .ok_or("missing scheduled image")?;
-    let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
-    let end = start + geometry.patches;
-    let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
-    let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
-    let capacity = *config.contract.vision.patch_capacities.last().ok_or("missing vision capacities")?;
-    let actual = h
-        .checked_mul(w)
-        .filter(|n| *n > 0 && *n <= capacity)
-        .ok_or("invalid vision grid")?;
-    if geometry.patches > capacity
-        || geometry.patches != h.div_ceil(3) * w.div_ceil(3) * 9
-        || geometry.tokens != geometry.patches / 9
-        || end / 9 > config.contract.vision.features_per_request
-        || handle.slot as usize >= config.limits.max_active
-        || handle.generation == 0
-        || handle.generation > i64::MAX as u64
-    {
-        return Err("invalid DeepSeek vision graph extent".into());
-    }
-    staging.put(
-        "vision_pixel_values",
-        0,
-        images
-            .pixel_values
-            .get(start * 588..end * 588)
-            .ok_or("truncated vision pixels")?
-            .iter()
-            .copied()
-            .flat_map(f32::to_le_bytes),
-    );
-    staging.i64(
-        "vision_position_ids",
-        0,
-        images
-            .position_ids
-            .get(start..end)
-            .ok_or("truncated vision positions")?
-            .iter()
-            .flatten()
-            .copied(),
-    );
-    let mut indices = Vec::with_capacity(geometry.patches);
-    for row in 0..h.div_ceil(3) {
-        for col in 0..w.div_ceil(3) {
-            for dy in 0..3 {
-                for dx in 0..3 {
-                    let (y, x) = (row * 3 + dy, col * 3 + dx);
-                    indices.push(if y < h && x < w {
-                        (y * w + x) as i32
-                    } else {
-                        -1
-                    });
-                }
-            }
-        }
-    }
-    staging.i32("vision_merge_indices", 0, indices);
-    staging.i32("vision_cu_seqlens", 0, [0, actual as i32]);
-    staging.i32("vision_num_patches", 0, [actual as i32]);
-    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
-    staging.i32("vision_feature_offset", 0, [destination_feature_offset as i32]);
-    Ok(staging)
-}
-
-fn spatial_merge(
-    config: &ModelConfig,
-    handle: RequestHandle,
-    images: &ProcessedImages,
-    image: usize,
-    destination_feature_offset: usize,
-) -> Result<UploadBatch> {
-    let geometry = images
-        .geometry
-        .get(image)
-        .ok_or("missing scheduled image")?;
-    let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
-    let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
-    let max_side = if config.contract.frontend.image_layout == Some(ImageLayoutKind::Radio) {
-        13312
-    } else {
-        512
-    };
-    if h == 0
-        || w == 0
-        || h > max_side
-        || w > max_side
-        || h % 2 != 0
-        || w % 2 != 0
-        || geometry.grid_thw[0] != 1
-        || h.checked_mul(w) != Some(geometry.patches)
-        || geometry.tokens != geometry.patches / 4
-    {
-        return Err("invalid spatial merge vision grid".into());
-    }
-    let mut staging = qwen(config, handle, images, image, destination_feature_offset)?;
-    let mut indices = Vec::with_capacity(geometry.patches);
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(2) {
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    indices.push(((y + dy) * w + x + dx) as i32);
-                }
-            }
-        }
-    }
-    staging.i32("vision_merge_indices", 0, indices);
-    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
-    Ok(staging)
 }
 
 fn convolution_indices(side: usize, base: usize) -> Vec<i32> {
@@ -419,128 +772,4 @@ fn convolution_indices(side: usize, base: usize) -> Vec<i32> {
         }
     }
     indices
-}
-
-fn step(
-    config: &ModelConfig,
-    handle: RequestHandle,
-    images: &ProcessedImages,
-    image: usize,
-    destination_feature_offset: usize,
-) -> Result<UploadBatch> {
-    let geometry = images
-        .geometry
-        .get(image)
-        .ok_or("missing scheduled image")?;
-    let ny = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid crop rows")?;
-    let nx = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid crop columns")?;
-    let local = ny
-        .checked_mul(nx)
-        .filter(|n| *n < super::step::MAX_VIEWS)
-        .ok_or("too many image crops")?;
-    if geometry.grid_thw[0] != 1
-        || (nx == 0) != (ny == 0)
-        || geometry.patches != local * 1296 + 2704
-        || geometry.tokens != geometry.patches / 16
-    {
-        return Err("invalid Step image geometry".into());
-    }
-    let mut staging = qwen(config, handle, images, image, destination_feature_offset)?;
-    let mut cu = vec![0];
-    let (mut first, mut second) = (vec![], vec![]);
-    let mut base = 0;
-    for view in 0..=local {
-        let side = if view == local { 52 } else { 36 };
-        first.extend(convolution_indices(side, base));
-        second.extend(convolution_indices(side / 2, base / 4));
-        base += side * side;
-        cu.push(base as i32);
-    }
-    cu.resize(super::step::MAX_VIEWS + 1, base as i32);
-    staging.i32("vision_cu_seqlens", 0, cu);
-    staging.i32("vision_downsample1_indices", 0, first);
-    staging.i32("vision_downsample2_indices", 0, second);
-    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
-    Ok(staging)
-}
-
-fn bracketed(config: &ModelConfig, handle: RequestHandle, images: &ProcessedImages, image: usize, destination_feature_offset: usize) -> Result<UploadBatch> {
-    let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
-    let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
-    let end = start + geometry.patches;
-    let [t, h, w] = geometry.grid_thw;
-    if t != 1 || h <= 0 || w <= 0 || h%2 != 0 || w%2 != 0
-        || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
-        || geometry.tokens != geometry.patches/4 || config.contract.vision.patches_per_feature != 4
-        || geometry.patches > *config.contract.vision.patch_capacities.last().ok_or("missing vision capacities")?
-        || handle.slot as usize >= config.limits.max_active || handle.generation == 0 || handle.generation > i64::MAX as u64 {
-        return Err("invalid temporal patch-merge image extent".into());
-    }
-    let mut staging = UploadBatch::default();
-    staging.put("vision_pixel_values", 0, images.pixel_values.get(start*1176..end*1176).ok_or("truncated vision pixels")?.iter().copied().flat_map(f32::to_le_bytes));
-    staging.i64("vision_position_ids", 0, images.position_ids.get(start..end).ok_or("truncated vision positions")?.iter().flatten().copied());
-    staging.i32("vision_cu_seqlens", 0, [0, geometry.patches as i32]);
-    staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
-    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
-    staging.i32("vision_feature_offset", 0, [destination_feature_offset as i32]);
-    Ok(staging)
-}
-
-/// One image's sequence is a class token at rotary position (0, 0) followed by its native
-/// patches at one-based (row, column) positions; interpolation covers only the patches.
-fn class_token(
-    config: &ModelConfig,
-    handle: RequestHandle,
-    images: &ProcessedImages,
-    image: usize,
-    destination_feature_offset: usize,
-) -> Result<UploadBatch> {
-    let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
-    let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
-    let end = start + geometry.patches;
-    let [t, h, w] = geometry.grid_thw;
-    if t != 1 || h <= 0 || w <= 0 || h % 2 != 0 || w % 2 != 0
-        || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
-        || geometry.tokens.checked_mul(4) != Some(geometry.patches)
-        || config.contract.vision.patches_per_feature != 4
-        || geometry.patches
-            > *config.contract.vision.patch_capacities.last().ok_or("missing vision capacities")?
-        || geometry.patches >= i32::MAX as usize
-        || handle.slot as usize >= config.limits.max_active
-        || handle.generation == 0
-        || handle.generation > i64::MAX as u64
-    {
-        return Err("invalid class-token image extent".into());
-    }
-    let width = super::padded_grid::FEATURES;
-    let mut staging = UploadBatch::default();
-    staging.put(
-        "vision_pixel_values",
-        0,
-        images.pixel_values.get(start * width..end * width).ok_or("truncated vision pixels")?
-            .iter().copied().flat_map(f32::to_le_bytes),
-    );
-    let positions = images.position_ids.get(start..end).ok_or("truncated vision positions")?;
-    staging.i64(
-        "vision_position_ids",
-        0,
-        [0, 0].into_iter().chain(positions.iter().flat_map(|[row, col]| [row + 1, col + 1])),
-    );
-    staging.i64(
-        "vision_interpolation_indices",
-        0,
-        images.interpolation_indices.get(start..end).ok_or("truncated vision interpolation indices")?
-            .iter().flatten().copied(),
-    );
-    staging.put(
-        "vision_interpolation_weights",
-        0,
-        images.interpolation_weights.get(start..end).ok_or("truncated vision interpolation weights")?
-            .iter().flatten().copied().flat_map(f32::to_le_bytes),
-    );
-    staging.i32("vision_cu_seqlens", 0, [0, geometry.patches as i32 + 1]);
-    staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
-    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
-    staging.i32("vision_feature_offset", 0, [destination_feature_offset as i32]);
-    Ok(staging)
 }

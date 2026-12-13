@@ -239,14 +239,6 @@ impl UploadBatch {
         (false, 0)
     }
 
-    fn rollback_slot(&mut self, coalesced: bool, prev_len: usize) {
-        if coalesced {
-            self.uploads[self.used - 1].bytes.truncate(prev_len);
-        } else {
-            self.used -= 1;
-        }
-    }
-
     /// Finalizes a write begun with `begin_slot`, enforcing the non-empty-prefix coalesce
     /// ceiling in one place across all writers.
     ///
@@ -340,9 +332,7 @@ impl UploadBatch {
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(incoming);
-        for &value in values {
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
+        buf.extend(values.iter().flat_map(|v| v.to_le_bytes()));
         self.finish_slot(name, offset, coalesced, prev_len);
     }
 
@@ -351,9 +341,7 @@ impl UploadBatch {
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(incoming);
-        for &value in values {
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
+        buf.extend(values.iter().flat_map(|v| v.to_le_bytes()));
         self.finish_slot(name, offset, coalesced, prev_len);
     }
 
@@ -362,9 +350,7 @@ impl UploadBatch {
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(incoming);
-        for &value in values {
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
+        buf.extend(values.iter().flat_map(|v| v.to_le_bytes()));
         self.finish_slot(name, offset, coalesced, prev_len);
     }
 
@@ -374,23 +360,18 @@ impl UploadBatch {
         offset: usize,
         values: &[u32],
     ) -> Result<()> {
+        // Every `u32` fits in `i32` iff bit 31 is clear across all elements.
+        let or_all = values.iter().fold(0u32, |acc, &v| acc | v);
+        if (or_all as i32) < 0 {
+            return Err("input value exceeds int32".into());
+        }
         let incoming = values.len().saturating_mul(size_of::<i32>());
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
-        let result: Result<()> = (|| {
-            let buf = &mut self.uploads[self.used - 1].bytes;
-            buf.reserve(incoming);
-            for &value in values {
-                let narrowed = i32::try_from(value).map_err(|_| "input value exceeds int32")?;
-                buf.extend_from_slice(&narrowed.to_le_bytes());
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.rollback_slot(coalesced, prev_len);
-        } else {
-            self.finish_slot(name, offset, coalesced, prev_len);
-        }
-        result
+        let buf = &mut self.uploads[self.used - 1].bytes;
+        buf.reserve(incoming);
+        buf.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        self.finish_slot(name, offset, coalesced, prev_len);
+        Ok(())
     }
 
     pub(crate) fn put_u32_as_i64(&mut self, name: &str, offset: usize, values: &[u32]) {
@@ -398,9 +379,7 @@ impl UploadBatch {
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(incoming);
-        for &value in values {
-            buf.extend_from_slice(&(value as i64).to_le_bytes());
-        }
+        buf.extend(values.iter().flat_map(|&v| (v as i64).to_le_bytes()));
         self.finish_slot(name, offset, coalesced, prev_len);
     }
 
@@ -411,26 +390,38 @@ impl UploadBatch {
         values: &[i64],
         value_offset: i64,
     ) -> Result<()> {
-        let incoming = values.len().saturating_mul(size_of::<i32>());
-        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
-        let result: Result<()> = (|| {
+        if value_offset == 0 {
+            let diff = values
+                .iter()
+                .fold(0i64, |acc, &v| acc | (v ^ ((v as i32) as i64)));
+            if diff != 0 {
+                return Err("input value exceeds int32".into());
+            }
+            let incoming = values.len().saturating_mul(size_of::<i32>());
+            let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
             let buf = &mut self.uploads[self.used - 1].bytes;
             buf.reserve(incoming);
-            for &value in values {
-                let shifted = value
-                    .checked_add(value_offset)
-                    .ok_or("input value overflow")?;
-                let narrowed = i32::try_from(shifted).map_err(|_| "input value exceeds int32")?;
-                buf.extend_from_slice(&narrowed.to_le_bytes());
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.rollback_slot(coalesced, prev_len);
-        } else {
+            buf.extend(values.iter().flat_map(|&v| (v as i32).to_le_bytes()));
             self.finish_slot(name, offset, coalesced, prev_len);
+            return Ok(());
         }
-        result
+        for &value in values {
+            let shifted = value
+                .checked_add(value_offset)
+                .ok_or("input value overflow")?;
+            i32::try_from(shifted).map_err(|_| "input value exceeds int32")?;
+        }
+        let incoming = values.len().saturating_mul(size_of::<i32>());
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
+        let buf = &mut self.uploads[self.used - 1].bytes;
+        buf.reserve(incoming);
+        buf.extend(
+            values
+                .iter()
+                .flat_map(|&v| (v.wrapping_add(value_offset) as i32).to_le_bytes()),
+        );
+        self.finish_slot(name, offset, coalesced, prev_len);
+        Ok(())
     }
 
     pub(crate) fn try_put_i64_offset(
@@ -444,25 +435,22 @@ impl UploadBatch {
             self.put_i64_slice(name, offset, values);
             return Ok(());
         }
+        for &value in values {
+            value
+                .checked_add(value_offset)
+                .ok_or("input value overflow")?;
+        }
         let incoming = values.len().saturating_mul(size_of::<i64>());
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
-        let result: Result<()> = (|| {
-            let buf = &mut self.uploads[self.used - 1].bytes;
-            buf.reserve(incoming);
-            for &value in values {
-                let shifted = value
-                    .checked_add(value_offset)
-                    .ok_or("input value overflow")?;
-                buf.extend_from_slice(&shifted.to_le_bytes());
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.rollback_slot(coalesced, prev_len);
-        } else {
-            self.finish_slot(name, offset, coalesced, prev_len);
-        }
-        result
+        let buf = &mut self.uploads[self.used - 1].bytes;
+        buf.reserve(incoming);
+        buf.extend(
+            values
+                .iter()
+                .flat_map(|&v| v.wrapping_add(value_offset).to_le_bytes()),
+        );
+        self.finish_slot(name, offset, coalesced, prev_len);
+        Ok(())
     }
 
     pub(crate) fn put_owned_slice(&mut self, templates: &[OwnedUpload]) {
@@ -493,9 +481,7 @@ impl UploadBatch {
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(iter.size_hint().0.saturating_mul(size_of::<i32>()));
-        for value in iter {
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
+        buf.extend(iter.flat_map(i32::to_le_bytes));
         self.finish_slot(name, offset, coalesced, prev_len);
     }
 
@@ -511,9 +497,7 @@ impl UploadBatch {
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(iter.size_hint().0.saturating_mul(size_of::<i64>()));
-        for value in iter {
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
+        buf.extend(iter.flat_map(i64::to_le_bytes));
         self.finish_slot(name, offset, coalesced, prev_len);
     }
 
@@ -526,5 +510,195 @@ impl UploadBatch {
                 bytes: &upload.bytes,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod bulk_writer_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_writers_preserve_bytes_and_error_isolation() {
+        let mut batch = UploadBatch::default();
+        batch.put_i32_slice("a", 0, &[1, -2, i32::MAX, i32::MIN]);
+        batch.put_f32_slice("b", 0, &[0.0, -0.0, 1.5, f32::from_bits(0x7fc0_1234)]);
+        batch.put_i64_slice("c", 0, &[0, -1, i64::MAX, i64::MIN]);
+        batch.try_put_u32_as_i32("d", 0, &[0, 42, i32::MAX as u32]).unwrap();
+        batch.put_u32_as_i64("e", 0, &[0, u32::MAX]);
+        batch.try_put_i32_from_i64("f", 0, &[i32::MIN as i64, 0, i32::MAX as i64], 0).unwrap();
+        batch.try_put_i32_from_i64("g", 0, &[-10, 10], 5).unwrap();
+        batch.try_put_i64_offset("h", 0, &[-10, 10], 5).unwrap();
+        let before_count = batch.uploads().len();
+
+        // Errors must leave previous uploads untouched.
+        assert!(batch.try_put_u32_as_i32("d", 12, &[1, (i32::MAX as u32) + 1]).is_err());
+        assert_eq!(batch.uploads().len(), before_count);
+        assert_eq!(batch.uploads()[3].bytes.len(), 12);
+
+        let err = batch.try_put_i32_from_i64("f", 12, &[i64::MAX], 1).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+        let err = batch.try_put_i32_from_i64("f", 12, &[i32::MAX as i64 + 1], 0).unwrap_err();
+        assert!(err.to_string().contains("int32"), "{err}");
+        let err = batch.try_put_i64_offset("h", 16, &[i64::MAX], 1).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+        assert_eq!(batch.uploads().len(), before_count);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run with --release -- --ignored --nocapture"]
+    fn bench_upload_batch_bulk_writers() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let grammar_row: Vec<i32> = (0..32_320).map(|i| (i * 31) ^ 0x5555_5555).collect();
+        let prompt_u32: Vec<u32> = (0..4_096).map(|i| (i * 17) % 129_280).collect();
+        let pixels_4k: Vec<f32> = (0..9_216 * 588)
+            .map(|i| ((i % 256) as f32) * (1.0 / 255.0) - 0.5)
+            .collect();
+
+        let mut warm = UploadBatch::default();
+        // Legacy loop reference
+        let legacy_i32 = |buf: &mut Vec<u8>, vals: &[i32]| {
+            buf.clear();
+            buf.reserve(vals.len() * 4);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let legacy_u32_i32 = |buf: &mut Vec<u8>, vals: &[u32]| {
+            buf.clear();
+            buf.reserve(vals.len() * 4);
+            for &v in vals {
+                let n = i32::try_from(v).unwrap();
+                buf.extend_from_slice(&n.to_le_bytes());
+            }
+        };
+        let legacy_f32 = |buf: &mut Vec<u8>, vals: &[f32]| {
+            buf.clear();
+            buf.reserve(vals.len() * 4);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+
+        let mut leg_buf = Vec::new();
+        // Warmup
+        for _ in 0..2 {
+            legacy_i32(&mut leg_buf, &grammar_row);
+            warm.clear();
+            warm.put_i32_slice("packed_grammar_mask", 0, &grammar_row);
+        }
+        let rounds = 8;
+        let iters_small = 500;
+        let (mut g_b, mut g_n, mut p_b, mut p_n, mut v_b, mut v_n) = (0u128, 0, 0, 0, 0, 0);
+        for r in 0..rounds {
+            if r % 2 == 0 {
+                let t = Instant::now();
+                for _ in 0..iters_small {
+                    legacy_i32(&mut leg_buf, black_box(&grammar_row));
+                    black_box(&leg_buf);
+                }
+                g_b += t.elapsed().as_nanos();
+                let t = Instant::now();
+                for _ in 0..iters_small {
+                    warm.clear();
+                    warm.put_i32_slice("packed_grammar_mask", 0, black_box(&grammar_row));
+                    black_box(warm.uploads());
+                }
+                g_n += t.elapsed().as_nanos();
+
+                let t = Instant::now();
+                for _ in 0..iters_small {
+                    legacy_u32_i32(&mut leg_buf, black_box(&prompt_u32));
+                    black_box(&leg_buf);
+                }
+                p_b += t.elapsed().as_nanos();
+                let t = Instant::now();
+                for _ in 0..iters_small {
+                    warm.clear();
+                    warm.try_put_u32_as_i32("tokens", 0, black_box(&prompt_u32)).unwrap();
+                    black_box(warm.uploads());
+                }
+                p_n += t.elapsed().as_nanos();
+            } else {
+                let t = Instant::now();
+                for _ in 0..iters_small {
+                    warm.clear();
+                    warm.put_i32_slice("packed_grammar_mask", 0, black_box(&grammar_row));
+                    black_box(warm.uploads());
+                }
+                g_n += t.elapsed().as_nanos();
+                let t = Instant::now();
+                for _ in 0..iters_small {
+                    legacy_i32(&mut leg_buf, black_box(&grammar_row));
+                    black_box(&leg_buf);
+                }
+                g_b += t.elapsed().as_nanos();
+
+                let t = Instant::now();
+                for _ in 0..iters_small {
+                    warm.clear();
+                    warm.try_put_u32_as_i32("tokens", 0, black_box(&prompt_u32)).unwrap();
+                    black_box(warm.uploads());
+                }
+                p_n += t.elapsed().as_nanos();
+                let t = Instant::now();
+                for _ in 0..iters_small {
+                    legacy_u32_i32(&mut leg_buf, black_box(&prompt_u32));
+                    black_box(&leg_buf);
+                }
+                p_b += t.elapsed().as_nanos();
+            }
+        }
+        // 4K vision pixel upload warm
+        let mut warm_v = UploadBatch::default();
+        let mut leg_v = Vec::new();
+        for _ in 0..2 {
+            legacy_f32(&mut leg_v, &pixels_4k);
+            warm_v.clear();
+            warm_v.put_f32_slice("vision_pixel_values", 0, &pixels_4k);
+        }
+        for r in 0..rounds {
+            if r % 2 == 0 {
+                let t = Instant::now();
+                legacy_f32(&mut leg_v, black_box(&pixels_4k));
+                black_box(&leg_v);
+                v_b += t.elapsed().as_nanos();
+                let t = Instant::now();
+                warm_v.clear();
+                warm_v.put_f32_slice("vision_pixel_values", 0, black_box(&pixels_4k));
+                black_box(warm_v.uploads());
+                v_n += t.elapsed().as_nanos();
+            } else {
+                let t = Instant::now();
+                warm_v.clear();
+                warm_v.put_f32_slice("vision_pixel_values", 0, black_box(&pixels_4k));
+                black_box(warm_v.uploads());
+                v_n += t.elapsed().as_nanos();
+                let t = Instant::now();
+                legacy_f32(&mut leg_v, black_box(&pixels_4k));
+                black_box(&leg_v);
+                v_b += t.elapsed().as_nanos();
+            }
+        }
+        let denom = (rounds * iters_small) as f64 * 1e3;
+        eprintln!(
+            "BENCH upload_put_i32_32320 (126 KiB): base={:.2} us new={:.2} us speedup={:.2}x",
+            g_b as f64 / denom,
+            g_n as f64 / denom,
+            g_b as f64 / g_n as f64
+        );
+        eprintln!(
+            "BENCH upload_try_u32_as_i32_4096 (16 KiB): base={:.2} us new={:.2} us speedup={:.2}x",
+            p_b as f64 / denom,
+            p_n as f64 / denom,
+            p_b as f64 / p_n as f64
+        );
+        eprintln!(
+            "BENCH upload_put_f32_4k (20.7 MiB): base={:.3} ms new={:.3} ms speedup={:.2}x",
+            v_b as f64 / rounds as f64 / 1e6,
+            v_n as f64 / rounds as f64 / 1e6,
+            v_b as f64 / v_n as f64
+        );
     }
 }
