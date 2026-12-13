@@ -3221,6 +3221,13 @@ impl Root {
         // Clear the default before deleting the entry: a failure must leave the
         // entry intact rather than a ref naming a directory that no longer exists.
         if selected {
+            #[cfg(test)]
+            if selection_tests::fail_default_clear_injected() {
+                return Err(failure(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected default-ref clear failure",
+                )));
+            }
             match fs::remove_file(self.root.join("refs").join(model)) {
                 Ok(()) => syncdir(&self.root.join("refs"))?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -9599,26 +9606,88 @@ mod selection_tests {
         let _ = fs::remove_dir_all(path);
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn failed_default_clear_keeps_the_selected_entry() {
-        use std::os::unix::fs::PermissionsExt;
+    thread_local! {
+        static FAIL_DEFAULT_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
+    pub(super) fn fail_default_clear_injected() -> bool {
+        FAIL_DEFAULT_CLEAR.with(std::cell::Cell::get)
+    }
+
+    struct FailDefaultClearGuard;
+
+    impl FailDefaultClearGuard {
+        fn arm() -> Self {
+            FAIL_DEFAULT_CLEAR.with(|flag| flag.set(true));
+            Self
+        }
+    }
+
+    impl Drop for FailDefaultClearGuard {
+        fn drop(&mut self) {
+            FAIL_DEFAULT_CLEAR.with(|flag| flag.set(false));
+        }
+    }
+
+    #[test]
+    fn failed_default_clear_keeps_the_selected_entry() {
         let (path, root) = scratch();
         publish_dir(&root, "model", "v1");
         root.publish("model", "v1").unwrap();
         let entry_dir = root.path().join("models/model/v1");
-        let refs = root.path().join("refs");
-        let restore = fs::metadata(&refs).unwrap().permissions();
-        fs::set_permissions(&refs, fs::Permissions::from_mode(0o555)).unwrap();
 
-        // The ref cannot be cleared, so nothing may be deleted.
-        let error = root.remove("model", "v1", true).unwrap_err();
-        assert!(!error.to_string().is_empty());
-        assert!(entry_dir.is_dir(), "entry vanished before its default cleared");
-        assert_eq!(root.ref_entry("model").unwrap().as_deref(), Some("v1"));
+        // Always verify the exact rollback invariant through the real `remove()`
+        // default-clear error path, including in root / CAP_DAC_OVERRIDE containers
+        // where `chmod 0o555` does not prevent unlinking files inside `refs/`.
+        {
+            let _fail = FailDefaultClearGuard::arm();
+            let error = root.remove("model", "v1", true).unwrap_err();
+            assert!(!error.to_string().is_empty());
+            assert!(
+                entry_dir.is_dir(),
+                "entry vanished before its default cleared"
+            );
+            assert_eq!(root.ref_entry("model").unwrap().as_deref(), Some("v1"));
+        }
 
-        fs::set_permissions(&refs, restore).unwrap();
+        // Additionally exercise real OS EACCES on `refs/` whenever the host enforces
+        // `0o555` unlink denial (non-root Unix environments).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestorePermissions {
+                path: std::path::PathBuf,
+                perms: fs::Permissions,
+            }
+            impl Drop for RestorePermissions {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.path, self.perms.clone());
+                }
+            }
+
+            let refs = root.path().join("refs");
+            let probe = refs.join(".unlink-probe");
+            fs::write(&probe, b"probe").unwrap();
+            let restore = RestorePermissions {
+                path: refs.clone(),
+                perms: fs::metadata(&refs).unwrap().permissions(),
+            };
+            fs::set_permissions(&refs, fs::Permissions::from_mode(0o555)).unwrap();
+            let enforces_readonly_dir = fs::remove_file(&probe).is_err();
+            if enforces_readonly_dir {
+                let error = root.remove("model", "v1", true).unwrap_err();
+                assert!(!error.to_string().is_empty());
+                assert!(
+                    entry_dir.is_dir(),
+                    "entry vanished before its default cleared"
+                );
+                assert_eq!(root.ref_entry("model").unwrap().as_deref(), Some("v1"));
+            }
+            drop(restore);
+            let _ = fs::remove_file(&probe);
+        }
+
         root.remove("model", "v1", true).unwrap();
         assert!(!entry_dir.exists());
         assert_eq!(root.ref_entry("model").unwrap(), None);
