@@ -1091,10 +1091,6 @@ impl<V> RenderedPrefixCache<V> {
         }
     }
 
-    fn track_arc_bytes(&mut self, prefix: &Arc<V>, bytes: usize) {
-        self.track_arc_ptr_bytes(Arc::as_ptr(prefix) as usize, bytes);
-    }
-
     #[cfg(test)]
     fn insert_sized(&mut self, key: u64, prefix: Arc<V>, estimated_bytes: usize) {
         self.insert_sized_with_tier(key, prefix, estimated_bytes, TIER_PROBATIONARY);
@@ -1176,7 +1172,6 @@ impl<V> RenderedPrefixCache<V> {
             }
             self.release_arc_bytes(&removed.prefix);
         }
-        let inserted_prefix = Arc::clone(&prefix);
         let Ok(idx) = self.alloc_slot(PrefixSlot {
             key,
             prefix,
@@ -1191,7 +1186,7 @@ impl<V> RenderedPrefixCache<V> {
             self.reset_corrupted_state();
             return;
         }
-        self.track_arc_bytes(&inserted_prefix, bytes);
+        self.track_arc_ptr_bytes(ptr, bytes);
         self.index.insert(key, idx);
         if tier == TIER_PROTECTED {
             self.protected_entries = self.protected_entries.saturating_add(1);
@@ -1213,8 +1208,151 @@ impl RenderedPrefixCache<crate::frontend::RenderedPrefix> {
     }
 }
 
-fn hash_json_value(hasher: &mut twox_hash::XxHash3_64, value: &Value) {
-    use std::hash::Hasher;
+const PREFIX_KEY_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const PREFIX_HASH_BUF_BYTES: usize = 512;
+
+/// Pre-derived XXH3-64 192-byte secret for [`PREFIX_KEY_SEED`], computed once
+/// per process so streaming fallback avoids per-request `derive_secret` and
+/// heap allocation while staying bit-for-bit identical to
+/// `twox_hash::XxHash3_64::with_seed`.
+fn prefix_key_secret() -> &'static [u8; twox_hash::xxhash3_64::DEFAULT_SECRET_LENGTH] {
+    static SECRET: std::sync::OnceLock<[u8; twox_hash::xxhash3_64::DEFAULT_SECRET_LENGTH]> =
+        std::sync::OnceLock::new();
+    SECRET.get_or_init(|| {
+        twox_hash::xxhash3_64::SecretBuffer::with_seed(
+            PREFIX_KEY_SEED,
+            [0u8; twox_hash::xxhash3_64::DEFAULT_SECRET_LENGTH],
+        )
+        .expect("DEFAULT_SECRET_LENGTH is always valid")
+        .into_secret()
+    })
+}
+
+/// Coalescing stack hasher for [`conversation_prefix_keys`]:
+/// - Buffers tiny tag/length/field writes (`write_u8`, `write_usize`, short
+///   strings) in a 512-byte stack buffer, avoiding hundreds of per-byte calls
+///   into `RawHasherCore::write`.
+/// - For payloads `<= 512` bytes, [`Self::finish_key`] hashes directly with
+///   `XxHash3_64::oneshot_with_seed` without constructing a streaming state.
+/// - For payloads `> 512` bytes, lazily initializes a stack-resident
+///   `RawHasher<[u8; DEFAULT_SECRET_LENGTH]>` from the cached secret (zero
+///   heap allocations, zero `derive_secret`), writing large slices (`>= 512` B)
+///   directly without copying through the staging buffer.
+struct BufferedPrefixHasher {
+    buf: [u8; PREFIX_HASH_BUF_BYTES],
+    len: usize,
+    streaming:
+        Option<twox_hash::xxhash3_64::RawHasher<[u8; twox_hash::xxhash3_64::DEFAULT_SECRET_LENGTH]>>,
+}
+
+impl BufferedPrefixHasher {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; PREFIX_HASH_BUF_BYTES],
+            len: 0,
+            streaming: None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_streaming(
+    ) -> twox_hash::xxhash3_64::RawHasher<[u8; twox_hash::xxhash3_64::DEFAULT_SECRET_LENGTH]> {
+        let buffer =
+            twox_hash::xxhash3_64::SecretBuffer::new(PREFIX_KEY_SEED, *prefix_key_secret())
+                .expect("pre-derived secret satisfies minimum length");
+        twox_hash::xxhash3_64::RawHasher::new(buffer)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, bytes: &[u8]) {
+        use std::hash::Hasher as _;
+        let hasher = self.streaming.get_or_insert_with(Self::init_streaming);
+        if self.len > 0 {
+            hasher.write(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        if bytes.len() >= PREFIX_HASH_BUF_BYTES {
+            hasher.write(bytes);
+        } else {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.len = bytes.len();
+        }
+    }
+
+    #[inline]
+    fn finish_key(&mut self) -> u64 {
+        use std::hash::Hasher as _;
+        match &mut self.streaming {
+            None => twox_hash::XxHash3_64::oneshot_with_seed(PREFIX_KEY_SEED, &self.buf[..self.len]),
+            Some(hasher) => {
+                if self.len > 0 {
+                    hasher.write(&self.buf[..self.len]);
+                    self.len = 0;
+                }
+                hasher.finish()
+            }
+        }
+    }
+}
+
+impl std::hash::Hasher for BufferedPrefixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        match &self.streaming {
+            None => twox_hash::XxHash3_64::oneshot_with_seed(PREFIX_KEY_SEED, &self.buf[..self.len]),
+            Some(hasher) => {
+                if self.len == 0 {
+                    hasher.finish()
+                } else {
+                    let mut clone = hasher.clone();
+                    clone.write(&self.buf[..self.len]);
+                    clone.finish()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let new_len = self.len + bytes.len();
+        if new_len <= PREFIX_HASH_BUF_BYTES {
+            self.buf[self.len..new_len].copy_from_slice(bytes);
+            self.len = new_len;
+        } else {
+            self.write_slow(bytes);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        if self.len < PREFIX_HASH_BUF_BYTES {
+            self.buf[self.len] = i;
+            self.len += 1;
+        } else {
+            self.write_slow(&[i]);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.write(&i.to_ne_bytes());
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write(&i.to_ne_bytes());
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write(&i.to_ne_bytes());
+    }
+}
+
+fn hash_json_value<H: std::hash::Hasher>(hasher: &mut H, value: &Value) {
     match value {
         Value::Null => hasher.write_u8(0),
         Value::Bool(b) => {
@@ -1263,8 +1401,7 @@ fn hash_json_value(hasher: &mut twox_hash::XxHash3_64, value: &Value) {
     }
 }
 
-fn hash_opt_str(hasher: &mut twox_hash::XxHash3_64, value: Option<&str>) {
-    use std::hash::Hasher;
+fn hash_opt_str<H: std::hash::Hasher>(hasher: &mut H, value: Option<&str>) {
     match value {
         Some(s) => {
             hasher.write_u8(1);
@@ -1275,8 +1412,7 @@ fn hash_opt_str(hasher: &mut twox_hash::XxHash3_64, value: Option<&str>) {
     }
 }
 
-fn hash_part(hasher: &mut twox_hash::XxHash3_64, part: &inference::Part) {
-    use std::hash::Hasher;
+fn hash_part<H: std::hash::Hasher>(hasher: &mut H, part: &inference::Part) {
     match part {
         inference::Part::Text(s) => {
             hasher.write_u8(1);
@@ -1382,15 +1518,33 @@ impl std::ops::Deref for PrefixKeys {
     }
 }
 
-fn conversation_prefix_keys(request: &inference::Request) -> Option<PrefixKeys> {
-    use std::hash::Hasher;
+trait FinishKeyHasher: std::hash::Hasher {
+    #[inline]
+    fn finish_key(&mut self) -> u64 {
+        self.finish()
+    }
+}
+
+impl FinishKeyHasher for BufferedPrefixHasher {
+    #[inline]
+    fn finish_key(&mut self) -> u64 {
+        BufferedPrefixHasher::finish_key(self)
+    }
+}
+
+#[cfg(test)]
+impl FinishKeyHasher for twox_hash::XxHash3_64 {}
+
+fn conversation_prefix_keys_with<H: FinishKeyHasher>(
+    request: &inference::Request,
+    mut hasher: H,
+) -> Option<PrefixKeys> {
     let inference::Input::Conversation(messages) = &request.input else {
         return None;
     };
     if messages.is_empty() || !request.checkpoint_hints.is_empty() {
         return None;
     }
-    let mut hasher = twox_hash::XxHash3_64::with_seed(0x9e37_79b9_7f4a_7c15);
     hasher.write_usize(request.tools.len());
     for tool in &request.tools {
         hasher.write_usize(tool.name.len());
@@ -1482,10 +1636,14 @@ fn conversation_prefix_keys(request: &inference::Request) -> Option<PrefixKeys> 
             hash_part(&mut hasher, part);
         }
         if idx == 0 || idx >= tail_start {
-            keys.push(hasher.finish());
+            keys.push(hasher.finish_key());
         }
     }
     Some(keys)
+}
+
+fn conversation_prefix_keys(request: &inference::Request) -> Option<PrefixKeys> {
+    conversation_prefix_keys_with(request, BufferedPrefixHasher::new())
 }
 
 fn finalize_cached_response(
@@ -1679,7 +1837,7 @@ async fn prepare_generation_batch<C: PreparationContext>(
     protocol: Protocol,
     mode: StartMode,
     bytes: impl AsRef<[u8]> + Send + 'static,
-    encoding: String,
+    encoding: std::borrow::Cow<'static, str>,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
 ) -> PreparationOutcome {
@@ -1928,7 +2086,7 @@ pub(super) async fn start_generation(
     protocol: Protocol,
     mode: StartMode,
     bytes: impl AsRef<[u8]> + Send + 'static,
-    encoding: String,
+    encoding: std::borrow::Cow<'static, str>,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
     ingress_ns: u64,
@@ -1996,9 +2154,9 @@ pub(super) async fn start_generation(
         .token_ids
         .then(|| prepared[0].prompt.tokens.clone());
     let size = prepared.len();
-    let mut configs = vec![];
-    let mut echoes = vec![];
-    let mut prompts = vec![];
+    let mut configs = Vec::with_capacity(size);
+    let mut echoes = Vec::with_capacity(size);
+    let mut prompts = Vec::with_capacity(size);
     let mut zero = vec![];
     let mut echo_chars = vec![];
     let warmup_only = protocol == Protocol::Responses && !decoded.generate;
@@ -2211,7 +2369,8 @@ pub(super) async fn start_generation(
             }
         }
         let mut cursor = 0;
-        while generations.iter().any(Option::is_some) {
+        let mut remaining = generations.iter().filter(|g| g.is_some()).count();
+        while remaining > 0 {
             let (index, event) = std::future::poll_fn(|cx| {
                 for offset in 0..size {
                     let i = (cursor + offset) % size;
@@ -2330,6 +2489,7 @@ pub(super) async fn start_generation(
                             Ok(frames)
                         });
                     if let Some(generation) = generations[index].take() {
+                        remaining -= 1;
                         match &result {
                             Ok(_) => generation.complete_output(),
                             Err(_) => generation.fail_output(),
@@ -2427,12 +2587,18 @@ pub(super) async fn generate(
             "anthropic-version must be 2023-06-01",
         );
     }
-    let encoding = request
+    let encoding: std::borrow::Cow<'static, str> = match request
         .headers()
         .get("content-encoding")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("identity")
-        .to_owned();
+    {
+        None | Some("") | Some("identity") => std::borrow::Cow::Borrowed("identity"),
+        Some("gzip") => std::borrow::Cow::Borrowed("gzip"),
+        Some("deflate") => std::borrow::Cow::Borrowed("deflate"),
+        Some("br") => std::borrow::Cow::Borrowed("br"),
+        Some("zstd") => std::borrow::Cow::Borrowed("zstd"),
+        Some(other) => std::borrow::Cow::Owned(other.to_owned()),
+    };
     let bytes = match tokio::time::timeout(
         std::time::Duration::from_secs(60),
         axum::body::to_bytes(request.into_body(), state.max_body_bytes),
@@ -3599,7 +3765,7 @@ mod tests {
                     Protocol::Chat,
                     StartMode::Http,
                     body,
-                    "identity".to_owned(),
+                    std::borrow::Cow::Borrowed("identity"),
                     ingress,
                     None,
                 )
@@ -3638,7 +3804,7 @@ mod tests {
                 Protocol::Chat,
                 StartMode::Http,
                 body_b.to_vec(),
-                "identity".to_owned(),
+                std::borrow::Cow::Borrowed("identity"),
                 sibling_ingress,
                 None,
             ),
@@ -4425,5 +4591,167 @@ mod tests {
         assert_eq!(cache.protected_bytes, 128);
         assert_eq!(cache.lookup_deepest(&[10]).as_deref(), Some(&77));
         cache.assert_invariants();
+    }
+
+    fn synthetic_conversation_request(num_messages: usize, num_tools: usize, text_len: usize) -> inference::Request {
+        let mut messages = Vec::with_capacity(num_messages);
+        let payload = "x".repeat(text_len);
+        for i in 0..num_messages {
+            let role = match i {
+                0 => inference::Role::System,
+                k if k % 2 == 1 => inference::Role::User,
+                _ => inference::Role::Assistant,
+            };
+            let mut parts = vec![inference::Part::Text(format!("msg-{i}-{payload}"))];
+            if i % 3 == 2 {
+                parts.push(inference::Part::Reasoning(format!("thought-{i}")));
+                parts.push(inference::Part::ToolCall {
+                    id: Some(format!("call_{i}")),
+                    name: format!("tool_{}", i % num_tools.max(1)),
+                    arguments: json!({"idx": i, "flag": i % 2 == 0, "tags": ["a", "b"]}),
+                    arguments_source: (i % 2 == 0).then(|| format!(r#"{{"idx":{i}}}"#)),
+                });
+            }
+            messages.push(inference::Message {
+                role,
+                parts,
+                phase: (i % 4 == 0).then(|| "analysis".to_owned()),
+            });
+        }
+        let tools = (0..num_tools)
+            .map(|t| inference::Tool {
+                name: format!("tool_{t}"),
+                namespace: (t % 2 == 0).then(|| "ns".to_owned()),
+                namespace_description: (t % 2 == 0).then(|| "namespace desc".to_owned()),
+                description: format!("Tool number {t} description"),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                    },
+                    "required": ["query"]
+                }),
+                raw_parameters: (t % 3 == 0).then(|| r#"{"type":"object"}"#.to_owned()),
+                strict: t % 2 == 1,
+                declared_parameters: true,
+                custom: false,
+                grammar: (t % 5 == 4).then(|| inference::ToolGrammar {
+                    syntax: "lark".to_owned(),
+                    source: "start: /[a-z]+/".to_owned(),
+                }),
+            })
+            .collect();
+        let mut req = decode_request(
+            Protocol::Chat,
+            br#"{"messages":[{"role":"user","content":"seed"}]}"#,
+            "identity",
+            65_536,
+            false,
+        )
+        .ok()
+        .expect("valid base request")
+        .request;
+        req.input = inference::Input::Conversation(messages);
+        req.tools = tools;
+        req.tool_choice = inference::ToolChoice::Named("tool_0".to_owned());
+        req.parallel_tool_calls = true;
+        req.options.effort = Some(inference::Effort::High);
+        req.options.thinking_budget = Some(inference::ThinkingBudget::Required(2048));
+        req.options.constraint = Some(inference::Constraint::Json(json!({"type": "object"})));
+        req.options
+            .template
+            .insert("enable_thinking".to_owned(), json!(true));
+        req
+    }
+
+    #[test]
+    fn prefix_key_raw_hasher_matches_heap_xxhash3_64_bit_for_bit() {
+        for &(num_messages, num_tools, text_len) in &[
+            (1usize, 0usize, 0usize),
+            (1, 0, 16),
+            (2, 0, 240),
+            (2, 0, 241),
+            (4, 2, 128),
+            (8, 8, 512),
+            (20, 16, 1024),
+        ] {
+            let req = synthetic_conversation_request(num_messages, num_tools, text_len);
+            let expected = conversation_prefix_keys_with(
+                &req,
+                twox_hash::XxHash3_64::with_seed(PREFIX_KEY_SEED),
+            );
+            let actual = conversation_prefix_keys(&req);
+            assert_eq!(
+                actual, expected,
+                "RawHasher prefix keys diverged for ({num_messages}, {num_tools}, {text_len})"
+            );
+            assert!(actual.is_some());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_conversation_prefix_keys_raw_hasher_ab() {
+        use std::hint::black_box;
+
+        for (label, num_messages, num_tools, text_len, iters) in [
+            ("short_2m_0t_64b", 2usize, 0usize, 64usize, 50_000usize),
+            ("medium_8m_4t_256b", 8usize, 4usize, 256usize, 10_000usize),
+            ("long_16m_16t_512b", 16usize, 16usize, 512usize, 3_000usize),
+            ("huge_24m_16t_4096b", 24usize, 16usize, 4096usize, 1_000usize),
+        ] {
+            let req = synthetic_conversation_request(num_messages, num_tools, text_len);
+            // Warm the OnceLock before timing.
+            let _ = conversation_prefix_keys(&req);
+
+            let mut base_ms = [0.0f64; 3];
+            let mut opt_ms = [0.0f64; 3];
+            let mut base_chk = 0u64;
+            let mut opt_chk = 0u64;
+            for run in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..iters {
+                    let keys = conversation_prefix_keys_with(
+                        black_box(&req),
+                        twox_hash::XxHash3_64::with_seed(PREFIX_KEY_SEED),
+                    )
+                    .unwrap();
+                    for &k in keys.as_slice() {
+                        acc = acc.wrapping_mul(31).wrapping_add(k);
+                    }
+                }
+                base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+                base_chk = acc;
+
+                let t1 = Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..iters {
+                    let keys = conversation_prefix_keys(black_box(&req)).unwrap();
+                    for &k in keys.as_slice() {
+                        acc = acc.wrapping_mul(31).wrapping_add(k);
+                    }
+                }
+                opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+                opt_chk = acc;
+            }
+            assert_eq!(base_chk, opt_chk);
+            base_ms.sort_by(|a, b| a.total_cmp(b));
+            opt_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "conversation_prefix_keys[{}] ({} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+                label,
+                iters,
+                base_ms[1],
+                base_ms[0],
+                base_ms[2],
+                opt_ms[1],
+                opt_ms[0],
+                opt_ms[2],
+                base_ms[1] / opt_ms[1],
+                opt_chk,
+            );
+        }
     }
 }
