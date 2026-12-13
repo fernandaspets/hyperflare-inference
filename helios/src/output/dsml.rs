@@ -15,8 +15,10 @@ use deepseek_recipe::stream::{
     ParsingOptions, ThinkingInitialStage,
     output_parser::{ArgumentsLabel, ChunkKind, OutputAction, OutputActionSegment, OutputParser},
 };
-use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+#[cfg(test)]
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 const BUFFER_LIMIT: usize = 1024 * 1024;
@@ -117,7 +119,7 @@ impl Call {
         let text = &self.arguments[start..];
         // A one-element array consumes the same nesting level as the argument object
         // and requires the parameter to contain exactly one JSON value.
-        if serde_json::from_str::<[Value; 1]>(&format!("[{text}]")).is_err() {
+        if !is_valid_json_literal(text) {
             let retained = serde_json::to_string(text).expect("serializing a string cannot fail");
             self.arguments.replace_range(start.., &retained);
         }
@@ -141,12 +143,18 @@ pub struct DsmlOutput<const SPACED: bool> {
 }
 
 impl<const SPACED: bool> DsmlOutput<SPACED> {
-    fn apply(&mut self, actions: Vec<OutputActionSegment>, events: &mut Vec<Event>) -> Result<()> {
+    /// Applies parser `actions` directly against `buffer` without mutating `self.pending`,
+    /// returning the number of bytes consumed from `buffer`.
+    fn apply_from_slice(
+        &mut self,
+        buffer: &str,
+        actions: Vec<OutputActionSegment>,
+        events: &mut Vec<Event>,
+    ) -> Result<usize> {
         let mut consumed = 0;
         for segment in actions {
             let end = consumed + segment.byte_len;
-            let source = self
-                .pending
+            let source = buffer
                 .get(consumed..end)
                 .ok_or("DeepSeek parser returned an invalid source span")?;
             // The upstream parser skips leading newlines; other non-reasoning actions end reasoning.
@@ -265,17 +273,43 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                 break;
             }
         }
-        self.pending.drain(..consumed);
         self.consumed += consumed;
-        if self.verbatim && !self.pending.is_empty() {
-            self.spans
-                .push(Some(self.consumed..self.consumed + self.pending.len()));
-            self.consumed += self.pending.len();
-            events.push(Event::Content(std::mem::take(&mut self.pending)));
+        Ok(consumed)
+    }
+
+    fn apply(&mut self, actions: Vec<OutputActionSegment>, events: &mut Vec<Event>) -> Result<()> {
+        let mut buf = std::mem::take(&mut self.pending);
+        let consumed = match self.apply_from_slice(&buf, actions, events) {
+            Ok(consumed) => consumed,
+            Err(err) => {
+                self.pending = buf;
+                return Err(err);
+            }
+        };
+        if consumed == buf.len() {
+            buf.clear();
+            self.pending = buf;
+            return Ok(());
         }
-        if self.pending.len() > BUFFER_LIMIT {
+        if self.verbatim {
+            let tail_len = buf.len() - consumed;
+            self.spans
+                .push(Some(self.consumed..self.consumed + tail_len));
+            self.consumed += tail_len;
+            if consumed > 0 {
+                buf.drain(..consumed);
+            }
+            events.push(Event::Content(buf));
+            return Ok(());
+        }
+        if consumed > 0 {
+            buf.drain(..consumed);
+        }
+        if buf.len() > BUFFER_LIMIT {
+            self.pending = buf;
             return Err("DeepSeek parser exceeds the 1 MiB buffer bound".into());
         }
+        self.pending = buf;
         Ok(())
     }
 
@@ -313,6 +347,25 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
     }
 
     fn feed(&mut self, text: &str, kind: ChunkKind, events: &mut Vec<Event>) -> Result<()> {
+        if self.pending.is_empty() {
+            let actions = self.machine.as_mut().unwrap().feed(text, kind);
+            let consumed = self.apply_from_slice(text, actions, events)?;
+            if consumed < text.len() {
+                let tail = &text[consumed..];
+                if self.verbatim {
+                    self.spans
+                        .push(Some(self.consumed..self.consumed + tail.len()));
+                    self.consumed += tail.len();
+                    events.push(Event::Content(tail.to_owned()));
+                } else {
+                    self.pending.push_str(tail);
+                    if self.pending.len() > BUFFER_LIMIT {
+                        return Err("DeepSeek parser exceeds the 1 MiB buffer bound".into());
+                    }
+                }
+            }
+            return Ok(());
+        }
         self.pending.push_str(text);
         let actions = self.machine.as_mut().unwrap().feed(text, kind);
         self.apply(actions, events)
@@ -438,6 +491,137 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
     }
 }
 
+/// Zero-allocation JSON string key validator for nested objects inside `ValidateJsonValue`.
+struct DiscardJsonKey;
+
+impl<'de> Deserialize<'de> for DiscardJsonKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct DiscardStr;
+        impl Visitor<'_> for DiscardStr {
+            type Value = DiscardJsonKey;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object key string")
+            }
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(DiscardJsonKey)
+            }
+        }
+        deserializer.deserialize_str(DiscardStr)
+    }
+}
+
+/// Zero-DOM streaming JSON value validator backed by `serde_json::Deserializer::deserialize_any`.
+///
+/// Unlike `serde::de::IgnoredAny` (which skips float range parsing), driving `deserialize_any`
+/// executes the exact same number range, escape, surrogate, and nesting-depth validation as
+/// `serde_json::Value` while allocating zero `String`, `Vec`, or `Map` DOM nodes.
+#[derive(Clone, Copy)]
+struct ValidateJsonValue {
+    /// Remaining container nesting budget matching `serde_json`'s 128-level limit
+    /// (`127` after an enclosing object/array consumes one level).
+    remaining: u8,
+}
+
+impl<'de> DeserializeSeed<'de> for ValidateJsonValue {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ValidateJsonValue {
+    type Value = ();
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+    fn visit_bool<E: serde::de::Error>(self, _v: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: serde::de::Error>(self, _v: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: serde::de::Error>(self, _v: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: serde::de::Error>(self, _v: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: serde::de::Error>(self, _v: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(self, _v: &'de str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        let Some(next) = self.remaining.checked_sub(1).filter(|&n| n > 0) else {
+            return Err(serde::de::Error::custom("recursion limit exceeded"));
+        };
+        while seq
+            .next_element_seed(ValidateJsonValue { remaining: next })?
+            .is_some()
+        {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let Some(next) = self.remaining.checked_sub(1).filter(|&n| n > 0) else {
+            return Err(serde::de::Error::custom("recursion limit exceeded"));
+        };
+        while map.next_key::<DiscardJsonKey>()?.is_some() {
+            map.next_value_seed(ValidateJsonValue { remaining: next })?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates that `text` is exactly one JSON value fitting inside a 1-level enclosing
+/// container (matching `serde_json::from_str::<[Value; 1]>(&format!("[{text}]")).is_ok()`),
+/// without allocating a formatted wrapper string or a `serde_json::Value` DOM.
+fn is_valid_json_literal(text: &str) -> bool {
+    let mut decoder = serde_json::Deserializer::from_str(text);
+    ValidateJsonValue { remaining: 127 }
+        .deserialize(&mut decoder)
+        .is_ok()
+        && decoder.end().is_ok()
+}
+
+/// Borrowed-when-unescaped top-level argument key, avoiding `String` allocation on plain keys
+/// while still unescaping escaped keys identically to `String` for duplicate detection.
+struct BorrowedKey<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for BorrowedKey<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = BorrowedKey<'de>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON string key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(
+                self,
+                v: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
 fn validate_arguments(arguments: &str) -> Result<()> {
     struct Arguments;
     impl<'de> Visitor<'de> for Arguments {
@@ -446,14 +630,44 @@ fn validate_arguments(arguments: &str) -> Result<()> {
             formatter.write_str("a tool argument object with nonempty, unique keys")
         }
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<(), M::Error> {
-            let mut keys = HashSet::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if key.is_empty() || !keys.insert(key) {
+            const INLINE_KEYS: usize = 8;
+            let mut inline: [Option<Cow<'de, str>>; INLINE_KEYS] = Default::default();
+            let mut inline_len = 0usize;
+            let mut overflow: Option<HashSet<Cow<'de, str>>> = None;
+            while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                if key.is_empty() {
                     return Err(serde::de::Error::custom(
                         "tool argument names must be nonempty and unique",
                     ));
                 }
-                map.next_value::<Value>()?;
+                let unique = if let Some(set) = &mut overflow {
+                    set.insert(key)
+                } else if inline[..inline_len]
+                    .iter()
+                    .any(|seen| seen.as_deref() == Some(key.as_ref()))
+                {
+                    false
+                } else if inline_len < INLINE_KEYS {
+                    inline[inline_len] = Some(key);
+                    inline_len += 1;
+                    true
+                } else {
+                    let mut set = HashSet::with_capacity(INLINE_KEYS * 2);
+                    for slot in &mut inline {
+                        if let Some(prev) = slot.take() {
+                            set.insert(prev);
+                        }
+                    }
+                    let inserted = set.insert(key);
+                    overflow = Some(set);
+                    inserted
+                };
+                if !unique {
+                    return Err(serde::de::Error::custom(
+                        "tool argument names must be nonempty and unique",
+                    ));
+                }
+                map.next_value_seed(ValidateJsonValue { remaining: 127 })?;
             }
             Ok(())
         }
@@ -3246,6 +3460,346 @@ mod rejection_tests {
 
         eprintln!(
             "BENCH dsml: reasoning={reason_ns:.2} ns/tok | outside_sentinel={outside_ns:.2} ns/tok | outside_plain={outside_plain_ns:.2} ns/tok | in_param_body={body_ns:.2} ns/tok | guard_new={admit_ns:.1} ns/req | output_tool_arg={output_ns:.2} ns/tok (bytes={out_bytes})"
+        );
+    }
+}
+
+#[cfg(test)]
+mod zero_dom_validation_tests {
+    use super::*;
+    use crate::output::{Event, Input, ModelOutput, Termination, tagged::{OutputConfig, OutputStart}};
+
+    /// Verbatim pre-change `validate_arguments` using `HashSet<String>` + `serde_json::Value`.
+    fn old_validate_arguments(arguments: &str) -> Result<()> {
+        struct OldArguments;
+        impl<'de> Visitor<'de> for OldArguments {
+            type Value = ();
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a tool argument object with nonempty, unique keys")
+            }
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<(), M::Error> {
+                let mut keys = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.is_empty() || !keys.insert(key) {
+                        return Err(serde::de::Error::custom(
+                            "tool argument names must be nonempty and unique",
+                        ));
+                    }
+                    map.next_value::<Value>()?;
+                }
+                Ok(())
+            }
+        }
+        let mut decoder = serde_json::Deserializer::from_str(arguments);
+        decoder
+            .deserialize_map(OldArguments)
+            .map_err(|error| format!("invalid DeepSeek tool arguments: {error}"))?;
+        decoder
+            .end()
+            .map_err(|error| format!("invalid DeepSeek tool arguments: {error}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn validate_arguments_and_literal_match_dom_across_edge_cases() {
+        // 1. Differential parity for `is_valid_json_literal` vs `[Value; 1]`.
+        let mut literal_cases: Vec<String> = [
+            "null",
+            "true",
+            "false",
+            "0",
+            "-0",
+            "-0.0",
+            "-9223372036854775808",
+            "9223372036854775807",
+            "18446744073709551615",
+            "18446744073709551616",
+            "1e308",
+            "1e309",
+            "1e400",
+            "-1e400",
+            "\"plain\"",
+            "\"esc\\n\\t\\\"\\\\\\/\\u0041\\uD83D\\uDE00\"",
+            "\"\"",
+            "[]",
+            "{}",
+            "[1, {\"a\": [true, null, \"x\"]}]",
+            "",
+            "   ",
+            "1, 2",
+            "1], [2",
+            "123 trailing",
+            "[1,]",
+            "{\"a\":}",
+            "\"\\uD800\"",
+            "\"\\uDEAD\"",
+            "NaN",
+            "Infinity",
+            "+1",
+            "01",
+            "1.",
+            "1e",
+            "1]",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for depth in [125usize, 126, 127, 128] {
+            literal_cases.push(format!("{}0{}", "[".repeat(depth), "]".repeat(depth)));
+            literal_cases.push(format!("{}{}", "[".repeat(depth), "]".repeat(depth)));
+            literal_cases.push(format!(
+                "{}0{}",
+                "{\"a\":".repeat(depth),
+                "}".repeat(depth)
+            ));
+        }
+        for case in &literal_cases {
+            let expected = serde_json::from_str::<[Value; 1]>(&format!("[{case}]")).is_ok();
+            let actual = is_valid_json_literal(case);
+            assert_eq!(actual, expected, "is_valid_json_literal mismatch on {case:?}");
+        }
+        // Explicit boundary checks: 126 nested containers fit inside enclosing `[...]`/`{...}`,
+        // 127 hit serde_json's 128-level recursion cap.
+        assert!(is_valid_json_literal(&format!(
+            "{}0{}",
+            "[".repeat(126),
+            "]".repeat(126)
+        )));
+        assert!(!is_valid_json_literal(&format!(
+            "{}0{}",
+            "[".repeat(127),
+            "]".repeat(127)
+        )));
+
+        // 2. Differential parity for `validate_arguments` vs `old_validate_arguments`.
+        let mut arg_cases: Vec<String> = vec![
+            "{}".into(),
+            r#"{"a":1,"b":"hello\nworld","c":[true,false,null,{"k":3.5}]}"#.into(),
+            // Exactly 8 keys (inline stack array) and 9..16 keys (overflow HashSet).
+            (0..8)
+                .map(|i| format!("\"k{i}\":{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+                .pipe(|s| format!("{{{s}}}")),
+            (0..9)
+                .map(|i| format!("\"k{i}\":{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+                .pipe(|s| format!("{{{s}}}")),
+            (0..16)
+                .map(|i| format!("\"k{i}\":{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+                .pipe(|s| format!("{{{s}}}")),
+            // Duplicate plain keys (inline & across 8->9 spill boundary).
+            r#"{"a":1,"a":2}"#.into(),
+            format!(
+                "{{{}}}",
+                (0..8)
+                    .map(|i| format!("\"k{i}\":{i}"))
+                    .chain(std::iter::once("\"k0\":99".into()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "{{{}}}",
+                (0..10)
+                    .map(|i| format!("\"k{i}\":{i}"))
+                    .chain(std::iter::once("\"k9\":99".into()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            // Duplicate escaped keys (`\n` vs `\u000a`).
+            r#"{"a\nb":1,"a\u000ab":2}"#.into(),
+            // Unique escaped keys.
+            r#"{"a\nb":1,"a\tb":2}"#.into(),
+            // Empty key, non-object, trailing tokens, bad float, invalid surrogate.
+            r#"{"":1}"#.into(),
+            r#"[1,2]"#.into(),
+            r#""str""#.into(),
+            r#"123"#.into(),
+            r#"null"#.into(),
+            r#"{"a":1} trailing"#.into(),
+            r#"{"a":1e400}"#.into(),
+            r#"{"a":"\uD800"}"#.into(),
+            r#"{"a":1,"b":[1,2,]}"#.into(),
+        ];
+        for depth in [125usize, 126, 127, 128] {
+            arg_cases.push(format!(
+                "{{\"a\":{}0{}}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            ));
+            arg_cases.push(format!(
+                "{{\"a\":{}0{}}}",
+                "{\"b\":".repeat(depth),
+                "}".repeat(depth)
+            ));
+        }
+        for case in &arg_cases {
+            let expected = old_validate_arguments(case).is_ok();
+            let actual = validate_arguments(case).is_ok();
+            assert_eq!(actual, expected, "validate_arguments mismatch on {case:?}");
+        }
+    }
+
+    trait Pipe: Sized {
+        fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
+            f(self)
+        }
+    }
+    impl<S> Pipe for S {}
+
+    #[test]
+    fn zero_copy_feed_preserves_spans_verbatim_and_partial_delimiters() {
+        // 1. Normal content tokens keep `pending` empty and track exact spans/consumed bytes.
+        let mut plain = DsmlOutput::<true>::new(OutputConfig {
+            tools: vec![serde_json::json!({"type": "function", "function": {"name": "edit"}})],
+            start: OutputStart::Content,
+            structured: false,
+        });
+        let ev1 = plain.push(Input::Text("hello ")).unwrap();
+        assert_eq!(ev1, vec![Event::Content("hello ".into())]);
+        assert!(plain.pending.is_empty());
+        assert_eq!(plain.content_spans(), vec![Some(0..6)]);
+        assert_eq!(plain.consumed_bytes(), 6);
+
+        // Partial `<` buffers into `pending`, then resolves cleanly back to empty `pending`.
+        let ev2 = plain.push(Input::Text("world<")).unwrap();
+        assert_eq!(ev2, vec![Event::Content("world".into())]);
+        assert_eq!(plain.pending, "<");
+        let ev3 = plain.push(Input::Text("not_a_tag")).unwrap();
+        assert_eq!(ev3, vec![Event::Content("<not_a_tag".into())]);
+        assert!(plain.pending.is_empty());
+        assert_eq!(plain.consumed_bytes(), 21);
+        assert!(plain.finish(Termination::Eos).unwrap().is_empty());
+
+        // 2. Structured `verbatim` flip preserves trailing text and byte offsets.
+        let mut structured = DsmlOutput::<true>::new(OutputConfig {
+            tools: vec![],
+            start: OutputStart::Content,
+            structured: true,
+        });
+        let evs = structured.push(Input::Text("  {\"ok\":true}")).unwrap();
+        let joined: String = evs
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Content(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, "  {\"ok\":true}");
+        assert!(structured.verbatim);
+        assert!(structured.pending.is_empty());
+        assert_eq!(structured.consumed_bytes(), 13);
+    }
+
+    /// Manual release A/B microbenchmark for zero-DOM `validate_arguments`, zero-alloc
+    /// `is_valid_json_literal`, and zero-`pending`-copy `DsmlOutput::feed`.
+    /// Run 3 times: `cargo test --locked --release --manifest-path helios/Cargo.toml --lib --no-default-features --features "server runtime-core frontend" -- output::dsml::zero_dom_validation_tests::bench_dsml_zero_dom_validation_and_feed --exact --ignored --nocapture`
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_dsml_zero_dom_validation_and_feed() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. 32 KiB file-edit tool arguments JSON (`validate_arguments` A/B).
+        let mut code = String::with_capacity(32 * 1024);
+        for line in 0..420 {
+            code.push_str(&format!(
+                "pub fn process_row_{line}(input: &str) -> Result<String> {{ Ok(format!(\"row={{input}}:{line}\")) }}\n"
+            ));
+        }
+        let edit_args = serde_json::json!({
+            "path": "crates/runtime/src/handler.rs",
+            "old_string": &code[..code.len() / 2],
+            "new_string": &code,
+            "replace_all": false,
+        })
+        .to_string();
+
+        // 2. 12-parameter nested JSON tool arguments (`validate_arguments` A/B with HashSet spill).
+        let mut nested_map = serde_json::Map::new();
+        for i in 0..12 {
+            nested_map.insert(
+                format!("param_{i}"),
+                serde_json::json!({
+                    "enabled": i % 2 == 0,
+                    "threshold": (i as f64) * 0.25 + 1.0,
+                    "tags": ["alpha", "beta", "gamma", "delta"],
+                    "filters": { "include": ["*.rs", "*.toml"], "exclude": ["target/**"], "depth": i }
+                }),
+            );
+        }
+        let nested_args = Value::Object(nested_map).to_string();
+
+        // 3. `string="false"` nested JSON literal (`is_valid_json_literal` A/B).
+        let literal_json = serde_json::json!({
+            "files": (0..64).map(|i| format!("src/mod_{i}/file_{i}.rs")).collect::<Vec<_>>(),
+            "options": { "strict": true, "retries": 3, "timeout_ms": 1500.5, "tags": ["a", "b", "c"] }
+        })
+        .to_string();
+
+        const EDIT_ITERS: usize = 5_000;
+        let t0 = Instant::now();
+        let mut ok0 = 0usize;
+        for _ in 0..EDIT_ITERS {
+            ok0 += usize::from(old_validate_arguments(black_box(&edit_args)).is_ok());
+        }
+        let old_edit_us = t0.elapsed().as_micros() as f64 / EDIT_ITERS as f64;
+        let t1 = Instant::now();
+        let mut ok1 = 0usize;
+        for _ in 0..EDIT_ITERS {
+            ok1 += usize::from(validate_arguments(black_box(&edit_args)).is_ok());
+        }
+        let new_edit_us = t1.elapsed().as_micros() as f64 / EDIT_ITERS as f64;
+        assert_eq!(ok0, EDIT_ITERS);
+        assert_eq!(ok1, EDIT_ITERS);
+
+        const NESTED_ITERS: usize = 20_000;
+        let t2 = Instant::now();
+        let mut ok2 = 0usize;
+        for _ in 0..NESTED_ITERS {
+            ok2 += usize::from(old_validate_arguments(black_box(&nested_args)).is_ok());
+        }
+        let old_nested_us = t2.elapsed().as_micros() as f64 / NESTED_ITERS as f64;
+        let t3 = Instant::now();
+        let mut ok3 = 0usize;
+        for _ in 0..NESTED_ITERS {
+            ok3 += usize::from(validate_arguments(black_box(&nested_args)).is_ok());
+        }
+        let new_nested_us = t3.elapsed().as_micros() as f64 / NESTED_ITERS as f64;
+        assert_eq!(ok2, NESTED_ITERS);
+        assert_eq!(ok3, NESTED_ITERS);
+
+        const LIT_ITERS: usize = 20_000;
+        let t4 = Instant::now();
+        let mut ok4 = 0usize;
+        for _ in 0..LIT_ITERS {
+            let s = black_box(literal_json.as_str());
+            ok4 += usize::from(serde_json::from_str::<[Value; 1]>(&format!("[{s}]")).is_ok());
+        }
+        let old_lit_us = t4.elapsed().as_micros() as f64 / LIT_ITERS as f64;
+        let t5 = Instant::now();
+        let mut ok5 = 0usize;
+        for _ in 0..LIT_ITERS {
+            ok5 += usize::from(is_valid_json_literal(black_box(literal_json.as_str())));
+        }
+        let new_lit_us = t5.elapsed().as_micros() as f64 / LIT_ITERS as f64;
+        assert_eq!(ok4, LIT_ITERS);
+        assert_eq!(ok5, LIT_ITERS);
+
+        eprintln!(
+            "BENCH dsml_zero_dom: edit_args_32k({}B) {old_edit_us:.2}->{new_edit_us:.2}us ({:.2}x) | nested_12params({}B) {old_nested_us:.2}->{new_nested_us:.2}us ({:.2}x) | close_literal({}B) {old_lit_us:.2}->{new_lit_us:.2}us ({:.2}x)",
+            edit_args.len(),
+            old_edit_us / new_edit_us,
+            nested_args.len(),
+            old_nested_us / new_nested_us,
+            literal_json.len(),
+            old_lit_us / new_lit_us,
         );
     }
 }
