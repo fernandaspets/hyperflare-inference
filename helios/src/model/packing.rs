@@ -769,10 +769,33 @@ impl Inputs {
 
     #[inline]
     fn retain_caches_for_graph(&mut self, graph_index: usize) {
+        let graph = &self.contract.graphs[graph_index];
+        // Fast path: skipping retention when repeating the same `graph_index` relies on
+        // the invariant that cache inserts only occur for buffers read by the currently
+        // packed graph with `input.cache_mask` / `input.cache_state_rows` enabled.
         if self.last_retained_graph == Some(graph_index) {
+            debug_assert!(
+                self.unconstrained_masks.buffers.iter().all(|(name, _)| {
+                    graph
+                        .inputs
+                        .iter()
+                        .any(|input| input.cache_mask && input.binding.buffer == *name)
+                }),
+                "cached unconstrained mask buffer is not retained by repeated graph {graph_index}"
+            );
+            debug_assert!(
+                self.resident_state_rows.buffers.iter().all(|entry| {
+                    graph.inputs.iter().any(|input| {
+                        input.cache_state_rows
+                            && input.binding.buffer == entry.name
+                            && input.width == entry.width
+                            && input.dtype == entry.dtype
+                    })
+                }),
+                "cached resident state-row buffer is not retained by repeated graph {graph_index}"
+            );
             return;
         }
-        let graph = &self.contract.graphs[graph_index];
         // Only retain cached bytes while this graph treats the same registered
         // buffer as a read-only mask/state input. Other bindings, graph state writes,
         // and graphs without that input may replace its contents.
@@ -1263,25 +1286,27 @@ impl Inputs {
                     self.integers.resize(elements, binding.padding);
                 }
             }
-            // Fast path for contiguous `ActiveRow` `SamplingParameters` (`width == 6`): batch all
-            // lanes into `self.core_parameters` and emit one upload instead of `lanes` slot writes.
+            // Fast path for contiguous `ActiveRow` `SamplingParameters` (`input.width == 6`):
+            // batch all lanes into `self.core_parameters` and emit one upload instead of `lanes` slot writes.
             if binding.indexing == InputIndexing::ActiveRow
                 && binding.source == ValueSource::SamplingParameters
-                && lanes * 6 * size_of::<f32>() <= 256 * 1024
+                && input.width == 6
+                && lanes * input.width * size_of::<f32>() <= 256 * 1024
             {
                 if lanes == 0 {
                     continue;
                 }
                 self.core_parameters.clear();
-                self.core_parameters.reserve(lanes * 6);
+                self.core_parameters.reserve(lanes * input.width);
                 for lane in &step.lanes {
                     let slot = lane.request.slot as usize;
                     let admission = admissions[slot]
                         .as_ref()
                         .ok_or("missing packing admission")?;
                     let _ = scheduler.request(lane.request)?;
-                    self.core_parameters
-                        .extend_from_slice(&admission.sampling.values());
+                    let values = admission.sampling.values();
+                    debug_assert_eq!(values.len(), input.width);
+                    self.core_parameters.extend_from_slice(&values);
                 }
                 write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
                 continue;
@@ -1296,7 +1321,8 @@ impl Inputs {
                 )
                 && (binding.indexing == InputIndexing::SubmissionRow
                     || lanes * input.dtype.size() <= 256 * 1024)
-                && is_dense_scalar_integer_source(binding.source, graph.kind)
+                && let Some(dense_source) =
+                    DenseScalarSource::from_binding(binding.source, graph.kind)
             {
                 let samples = external_samples.unwrap_or(&self.samples);
                 if binding.indexing == InputIndexing::ActiveRow {
@@ -1311,8 +1337,7 @@ impl Inputs {
                             .as_ref()
                             .ok_or("missing packing admission")?;
                         let live = scheduler.request(lane.request)?;
-                        let value = eval_dense_scalar_integer(
-                            binding.source,
+                        let value = dense_source.eval(
                             config,
                             scheduler,
                             lane,
@@ -1333,8 +1358,7 @@ impl Inputs {
                             .as_ref()
                             .ok_or("missing packing admission")?;
                         let live = scheduler.request(lane.request)?;
-                        let value = eval_dense_scalar_integer(
-                            binding.source,
+                        let value = dense_source.eval(
                             config,
                             scheduler,
                             lane,
@@ -2163,87 +2187,119 @@ fn stage_packed_grammar_row(
     }
 }
 
-#[inline]
-fn is_dense_scalar_integer_source(source: ValueSource, graph_kind: GraphKind) -> bool {
-    use ValueSource::*;
-    match source {
-        Constant
-        | RequestSlot
-        | RequestGeneration
-        | QueryLength
-        | SpeculativePrefixLimit
-        | PromptLookaheadLength
-        | SampleEnabled
-        | LiveStateRow
-        | PrefixStateRow
-        | SnapshotStateRow
-        | ConsumedTokens
-        | SnapshotConsumedTokens
-        | SamplingSeed
-        | SamplingTopK
-        | MaxNewTokens
-        | EosCount
-        | GrammarEnabled
-        | CopyTokenCount
-        | CopyGeneration
-        | CopyGrammarCount
-        | CopyConsumedTokens => true,
-        PendingToken => !graph_kind.is_prefill() && graph_kind != GraphKind::Mixed,
-        _ => false,
-    }
+/// Subset of `ValueSource` variants eligible for the dense scalar (`width == 1`)
+/// `ActiveRow` / `SubmissionRow` fast path. Keeping classification and evaluation
+/// on one enum guarantees compile-time exhaustiveness with no `unreachable!()`.
+#[derive(Clone, Copy)]
+enum DenseScalarSource {
+    Constant,
+    RequestSlot,
+    RequestGeneration,
+    QueryLength,
+    SpeculativePrefixLimit,
+    PromptLookaheadLength,
+    SampleEnabled,
+    PendingToken,
+    LiveStateRow,
+    PrefixStateRow,
+    SnapshotStateRow,
+    ConsumedTokens,
+    SnapshotConsumedTokens,
+    SamplingSeed,
+    SamplingTopK,
+    MaxNewTokens,
+    EosCount,
+    GrammarEnabled,
+    CopyTokenCount,
+    CopyGeneration,
+    CopyGrammarCount,
+    CopyConsumedTokens,
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn eval_dense_scalar_integer(
-    source: ValueSource,
-    config: &ModelConfig,
-    scheduler: &RequestScheduler,
-    lane: &crate::scheduler::ScheduledLane,
-    row: usize,
-    slot: usize,
-    admission: &Admission,
-    live: &crate::scheduler::LiveRequest,
-    lookahead: &[(usize, usize)],
-    samples: &[i32],
-) -> Result<i64> {
-    use ValueSource::*;
-    Ok(match source {
-        Constant => 0,
-        RequestSlot => slot as i64,
-        RequestGeneration => lane.request.generation as i64,
-        QueryLength | SpeculativePrefixLimit => lane.tokens as i64,
-        PromptLookaheadLength => lookahead[row].1 as i64,
-        SampleEnabled => samples[row] as i64,
-        PendingToken => *live
-            .tokens()
-            .get(live.consumed_tokens as usize)
-            .ok_or("decode has no completed pending token")? as i64,
-        LiveStateRow => live.state_slot.0 as i64,
-        PrefixStateRow => scheduler
-            .snapshot_slot(
-                live.prefix_snapshot()
-                    .ok_or("restore has no prefix state")?,
-            )
-            .0 as i64,
-        SnapshotStateRow => scheduler.snapshot_slot(live.snapshot_destination()).0 as i64,
-        ConsumedTokens => live.consumed_tokens as i64,
-        SnapshotConsumedTokens => live.snapshot_consumed() as i64,
-        SamplingSeed => admission.sampling.seed as i64,
-        SamplingTopK => admission.sampling.top_k as i64,
-        MaxNewTokens => admission.max_new_tokens as i64,
-        EosCount => {
-            if admission.ignore_eos {
-                0
-            } else {
-                config.eos_token_ids.len() as i64
+impl DenseScalarSource {
+    #[inline]
+    fn from_binding(source: ValueSource, graph_kind: GraphKind) -> Option<Self> {
+        Some(match source {
+            ValueSource::Constant => Self::Constant,
+            ValueSource::RequestSlot => Self::RequestSlot,
+            ValueSource::RequestGeneration => Self::RequestGeneration,
+            ValueSource::QueryLength => Self::QueryLength,
+            ValueSource::SpeculativePrefixLimit => Self::SpeculativePrefixLimit,
+            ValueSource::PromptLookaheadLength => Self::PromptLookaheadLength,
+            ValueSource::SampleEnabled => Self::SampleEnabled,
+            ValueSource::PendingToken
+                if !graph_kind.is_prefill() && graph_kind != GraphKind::Mixed =>
+            {
+                Self::PendingToken
             }
-        }
-        GrammarEnabled => i64::from(admission.grammar.is_enabled()),
-        CopyTokenCount | CopyGeneration | CopyGrammarCount => 0,
-        CopyConsumedTokens => -1,
-        _ => unreachable!(),
-    })
+            ValueSource::LiveStateRow => Self::LiveStateRow,
+            ValueSource::PrefixStateRow => Self::PrefixStateRow,
+            ValueSource::SnapshotStateRow => Self::SnapshotStateRow,
+            ValueSource::ConsumedTokens => Self::ConsumedTokens,
+            ValueSource::SnapshotConsumedTokens => Self::SnapshotConsumedTokens,
+            ValueSource::SamplingSeed => Self::SamplingSeed,
+            ValueSource::SamplingTopK => Self::SamplingTopK,
+            ValueSource::MaxNewTokens => Self::MaxNewTokens,
+            ValueSource::EosCount => Self::EosCount,
+            ValueSource::GrammarEnabled => Self::GrammarEnabled,
+            ValueSource::CopyTokenCount => Self::CopyTokenCount,
+            ValueSource::CopyGeneration => Self::CopyGeneration,
+            ValueSource::CopyGrammarCount => Self::CopyGrammarCount,
+            ValueSource::CopyConsumedTokens => Self::CopyConsumedTokens,
+            _ => return None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn eval(
+        self,
+        config: &ModelConfig,
+        scheduler: &RequestScheduler,
+        lane: &crate::scheduler::ScheduledLane,
+        row: usize,
+        slot: usize,
+        admission: &Admission,
+        live: &crate::scheduler::LiveRequest,
+        lookahead: &[(usize, usize)],
+        samples: &[i32],
+    ) -> Result<i64> {
+        Ok(match self {
+            Self::Constant => 0,
+            Self::RequestSlot => slot as i64,
+            Self::RequestGeneration => lane.request.generation as i64,
+            Self::QueryLength | Self::SpeculativePrefixLimit => lane.tokens as i64,
+            Self::PromptLookaheadLength => lookahead[row].1 as i64,
+            Self::SampleEnabled => samples[row] as i64,
+            Self::PendingToken => *live
+                .tokens()
+                .get(live.consumed_tokens as usize)
+                .ok_or("decode has no completed pending token")? as i64,
+            Self::LiveStateRow => live.state_slot.0 as i64,
+            Self::PrefixStateRow => scheduler
+                .snapshot_slot(
+                    live.prefix_snapshot()
+                        .ok_or("restore has no prefix state")?,
+                )
+                .0 as i64,
+            Self::SnapshotStateRow => scheduler.snapshot_slot(live.snapshot_destination()).0 as i64,
+            Self::ConsumedTokens => live.consumed_tokens as i64,
+            Self::SnapshotConsumedTokens => live.snapshot_consumed() as i64,
+            Self::SamplingSeed => admission.sampling.seed as i64,
+            Self::SamplingTopK => admission.sampling.top_k as i64,
+            Self::MaxNewTokens => admission.max_new_tokens as i64,
+            Self::EosCount => {
+                if admission.ignore_eos {
+                    0
+                } else {
+                    config.eos_token_ids.len() as i64
+                }
+            }
+            Self::GrammarEnabled => i64::from(admission.grammar.is_enabled()),
+            Self::CopyTokenCount | Self::CopyGeneration | Self::CopyGrammarCount => 0,
+            Self::CopyConsumedTokens => -1,
+        })
+    }
 }
 
 fn write_floats(
@@ -2816,78 +2872,297 @@ mod unconstrained_mask_cache_tests {
         };
         use crate::scheduler::RequestHandle;
 
-        let mut config = crate::frontend::test_support::model_config(testing::metadata());
-        config.limits.max_active = 64;
-        config.contract.frontend.image_layout = Some(ImageLayoutKind::Deepseek);
-        config.contract.vision.patch_capacities = vec![576, 2304, 9216];
-        config.contract.vision.patches_per_feature = 9;
-        config.contract.vision.features_per_request = 4096;
-
         let handle = RequestHandle {
             slot: 2,
             generation: 5,
         };
-        let tensor_names = [
-            ("vision_pixel_values", "buf_pixels", 9216 * 588 * 4),
-            ("vision_position_ids", "buf_pos", 9216 * 2 * 8),
-            ("vision_merge_indices", "buf_merge", 9216 * 4),
-            ("vision_cu_seqlens", "buf_cu", 2 * 4),
-            ("vision_num_patches", "buf_np", 4),
-            ("vision_num_features", "buf_nf", 4),
-            ("vision_feature_offset", "buf_off", 4),
+        let all_layouts = [
+            ImageLayoutKind::Deepseek,
+            ImageLayoutKind::DeepseekRowMajor,
+            ImageLayoutKind::Qwen,
+            ImageLayoutKind::Glm,
+            ImageLayoutKind::Moonvit,
+            ImageLayoutKind::Radio,
+            ImageLayoutKind::Step,
+            ImageLayoutKind::Mimo,
+            ImageLayoutKind::Bracketed,
+            ImageLayoutKind::ClassToken,
         ];
 
-        for &(h, w) in &[(1usize, 1usize), (4, 5), (7, 8), (18, 24)] {
-            let patches = h.div_ceil(3) * w.div_ceil(3) * 9;
-            let processed = ProcessedImages {
-                geometry: vec![ImageGeometry {
-                    height: h * 14,
-                    width: w * 14,
-                    grid_thw: [1, h as i64, w as i64],
-                    patches,
-                    tokens: patches / 9,
-                }],
-                pixel_values: (0..patches * 588)
-                    .map(|i| ((i % 251) as f32) * 0.01 - 1.0)
-                    .collect(),
-                position_ids: (0..patches)
-                    .map(|i| [(i / w) as i64, (i % w) as i64])
-                    .collect(),
-                interpolation_indices: Vec::new(),
-                interpolation_weights: Vec::new(),
-                cu_seqlens: vec![0, (h * w) as i32],
+        for layout in all_layouts {
+            let mut config = crate::frontend::test_support::model_config(testing::metadata());
+            config.limits.max_active = 64;
+            config.contract.frontend.image_layout = Some(layout);
+
+            // Build representative fixture(s) for every ImageLayoutKind variant via an
+            // exhaustive match so adding a new layout variant requires covering it here.
+            let cases: Vec<(&str, usize, usize, ProcessedImages)> = match layout {
+                ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor => {
+                    config.contract.vision.patch_capacities = vec![576, 2304, 9216];
+                    config.contract.vision.patches_per_feature = 9;
+                    config.contract.vision.features_per_request = 4096;
+                    [(1usize, 1usize), (4, 5), (7, 8), (18, 24)]
+                        .into_iter()
+                        .map(|(h, w)| {
+                            let patches = h.div_ceil(3) * w.div_ceil(3) * 9;
+                            let processed = ProcessedImages {
+                                geometry: vec![ImageGeometry {
+                                    height: h * 14,
+                                    width: w * 14,
+                                    grid_thw: [1, h as i64, w as i64],
+                                    patches,
+                                    tokens: patches / 9,
+                                }],
+                                pixel_values: (0..patches * 588)
+                                    .map(|i| ((i % 251) as f32) * 0.01 - 1.0)
+                                    .collect(),
+                                position_ids: (0..patches)
+                                    .map(|i| [(i / w) as i64, (i % w) as i64])
+                                    .collect(),
+                                interpolation_indices: Vec::new(),
+                                interpolation_weights: Vec::new(),
+                                cu_seqlens: vec![0, (h * w) as i32],
+                            };
+                            ("deepseek", patches, 11, processed)
+                        })
+                        .collect()
+                }
+                ImageLayoutKind::Qwen => {
+                    config.contract.vision.patch_capacities = vec![256, 1024];
+                    config.contract.vision.patches_per_feature = 4;
+                    config.contract.vision.features_per_request = 1024;
+                    let patches = 16usize;
+                    vec![(
+                        "qwen",
+                        patches,
+                        7,
+                        ProcessedImages {
+                            geometry: vec![ImageGeometry {
+                                height: 56,
+                                width: 56,
+                                grid_thw: [1, 4, 4],
+                                patches,
+                                tokens: 4,
+                            }],
+                            pixel_values: (0..patches * 1536)
+                                .map(|i| ((i % 199) as f32) * 0.01)
+                                .collect(),
+                            position_ids: (0..patches).map(|i| [(i / 4) as i64, (i % 4) as i64]).collect(),
+                            interpolation_indices: (0..patches).map(|i| [i as i64, 1, 2, 3]).collect(),
+                            interpolation_weights: (0..patches).map(|_| [0.25, 0.25, 0.25, 0.25]).collect(),
+                            cu_seqlens: vec![0, patches as i32],
+                        },
+                    )]
+                }
+                ImageLayoutKind::Glm => {
+                    config.contract.vision.patch_capacities = vec![256, 1024];
+                    config.contract.vision.patches_per_feature = 4;
+                    config.contract.vision.features_per_request = 1024;
+                    let patches = 16usize;
+                    vec![(
+                        "glm",
+                        patches,
+                        5,
+                        ProcessedImages {
+                            geometry: vec![ImageGeometry {
+                                height: 56,
+                                width: 56,
+                                grid_thw: [1, 4, 4],
+                                patches,
+                                tokens: 4,
+                            }],
+                            pixel_values: (0..patches * 1176)
+                                .map(|i| ((i % 173) as f32) * 0.02 - 0.5)
+                                .collect(),
+                            position_ids: (0..patches).map(|i| [(i / 4) as i64, (i % 4) as i64]).collect(),
+                            interpolation_indices: Vec::new(),
+                            interpolation_weights: Vec::new(),
+                            cu_seqlens: vec![0, patches as i32],
+                        },
+                    )]
+                }
+                ImageLayoutKind::Moonvit | ImageLayoutKind::Radio => {
+                    let pixel_width = if layout == ImageLayoutKind::Radio { 768 } else { 588 };
+                    config.contract.vision.patch_capacities = vec![256, 1024];
+                    config.contract.vision.patches_per_feature = 4;
+                    config.contract.vision.features_per_request = 1024;
+                    let (h, w) = (4usize, 6usize);
+                    let patches = h * w;
+                    vec![(
+                        "spatial_merge",
+                        patches,
+                        9,
+                        ProcessedImages {
+                            geometry: vec![ImageGeometry {
+                                height: h * 14,
+                                width: w * 14,
+                                grid_thw: [1, h as i64, w as i64],
+                                patches,
+                                tokens: patches / 4,
+                            }],
+                            pixel_values: (0..patches * pixel_width)
+                                .map(|i| ((i % 131) as f32) * 0.01)
+                                .collect(),
+                            position_ids: (0..patches).map(|i| [(i / w) as i64, (i % w) as i64]).collect(),
+                            interpolation_indices: (0..patches).map(|i| [i as i64, 0, 1, 2]).collect(),
+                            interpolation_weights: (0..patches).map(|_| [0.4, 0.3, 0.2, 0.1]).collect(),
+                            cu_seqlens: vec![0, patches as i32],
+                        },
+                    )]
+                }
+                ImageLayoutKind::Step => {
+                    config.contract.vision.patch_capacities = vec![4096, 8192];
+                    config.contract.vision.patches_per_feature = 16;
+                    config.contract.vision.features_per_request = 1024;
+                    // 1x2 local crops = 2 local views -> 2 * 1296 + 2704 = 5296 patches
+                    let patches = 2 * 1296 + 2704;
+                    vec![(
+                        "step",
+                        patches,
+                        3,
+                        ProcessedImages {
+                            geometry: vec![ImageGeometry {
+                                height: 728,
+                                width: 1456,
+                                grid_thw: [1, 1, 2],
+                                patches,
+                                tokens: patches / 16,
+                            }],
+                            pixel_values: (0..patches * 588)
+                                .map(|i| ((i % 97) as f32) * 0.01)
+                                .collect(),
+                            position_ids: (0..patches).map(|i| [0, i as i64]).collect(),
+                            interpolation_indices: (0..patches).map(|i| [i as i64, 1, 2, 3]).collect(),
+                            interpolation_weights: (0..patches).map(|_| [0.25, 0.25, 0.25, 0.25]).collect(),
+                            cu_seqlens: vec![0, 2704, 4000, 5296],
+                        },
+                    )]
+                }
+                ImageLayoutKind::Mimo => {
+                    config.contract.vision.patch_capacities = vec![256, 1024];
+                    config.contract.vision.patches_per_feature = 4;
+                    config.contract.vision.features_per_request = 1024;
+                    let (h, w) = (4usize, 6usize);
+                    let patches = h * w;
+                    vec![(
+                        "mimo",
+                        patches,
+                        4,
+                        ProcessedImages {
+                            geometry: vec![ImageGeometry {
+                                height: h * 16,
+                                width: w * 16,
+                                grid_thw: [1, h as i64, w as i64],
+                                patches,
+                                tokens: patches / 4,
+                            }],
+                            pixel_values: (0..patches * 1536)
+                                .map(|i| ((i % 151) as f32) * 0.01)
+                                .collect(),
+                            position_ids: (0..patches).map(|i| [(i / w) as i64, (i % w) as i64]).collect(),
+                            interpolation_indices: Vec::new(),
+                            interpolation_weights: Vec::new(),
+                            cu_seqlens: vec![0, patches as i32],
+                        },
+                    )]
+                }
+                ImageLayoutKind::Bracketed => {
+                    config.contract.vision.patch_capacities = vec![256, 1024];
+                    config.contract.vision.patches_per_feature = 4;
+                    config.contract.vision.features_per_request = 1024;
+                    let (h, w) = (4usize, 4usize);
+                    let patches = h * w;
+                    vec![(
+                        "bracketed",
+                        patches,
+                        6,
+                        ProcessedImages {
+                            geometry: vec![ImageGeometry {
+                                height: h * 14,
+                                width: w * 14,
+                                grid_thw: [1, h as i64, w as i64],
+                                patches,
+                                tokens: patches / 4,
+                            }],
+                            pixel_values: (0..patches * 1176)
+                                .map(|i| ((i % 163) as f32) * 0.01)
+                                .collect(),
+                            position_ids: (0..patches).map(|i| [(i / w) as i64, (i % w) as i64]).collect(),
+                            interpolation_indices: Vec::new(),
+                            interpolation_weights: Vec::new(),
+                            cu_seqlens: vec![0, patches as i32],
+                        },
+                    )]
+                }
+                ImageLayoutKind::ClassToken => {
+                    config.contract.vision.patch_capacities = vec![256, 1024];
+                    config.contract.vision.patches_per_feature = 4;
+                    config.contract.vision.features_per_request = 1024;
+                    let (h, w) = (4usize, 4usize);
+                    let patches = h * w;
+                    vec![(
+                        "class_token",
+                        patches,
+                        8,
+                        ProcessedImages {
+                            geometry: vec![ImageGeometry {
+                                height: h * 20,
+                                width: w * 20,
+                                grid_thw: [1, h as i64, w as i64],
+                                patches,
+                                tokens: patches / 4,
+                            }],
+                            pixel_values: (0..patches * 1200)
+                                .map(|i| ((i % 137) as f32) * 0.01)
+                                .collect(),
+                            position_ids: (0..patches).map(|i| [(i / w) as i64, (i % w) as i64]).collect(),
+                            interpolation_indices: (0..patches).map(|i| [i as i64, 1, 2, 3]).collect(),
+                            interpolation_weights: (0..patches).map(|_| [0.1, 0.2, 0.3, 0.4]).collect(),
+                            cu_seqlens: vec![0, patches as i32],
+                        },
+                    )]
+                }
             };
 
-            // Two-stage reference (prepare -> UploadBatch -> copy into target UploadBatch).
-            let legacy_tensors = img_packing::prepare(&config, handle, &processed, 0, 11).unwrap();
-            let mut expected = UploadBatch::default();
-            for &(tname, bname, max_bytes) in &tensor_names {
-                let uploads = legacy_tensors.uploads();
-                let t = uploads.iter().find(|u| u.buffer == tname).unwrap();
-                assert!(t.offset + t.bytes.len() <= max_bytes);
-                expected.put_bytes(bname, t.offset, t.bytes);
-            }
+            for (label, patches, feature_offset, processed) in cases {
+                let legacy_tensors =
+                    img_packing::prepare(&config, handle, &processed, 0, feature_offset).unwrap();
+                let validated =
+                    img_packing::validate(&config, handle, &processed, 0, feature_offset).unwrap();
 
-            // Direct single-stage write into staging.
-            let validated = img_packing::validate(&config, handle, &processed, 0, 11).unwrap();
-            let mut actual = UploadBatch::default();
-            for &(tname, bname, max_bytes) in &tensor_names {
-                validated
-                    .write_tensor(tname, bname, max_bytes, &mut actual)
-                    .unwrap();
-            }
+                let mut expected = UploadBatch::default();
+                let mut actual = UploadBatch::default();
+                let mut checked_tensors = 0usize;
+                for upload in legacy_tensors.uploads() {
+                    let (dtype, min_elems) =
+                        img_packing::tensor_layout(layout, upload.buffer, patches).unwrap();
+                    let max_bytes = min_elems * dtype.size();
+                    let target_buf = format!("buf_{}", upload.buffer);
+                    assert!(
+                        upload.offset + upload.bytes.len() <= max_bytes,
+                        "{layout:?}/{label}/{} exceeds tensor_layout bytes",
+                        upload.buffer
+                    );
+                    expected.put_bytes(&target_buf, upload.offset, upload.bytes);
+                    validated
+                        .write_tensor(upload.buffer, &target_buf, max_bytes, &mut actual)
+                        .unwrap();
+                    checked_tensors += 1;
+                }
+                assert!(checked_tensors >= 5, "expected multiple vision tensors for {layout:?}");
 
-            let exp_vec: Vec<_> = expected
-                .uploads()
-                .into_iter()
-                .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
-                .collect();
-            let act_vec: Vec<_> = actual
-                .uploads()
-                .into_iter()
-                .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
-                .collect();
-            assert_eq!(act_vec, exp_vec, "mismatch for {h}x{w}");
+                let exp_vec: Vec<_> = expected
+                    .uploads()
+                    .into_iter()
+                    .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+                    .collect();
+                let act_vec: Vec<_> = actual
+                    .uploads()
+                    .into_iter()
+                    .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+                    .collect();
+                assert_eq!(act_vec, exp_vec, "mismatch for {layout:?}/{label}");
+            }
         }
     }
 
