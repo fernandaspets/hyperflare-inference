@@ -110,10 +110,17 @@ fn push_f32_json(out: &mut String, value: f32) {
         buf: [0u8; 32],
         len: 0,
     };
-    if serde_json::to_writer(&mut sb, &d).is_ok()
+    let wrote = serde_json::to_writer(&mut sb, &d);
+    debug_assert!(
+        wrote.is_ok() && sb.len <= sb.buf.len(),
+        "32-byte stack buffer failed to format finite f64 {d:?}"
+    );
+    if wrote.is_ok()
         && let Ok(s) = std::str::from_utf8(&sb.buf[..sb.len])
     {
         out.push_str(s);
+    } else if let Ok(s) = serde_json::to_string(&d) {
+        out.push_str(&s);
     } else {
         out.push_str("null");
     }
