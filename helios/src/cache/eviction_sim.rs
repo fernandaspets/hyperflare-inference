@@ -291,6 +291,17 @@ pub(crate) struct OverlayEviction<'a> {
 /// Requires `base.pending_retirement().is_empty() && base.completed() == completed` and
 /// immediate-only evictions (`last_use.max(ready_after) <= completed`).
 #[derive(Clone)]
+/// Lightweight copy-on-write simulation overlay over a [`PrefixCheckpointCache`].
+///
+/// # Single-threaded precondition & catalog cursor amortization
+///
+/// `EvictionOverlay` stores interior-mutable `Cell` scan cursors (`cursor_*` and `base_*_after`)
+/// so read-only `select_victim` and `for_each_evictable_snapshot` queries advance past leading
+/// permanently evicted/patched entries without requiring `&mut self`. As a result,
+/// `EvictionOverlay` is `!Sync` and must be queried from a single thread. Catalog cursor progress
+/// amortizes across repeated queries against the same `EvictableCatalog` (`catalog_id`);
+/// alternating between distinct catalogs on one overlay remains safe and exact because
+/// `sync_catalog_cursors` resets all catalog cursors whenever `catalog_id` changes.
 pub(crate) struct EvictionOverlay<'a> {
     base: &'a PrefixCheckpointCache,
     evicted: FastU64Set<CheckpointId>,
@@ -930,14 +941,7 @@ impl<'a> EvictionOverlay<'a> {
         if let Some(ref patch) = removed_patch
             && patch.dirty_idx != NO_DIRTY_IDX
         {
-            let pos = patch.dirty_idx as usize;
-            let swapped = self.dirty_candidates.swap_remove(pos);
-            debug_assert_eq!(swapped, id);
-            if let Some(&moved_id) = self.dirty_candidates.get(pos)
-                && let Some(moved_patch) = self.patches.get_mut(&moved_id)
-            {
-                moved_patch.dirty_idx = pos as u32;
-            }
+            self.remove_dirty_candidate(id, patch.dirty_idx);
         }
         self.ready_checkpoints -= 1;
 
@@ -1048,6 +1052,38 @@ impl<'a> EvictionOverlay<'a> {
             snapshot: base_node.snapshot,
             freed_page_slices: Vec::new(),
         })
+    }
+
+    /// Remove `id` from the intrusive `dirty_candidates` list in O(1) using `dirty_idx`.
+    /// If `dirty_idx` ever drifts out of sync in a release build, rebuilds `dirty_candidates`
+    /// from `self.patches` rather than swap-removing an unrelated live candidate.
+    fn remove_dirty_candidate(&mut self, id: CheckpointId, dirty_idx: u32) {
+        let pos = dirty_idx as usize;
+        if self.dirty_candidates.get(pos).copied() == Some(id) {
+            let swapped = self.dirty_candidates.swap_remove(pos);
+            debug_assert_eq!(swapped, id);
+            if let Some(&moved_id) = self.dirty_candidates.get(pos)
+                && let Some(moved_patch) = self.patches.get_mut(&moved_id)
+            {
+                moved_patch.dirty_idx = pos as u32;
+            }
+        } else {
+            debug_assert!(
+                false,
+                "dirty_idx {dirty_idx} out of sync for {id:?} (len={})",
+                self.dirty_candidates.len()
+            );
+            self.rebuild_dirty_candidates();
+        }
+    }
+
+    fn rebuild_dirty_candidates(&mut self) {
+        self.dirty_candidates.clear();
+        for (&patch_id, patch) in &mut self.patches {
+            let idx = self.dirty_candidates.len() as u32;
+            patch.dirty_idx = idx;
+            self.dirty_candidates.push(patch_id);
+        }
     }
 
     fn demote_expired_reused(&mut self, page_horizon: u64, node_horizon: u64) {
@@ -2034,7 +2070,13 @@ mod tests {
                     "seed={seed} step={step} mode={mode:?} use_cat={use_cat} below={below:?} budget={budget:?}"
                 );
 
-                // Verify dirty_candidates contains zero evicted zombies and matches patches.
+                // Verify exact bijection between `dirty_candidates` and `patches` (zero zombies,
+                // zero silently dropped patches, and every intrusive `dirty_idx` matches `pos`).
+                assert_eq!(
+                    opt_ov.dirty_candidates.len(),
+                    opt_ov.patches.len(),
+                    "seed={seed} step={step}: dirty_candidates / patches bijection broken"
+                );
                 for (pos, &did) in opt_ov.dirty_candidates.iter().enumerate() {
                     assert!(!opt_ov.evicted.contains(&did));
                     assert_eq!(opt_ov.patches[&did].dirty_idx, pos as u32);
@@ -2124,6 +2166,107 @@ mod tests {
             leg_ov.select_victim(Some(&leg_cat), None, None, PageReleaseMode::None, |_| false),
             None
         );
+    }
+
+    #[test]
+    fn lazy_page_pressure_monotonic_cursors_and_dirty_rebuild_invariants_hold() {
+        let (cache, _ids) = build_branched_cache(32, 3, 2, 0xCAFE_1234);
+        let catalog = EvictableCatalog::build(&cache);
+
+        // 1. Lazy OnceLock: building the catalog must NOT eagerly materialize `by_page_pressure_key`.
+        assert!(
+            catalog.by_page_pressure_key.get().is_none(),
+            "by_page_pressure_key must stay uninitialized until PagePressure is requested"
+        );
+        let mut ov = EvictionOverlay::new(&cache);
+        let first_v = ov
+            .select_victim(Some(&catalog), None, None, PageReleaseMode::None, |_| false)
+            .expect("initial victim");
+        assert!(
+            catalog.by_page_pressure_key.get().is_none(),
+            "PageReleaseMode::None must not trigger lazy by_page_pressure_key initialization"
+        );
+
+        // Requesting AllSnapshots materializes the lazy OnceLock exactly once.
+        let pressure_v = ov
+            .select_victim(
+                Some(&catalog),
+                None,
+                None,
+                PageReleaseMode::AllSnapshots,
+                |_| false,
+            )
+            .expect("pressure victim");
+        assert!(
+            catalog.by_page_pressure_key.get().is_some(),
+            "PageReleaseMode::AllSnapshots must populate by_page_pressure_key"
+        );
+        assert_eq!(
+            catalog.page_pressure_order().len(),
+            catalog.entries.len(),
+            "page_pressure_order must index every catalog entry"
+        );
+
+        // 2. Monotonic cursor advancement across sequential evictions (no O(N) full-table rescan).
+        let _ = ov.evict_immediate(first_v.0);
+        let _ = ov.evict_immediate(pressure_v.0);
+        let mut prev_ev_cursor = ov.cursor_eviction.get();
+        let mut prev_pr_cursor = ov.cursor_pressure.get();
+        for _ in 0..32 {
+            let Some((vid, _)) =
+                ov.select_victim(Some(&catalog), None, None, PageReleaseMode::None, |_| false)
+            else {
+                break;
+            };
+            let _ = ov.evict_immediate(vid);
+            let cur_ev = ov.cursor_eviction.get();
+            assert!(
+                cur_ev >= prev_ev_cursor,
+                "cursor_eviction regressed: {prev_ev_cursor} -> {cur_ev}"
+            );
+            prev_ev_cursor = cur_ev;
+
+            let _ = ov.select_victim(
+                Some(&catalog),
+                None,
+                None,
+                PageReleaseMode::AllSnapshots,
+                |_| false,
+            );
+            let cur_pr = ov.cursor_pressure.get();
+            assert!(
+                cur_pr >= prev_pr_cursor,
+                "cursor_pressure regressed: {prev_pr_cursor} -> {cur_pr}"
+            );
+            prev_pr_cursor = cur_pr;
+        }
+        assert!(
+            prev_ev_cursor > 0 && prev_pr_cursor > 0,
+            "cursors must strictly advance past evicted leading entries: ev={prev_ev_cursor} pr={prev_pr_cursor}"
+        );
+
+        // Switching to a fresh catalog (new monotonic `catalog_id`) resets cursors cleanly.
+        let catalog2 = EvictableCatalog::build(&cache);
+        assert_ne!(catalog.catalog_id, catalog2.catalog_id);
+        let _ = ov.select_victim(Some(&catalog2), None, None, PageReleaseMode::None, |_| {
+            false
+        });
+        assert_eq!(ov.cursor_catalog_id.get(), catalog2.catalog_id);
+
+        // 3. `rebuild_dirty_candidates` restores an exact bijection from `self.patches`.
+        assert!(
+            !ov.patches.is_empty(),
+            "branched evictions must produce patched parent nodes"
+        );
+        ov.dirty_candidates.clear();
+        for patch in ov.patches.values_mut() {
+            patch.dirty_idx = NO_DIRTY_IDX;
+        }
+        ov.rebuild_dirty_candidates();
+        assert_eq!(ov.dirty_candidates.len(), ov.patches.len());
+        for (pos, &did) in ov.dirty_candidates.iter().enumerate() {
+            assert_eq!(ov.patches[&did].dirty_idx, pos as u32);
+        }
     }
 
     #[test]

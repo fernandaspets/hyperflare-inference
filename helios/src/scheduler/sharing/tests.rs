@@ -1000,12 +1000,18 @@ fn record_evictions_fork_heir_reoffer_matches_verbatim_publication_oracle() {
             forks.push(fork);
         }
 
-        // Drain initial publications, leaving one live branch leaf AND one absent/stale ID
-        // already queued in `publications` to verify both deduplication order and the
-        // `queued_publications` / `record_publication().retain()` invariant (#349 rev=8776 Notes 5 & 6).
+        // Drain initial publications, then pre-fill `2 * limits.snapshots` non-live stale IDs
+        // (including `999_999`) plus one live branch leaf so `record_publication`'s `retain`
+        // threshold (`publications.len() >= 2 * limits.snapshots`) actually triggers during
+        // `record_evictions` and exercises the `queued_publications` / `retain` invariant.
         let _ = s.take_publications();
+        let retain_threshold = 2 * s.limits.snapshots as usize;
+        for raw in 0..retain_threshold.saturating_sub(1) {
+            s.publications.push(CheckpointId::new(900_000 + raw as u64));
+        }
         s.publications.push(CheckpointId::new(999_999));
         s.publications.push(roots[0].1);
+        assert!(s.publications.len() >= retain_threshold);
 
         let mut retired = Vec::new();
         for (idx, &(root, _, _)) in roots.iter().enumerate() {
@@ -1061,9 +1067,10 @@ fn record_evictions_fork_heir_reoffer_matches_verbatim_publication_oracle() {
                 if oracle_s.cache.checkpoint(survivor).is_ok() {
                     let entry = oracle_s.compacted_ancestors.entry(survivor).or_default();
                     entry.extend(inherited);
+                    entry.sort_unstable_by(|a, b| b.consumed_tokens.cmp(&a.consumed_tokens));
+                    entry.dedup();
                     if entry.len() > MAX_COMPACTED_ANCESTORS_PER_NODE {
-                        let drop = entry.len() - MAX_COMPACTED_ANCESTORS_PER_NODE;
-                        entry.drain(..drop);
+                        entry.truncate(MAX_COMPACTED_ANCESTORS_PER_NODE);
                         if oracle_s.track_evictions {
                             oracle_s.evictions_lost = true;
                         }
@@ -1118,6 +1125,14 @@ fn record_evictions_fork_heir_reoffer_matches_verbatim_publication_oracle() {
         }
     }
 
+    assert!(
+        !fast_s.publications.contains(&CheckpointId::new(999_999)),
+        "record_publication retain must drop stale IDs once publications >= 2 * limits.snapshots"
+    );
+    assert!(
+        fast_s.publications.contains(&roots[0].1),
+        "live pre-queued leaf must survive record_publication retain"
+    );
     assert_eq!(
         fast_s.publications, oracle_s.publications,
         "fast fork-heir reoffer queue must match verbatim publication() oracle in exact order"
@@ -1159,6 +1174,8 @@ fn fast_checkpoint_hasher_is_process_seeded_and_consistent() {
     let b1 = FastCheckpointBuildHasher::default();
     let b2 = FastCheckpointBuildHasher::default();
     assert_eq!(b1.seed, b2.seed, "process seed must be stable across maps");
+    // Unconditional non-zero check against a hardcoded-0 seed (`RandomState` produces 0 with P=2^-64).
+    assert_ne!(b1.seed, 0, "process seed must come from RandomState, not 0");
 
     let mut set = FastCheckpointSet::default();
     for raw in 1u64..=128 {
@@ -1167,15 +1184,43 @@ fn fast_checkpoint_hasher_is_process_seeded_and_consistent() {
     for raw in 1u64..=128 {
         assert!(set.contains(&CheckpointId::new(raw)));
     }
-    let h_a = b1.hash_one(CheckpointId::new(42));
-    let h_b = b2.hash_one(CheckpointId::new(42));
-    assert_eq!(h_a, h_b);
-    let mut h_unseeded = FastCheckpointHasher::new(0);
-    CheckpointId::new(42).hash(&mut h_unseeded);
-    // Verify seeding mixes into the hash value (astronomically unlikely to collide with seed 0).
-    if b1.seed != 0 {
-        assert_ne!(h_a, h_unseeded.finish());
+
+    let hash_with_seed = |seed: u64, key: u64| {
+        let mut h = FastCheckpointHasher::new(seed);
+        CheckpointId::new(key).hash(&mut h);
+        h.finish()
+    };
+
+    // Stability across BuildHasher instances and unconditional divergence from fixed seeds.
+    let keys = [0u64, 1, 42, 1_024, u64::MAX];
+    for &k in &keys {
+        assert_eq!(
+            b1.hash_one(CheckpointId::new(k)),
+            b2.hash_one(CheckpointId::new(k))
+        );
     }
+    let process_digests: Vec<u64> = keys
+        .iter()
+        .map(|&k| b1.hash_one(CheckpointId::new(k)))
+        .collect();
+    let zero_digests: Vec<u64> = keys.iter().map(|&k| hash_with_seed(0, k)).collect();
+    let one_digests: Vec<u64> = keys.iter().map(|&k| hash_with_seed(1, k)).collect();
+    let golden_digests: Vec<u64> = keys
+        .iter()
+        .map(|&k| hash_with_seed(0x9e37_79b9_7f4a_7c15, k))
+        .collect();
+    assert_ne!(
+        process_digests, zero_digests,
+        "process-seeded hasher must not equal unseeded (seed=0) digests"
+    );
+    assert_ne!(
+        zero_digests, one_digests,
+        "distinct seeds must produce distinct digest vectors"
+    );
+    assert_ne!(
+        one_digests, golden_digests,
+        "distinct seeds must produce distinct digest vectors"
+    );
 }
 
 #[test]
