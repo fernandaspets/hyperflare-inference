@@ -125,7 +125,10 @@ impl OpIdIndex {
 
     #[inline]
     fn update(&mut self, key: OpId, val: u32) {
-        debug_assert!(key != 0 && !self.buckets.is_empty());
+        assert!(
+            key != 0 && !self.buckets.is_empty(),
+            "OpIdIndex::update requires non-zero key and initialized table (key={key})"
+        );
         let mask = self.buckets.len() - 1;
         let mut idx = self.slot_for(key, mask);
         loop {
@@ -134,10 +137,7 @@ impl OpIdIndex {
                 self.buckets[idx].1 = val;
                 return;
             }
-            debug_assert_ne!(k, 0, "OpIdIndex::update called for missing key {key}");
-            if k == 0 {
-                return;
-            }
+            assert_ne!(k, 0, "OpIdIndex::update called for missing key {key}");
             idx = (idx + 1) & mask;
         }
     }
@@ -3239,6 +3239,90 @@ mod tests {
         }
     }
 
+    /// Full index-bijection and intrusive-list invariant check used by tests after every oracle step.
+    fn assert_index_invariants(cand: &TransferScheduler) {
+        assert_eq!(cand.io_by_id.len, cand.inflight_io_len);
+        assert_eq!(
+            cand.io_slots.len(),
+            cand.inflight_io_len + cand.io_free_slots.len()
+        );
+        let mut live_io = 0usize;
+        let mut unflushed_count = 0usize;
+        for (slot_idx, slot) in cand.io_slots.iter().enumerate() {
+            if let Some(entry) = slot {
+                live_io += 1;
+                assert_eq!(
+                    cand.io_by_id.get(entry.op.op_id),
+                    Some(slot_idx as u32),
+                    "io_by_id missing or stale for op_id {}",
+                    entry.op.op_id
+                );
+                if entry.op.flushed {
+                    assert_eq!(entry.prev_unflushed, NONE_SLOT);
+                    assert_eq!(entry.next_unflushed, NONE_SLOT);
+                } else {
+                    unflushed_count += 1;
+                }
+            }
+        }
+        assert_eq!(live_io, cand.inflight_io_len);
+        assert_eq!(unflushed_count, cand.unflushed_io);
+        for &(k, v) in &cand.io_by_id.buckets {
+            if k != 0 {
+                let entry = cand.io_slots[v as usize]
+                    .as_ref()
+                    .expect("io_by_id points to empty io_slots slot");
+                assert_eq!(entry.op.op_id, k);
+            }
+        }
+        let mut cur = cand.unflushed_head;
+        let mut prev = NONE_SLOT;
+        let mut walked = 0usize;
+        while cur != NONE_SLOT {
+            walked += 1;
+            assert!(walked <= cand.unflushed_io, "cycle in unflushed IO list");
+            let entry = cand.io_slots[cur as usize]
+                .as_ref()
+                .expect("unflushed list points to empty slot");
+            assert!(!entry.op.flushed);
+            assert_eq!(entry.prev_unflushed, prev);
+            prev = cur;
+            cur = entry.next_unflushed;
+        }
+        assert_eq!(walked, cand.unflushed_io);
+        assert_eq!(prev, cand.unflushed_tail);
+
+        assert_eq!(cand.dma_by_id.len, cand.inflight_dma.len());
+        for (idx, op) in cand.inflight_dma.iter().enumerate() {
+            assert_eq!(
+                cand.dma_by_id.get(op.op_id),
+                Some(idx as u32),
+                "dma_by_id missing or stale for op_id {}",
+                op.op_id
+            );
+        }
+        for &(k, v) in &cand.dma_by_id.buckets {
+            if k != 0 {
+                assert_eq!(cand.inflight_dma[v as usize].op_id, k);
+            }
+        }
+
+        assert_eq!(cand.d2h_by_id.len, cand.inflight_d2h.len());
+        for (idx, op) in cand.inflight_d2h.iter().enumerate() {
+            assert_eq!(
+                cand.d2h_by_id.get(op.op_id),
+                Some(idx as u32),
+                "d2h_by_id missing or stale for op_id {}",
+                op.op_id
+            );
+        }
+        for &(k, v) in &cand.d2h_by_id.buckets {
+            if k != 0 {
+                assert_eq!(cand.inflight_d2h[v as usize].op_id, k);
+            }
+        }
+    }
+
     fn assert_sched_parity(
         cand: &TransferScheduler,
         oracle: &ReferenceTransferScheduler,
@@ -3246,6 +3330,7 @@ mod tests {
         tracked_dma: &[OpId],
         tracked_d2h: &[OpId],
     ) {
+        assert_index_invariants(cand);
         assert_eq!(cand.state(), oracle.state);
         assert_eq!(cand.active_epoch(), oracle.active_epoch);
         assert_eq!(cand.inflight_io_count(), oracle.inflight_io.len());
@@ -3286,19 +3371,33 @@ mod tests {
         assert_eq!(cand.rejected_cmds, oracle.rejected_cmds);
         assert_eq!(cand.free_bounce_slots, oracle.free_bounce_slots);
 
-        // Verify per-op predicates on sample tracked IDs plus sentinel 0 / unknown IDs.
-        assert!(!cand.is_io_flushed(0));
-        assert!(!cand.is_dma_faulted(0));
-        assert!(!cand.is_d2h_faulted(0));
-        for &id in tracked_io.iter().take(4) {
+        // Verify per-op predicates across every tracked ID plus sentinel 0 and unknown IDs.
+        const UNKNOWN_OP_ID: OpId = 0xfeed_face_dead_beef;
+        for probe in [0, UNKNOWN_OP_ID, cand.next_op_id] {
+            assert_eq!(cand.is_io_flushed(probe), oracle.is_io_flushed(probe));
+            assert!(!cand.is_io_flushed(probe));
+            assert_eq!(cand.is_dma_faulted(probe), oracle.is_dma_faulted(probe));
+            assert!(!cand.is_dma_faulted(probe));
+            assert_eq!(cand.is_d2h_faulted(probe), oracle.is_d2h_faulted(probe));
+            assert!(!cand.is_d2h_faulted(probe));
+        }
+        for &id in tracked_io {
             assert_eq!(cand.is_io_flushed(id), oracle.is_io_flushed(id));
         }
-        for &id in tracked_dma.iter().take(4) {
+        for &id in tracked_dma {
             assert_eq!(cand.is_dma_faulted(id), oracle.is_dma_faulted(id));
         }
-        for &id in tracked_d2h.iter().take(4) {
+        for &id in tracked_d2h {
             assert_eq!(cand.is_d2h_faulted(id), oracle.is_d2h_faulted(id));
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "OpIdIndex::update called for missing key")]
+    fn op_id_index_update_panics_on_missing_key() {
+        let mut idx = OpIdIndex::default();
+        idx.insert(7, 1);
+        idx.update(99, 2);
     }
 
     #[test]
