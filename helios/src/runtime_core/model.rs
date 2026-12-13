@@ -839,6 +839,19 @@ impl NativeModel {
         Ok(())
     }
 
+    /// Returns the live unaccounted mapped Engram weight bytes across prepared delivery groups,
+    /// shrinking monotonically as background `mlock` commits pages out of Linux `MemAvailable`.
+    /// Falls back to `planned_pending` when `self.engram` has not yet been populated.
+    fn live_pending_engram_weight_bytes(&self, planned_pending: u64) -> u64 {
+        if self.engram.is_empty() {
+            planned_pending
+        } else {
+            crate::engram::pending_mapped_weight_bytes_from_shared(
+                self.engram.iter().map(|(shared, _)| shared.as_ref()),
+            )
+        }
+    }
+
     /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
     /// estimates larger catalogs. An optimistic check can rule out an upload. The final
     /// choice uses the measured budget after upload.
@@ -862,6 +875,7 @@ impl NativeModel {
         let ranges = batch_catalog_ranges(core, maximum);
         let catalog = BatchCatalog::take(core);
         let fits = |model: &mut Self, core: &mut Core, slots, additional_device_bytes| {
+            let live_pending = model.live_pending_engram_weight_bytes(pending_engram_weight_bytes);
             let result = unsafe {
                 model.size_caches(
                     std::slice::from_mut(core),
@@ -875,7 +889,7 @@ impl NativeModel {
                     options,
                     initial,
                     embedding_host_bytes,
-                    pending_engram_weight_bytes,
+                    live_pending,
                 )
             }?;
             match result {
@@ -1749,6 +1763,8 @@ impl NativeModel {
                         && slots > 1
                         && (model.cluster().is_some() || options.prefix_cache.pool.is_some())
                     {
+                        let live_pending =
+                            model.live_pending_engram_weight_bytes(pending_engram_weight_bytes);
                         let CacheSizing::CandidateFits(local) = model.size_caches(
                             cores,
                             &prepared,
@@ -1761,7 +1777,7 @@ impl NativeModel {
                             options,
                             &initial,
                             embedding_host_bytes,
-                            pending_engram_weight_bytes,
+                            live_pending,
                         )?
                         else {
                             unreachable!()
@@ -1771,6 +1787,8 @@ impl NativeModel {
                             None => local,
                         };
                     }
+                    let live_pending =
+                        model.live_pending_engram_weight_bytes(pending_engram_weight_bytes);
                     if commit
                         && let CacheSizing::Allocated(planned) = model.size_caches(
                             cores,
@@ -1782,7 +1800,7 @@ impl NativeModel {
                             options,
                             &initial,
                             embedding_host_bytes,
-                            pending_engram_weight_bytes,
+                            live_pending,
                         )?
                     {
                         break planned;

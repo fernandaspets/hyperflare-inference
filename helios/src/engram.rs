@@ -21,6 +21,8 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use reader::MappedPlane;
 pub(crate) use reader::{Plane, PlaneSegment, Planes, ResidentPlanes};
 #[cfg(feature = "server")]
 use std::fmt::Write;
@@ -673,6 +675,8 @@ pub(crate) struct Shared {
     ranks: usize,
     max_tokens: usize,
     stats: Arc<Stats>,
+    #[cfg(target_os = "linux")]
+    mapped_planes: Vec<Arc<reader::MappedPlane>>,
 }
 impl Shared {
     #[cfg(test)]
@@ -683,6 +687,24 @@ impl Shared {
             ranks,
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
+            #[cfg(target_os = "linux")]
+            mapped_planes: Vec::new(),
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn layout_fixture_with_mapped_planes(
+        index: Index,
+        ranks: usize,
+        mapped_planes: Vec<Arc<reader::MappedPlane>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            index: Arc::new(index),
+            layers: Vec::new(),
+            ranks,
+            max_tokens: 4096,
+            stats: Arc::new(Stats::default()),
+            mapped_planes,
         })
     }
 
@@ -802,6 +824,11 @@ impl Shared {
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
             return Err("invalid embedding delivery geometry".into());
         }
+        #[cfg(target_os = "linux")]
+        let mapped_planes: Vec<Arc<reader::MappedPlane>> = readers
+            .iter()
+            .filter_map(reader::Reader::mapped_plane)
+            .collect();
         let stream = Stream::open(context, device)?;
         #[cfg(target_os = "linux")]
         let pin_cpus = numa::resolve_device_target(crate::cuda::device_host_numa_id(device))
@@ -870,6 +897,8 @@ impl Shared {
             ranks,
             max_tokens,
             stats,
+            #[cfg(target_os = "linux")]
+            mapped_planes,
         }))
     }
 
@@ -943,6 +972,44 @@ impl Shared {
         }
         error.map_or(Ok(()), Err)
     }
+}
+
+/// Returns unique host-mapped Engram weight bytes that are not yet reflected as locked
+/// in Linux `MemAvailable`, deduplicating shared `MappedPlane` instances across ranks and
+/// delivery groups by pointer identity.
+#[cfg_attr(not(any(feature = "server", feature = "runtime-core", test)), allow(dead_code))]
+pub(crate) fn pending_mapped_weight_bytes_from_shared<'a>(
+    shared: impl IntoIterator<Item = &'a Shared>,
+) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut total = 0u64;
+        for group in shared {
+            for plane in &group.mapped_planes {
+                let ptr = Arc::as_ptr(plane) as usize;
+                if !seen.contains(&ptr) {
+                    seen.push(ptr);
+                    total = total.saturating_add(plane.pending_unaccounted_bytes());
+                }
+            }
+        }
+        total
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = shared;
+        0
+    }
+}
+
+/// Returns unique unaccounted host-mapped Engram weight bytes across rank `Binding`s,
+/// deduplicating shared planes so multi-rank DP-EP boots count each weight plane once.
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+pub(crate) fn pending_mapped_weight_bytes<'a>(
+    bindings: impl IntoIterator<Item = &'a Binding>,
+) -> u64 {
+    pending_mapped_weight_bytes_from_shared(bindings.into_iter().map(|b| b.shared.as_ref()))
 }
 
 #[derive(Clone)]
@@ -2225,5 +2292,53 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_mapped_weight_bytes_deduplicates_shared_planes_across_dp_ep_ranks_and_tracks_mlock() {
+        let gib = 1u64 << 30;
+        let table0 = Arc::new(MappedPlane::for_accounting_test(91 * gib, 0));
+        let table1 = Arc::new(MappedPlane::for_accounting_test(92 * gib, 0));
+        let index = Index { tables: Vec::new() };
+
+        // Four DP4-EP4 delivery groups sharing the same two mapped weight planes must count
+        // each unique plane once (`183 GiB`), never 4x (`732 GiB`).
+        let bindings: Vec<Binding> = (0..4)
+            .map(|rank| {
+                let shared = Shared::layout_fixture_with_mapped_planes(
+                    index.clone(),
+                    1,
+                    vec![Arc::clone(&table0), Arc::clone(&table1)],
+                );
+                Binding {
+                    shared,
+                    rank,
+                    events: Vec::new(),
+                }
+            })
+            .collect();
+        assert_eq!(pending_mapped_weight_bytes(&bindings), 183 * gib);
+
+        // Partial Phase-2 mlock progress reduces unaccounted bytes monotonically.
+        table0.set_mlocked_bytes_for_test(45 * gib);
+        table1.set_mlocked_bytes_for_test(45 * gib);
+        assert_eq!(pending_mapped_weight_bytes(&bindings), 93 * gib);
+
+        // Once all mapped pages are mlocked, Linux `MemAvailable` already reflects them,
+        // so pending unaccounted bytes reaches 0 (no double-subtraction).
+        table0.set_mlocked_bytes_for_test(91 * gib);
+        table1.set_mlocked_bytes_for_test(92 * gib + 4096);
+        assert_eq!(pending_mapped_weight_bytes(&bindings), 0);
+
+        // Distinct unshared planes still sum accurately; non-mapped fixtures contribute 0.
+        let distinct = Arc::new(MappedPlane::for_accounting_test(12 * gib, 2 * gib));
+        let s_distinct =
+            Shared::layout_fixture_with_mapped_planes(index.clone(), 1, vec![distinct]);
+        let s_plain = Shared::layout_fixture(index, 1);
+        assert_eq!(
+            pending_mapped_weight_bytes_from_shared([s_distinct.as_ref(), s_plain.as_ref()]),
+            10 * gib
+        );
     }
 }

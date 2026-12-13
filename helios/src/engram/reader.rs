@@ -184,7 +184,9 @@ pub(crate) struct MappedPlane {
     segments: Vec<MappedSegment>,
     row_bytes: usize,
     total_rows: usize,
+    total_nbytes: u64,
     mlock_reserved: u64,
+    mlocked_bytes: Arc<AtomicU64>,
     warm_stop: Arc<AtomicBool>,
     warm_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
@@ -291,11 +293,13 @@ impl MappedPlane {
             return Err("mapped embedding segment lengths do not match plane size".into());
         }
         let mlock_reserved = Self::try_reserve_mlock_bytes(total_map_bytes as u64);
+        let mlocked_bytes = Arc::new(AtomicU64::new(0));
         let warm_stop = Arc::new(AtomicBool::new(false));
         let warm_threads = Self::spawn_background_warm(
             &segments,
             total_map_bytes,
             mlock_reserved > 0,
+            &mlocked_bytes,
             &warm_stop,
             rehome_files,
             rehome_extents,
@@ -306,10 +310,40 @@ impl MappedPlane {
             segments,
             row_bytes: plane.row_bytes,
             total_rows: start_row,
+            total_nbytes: total_nbytes as u64,
             mlock_reserved,
+            mlocked_bytes,
             warm_stop,
             warm_threads: std::sync::Mutex::new(warm_threads),
         })
+    }
+
+    /// Bytes of this mapped weight plane that are not yet reflected as locked/unevictable
+    /// in Linux `MemAvailable` (either still warming in Phase 1/2 or remaining clean file-backed
+    /// page cache when `mlock` is unavailable/partial).
+    #[cfg_attr(not(any(feature = "server", feature = "runtime-core", test)), allow(dead_code))]
+    pub(super) fn pending_unaccounted_bytes(&self) -> u64 {
+        self.total_nbytes
+            .saturating_sub(self.mlocked_bytes.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_accounting_test(total_nbytes: u64, mlocked_bytes: u64) -> Self {
+        Self {
+            segments: Vec::new(),
+            row_bytes: 0,
+            total_rows: 0,
+            total_nbytes,
+            mlock_reserved: 0,
+            mlocked_bytes: Arc::new(AtomicU64::new(mlocked_bytes)),
+            warm_stop: Arc::new(AtomicBool::new(true)),
+            warm_threads: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mlocked_bytes_for_test(&self, bytes: u64) {
+        self.mlocked_bytes.store(bytes, Ordering::Release);
     }
 
     fn try_reserve_mlock_bytes(bytes: u64) -> u64 {
@@ -348,10 +382,12 @@ impl MappedPlane {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_background_warm(
         segments: &[MappedSegment],
         total_map_bytes: usize,
         try_mlock: bool,
+        mlocked_bytes: &Arc<AtomicU64>,
         stop: &Arc<AtomicBool>,
         rehome_files: Vec<Arc<File>>,
         rehome_extents: Vec<(usize, u64, u64)>,
@@ -387,6 +423,7 @@ impl MappedPlane {
         );
         let mut handles = Vec::with_capacity(1);
         let stop_coord = Arc::clone(stop);
+        let mlocked_coord = Arc::clone(mlocked_bytes);
         let ranges_coord = Arc::clone(&ranges);
         if let Ok(handle) = std::thread::Builder::new()
             .name("flare-engram-warm".to_owned())
@@ -469,6 +506,7 @@ impl MappedPlane {
                             if unsafe { libc::mlock(ptr, chunk) } != 0 {
                                 break 'mlock;
                             }
+                            mlocked_coord.fetch_add(chunk as u64, Ordering::Release);
                             off += chunk;
                         }
                     }
@@ -3179,6 +3217,15 @@ impl Reader {
             gather_pool,
         })
     }
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(any(feature = "server", feature = "runtime-core", test)), allow(dead_code))]
+    pub(super) fn mapped_plane(&self) -> Option<Arc<MappedPlane>> {
+        match &self.data {
+            Data::Mapped(plane, _) => Some(Arc::clone(plane)),
+            _ => None,
+        }
+    }
+
     #[cfg(unix)]
     pub(super) fn resident_with_pool(
         weights: Arc<Resident>,
@@ -4910,6 +4957,69 @@ mod tests {
 
         drop(readers);
         drop(multi_reader);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mapped_plane_pending_unaccounted_bytes_tracks_mlock_progress_and_saturates_at_zero() {
+        // Synthetic accounting: tracks partial, full, and page-rounded (> total_nbytes) mlock.
+        let total = 91u64 << 30;
+        let plane = MappedPlane::for_accounting_test(total, 0);
+        assert_eq!(plane.pending_unaccounted_bytes(), total);
+        plane.set_mlocked_bytes_for_test(40u64 << 30);
+        assert_eq!(plane.pending_unaccounted_bytes(), 51u64 << 30);
+        plane.set_mlocked_bytes_for_test(total);
+        assert_eq!(plane.pending_unaccounted_bytes(), 0);
+        // Page-aligned `map_len` can slightly exceed `total_nbytes`; saturates cleanly at 0.
+        plane.set_mlocked_bytes_for_test(total + 4096);
+        assert_eq!(plane.pending_unaccounted_bytes(), 0);
+
+        // Live `Reader::from_files_sharing_mapped`: shares one `Arc<MappedPlane>` across 4 ranks
+        // and exposes bounded unaccounted bytes (`<= plane.nbytes`).
+        let dir = std::env::temp_dir().join(format!(
+            "helios-engram-mapped-pending-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w_bytes = 256usize;
+        let rows = 64usize;
+        let nbytes = rows * w_bytes;
+        let p0 = dir.join("weights.bin");
+        std::fs::write(&p0, vec![0x3Cu8; nbytes]).unwrap();
+        let files = [Arc::new(open_file(&p0).unwrap())];
+        let planes = Planes::single(Plane::single(0, 0, nbytes, w_bytes));
+        let shared = ResidentPlanes::new();
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                Reader::from_files_sharing_mapped(
+                    &files,
+                    &planes,
+                    false,
+                    true,
+                    0,
+                    rows,
+                    Arc::new(Stats::default()),
+                    1,
+                    false,
+                    ThpAdvice::Default,
+                    None,
+                    &shared,
+                )
+                .unwrap()
+            })
+            .collect();
+        let p_ref = readers[0]
+            .mapped_plane()
+            .expect("mapped reader must expose MappedPlane");
+        for r in &readers[1..] {
+            let other = r.mapped_plane().expect("rank reader must share MappedPlane");
+            assert!(Arc::ptr_eq(&p_ref, &other));
+        }
+        assert!(p_ref.pending_unaccounted_bytes() <= nbytes as u64);
+        drop(readers);
+        drop(p_ref);
         drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }

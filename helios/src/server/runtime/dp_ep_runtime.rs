@@ -2045,7 +2045,19 @@ pub(super) unsafe fn start_dp_ep_runtime_with_cost_cache(
     }
     drop(ready_tx);
 
-    let available_host_bytes = available_host_memory_bytes();
+    // Sample unaccounted mapped Engram weight bytes BEFORE reading `available_host_memory_bytes`
+    // so any concurrent Phase-2 `mlock` chunk that commits between the two reads errs on the
+    // conservative side (at most one 256 MiB mlock batch) instead of double-spending host RAM
+    // for `HostSnapshotPlan::plan_required`.
+    let pending_engram_weight_bytes = crate::engram::pending_mapped_weight_bytes(
+        rank_inputs
+            .iter()
+            .filter_map(|(manifest, _, _)| manifest.engram.as_ref()),
+    );
+    let available_host_bytes = effective_dp_ep_available_host_memory_bytes(
+        available_host_memory_bytes(),
+        pending_engram_weight_bytes,
+    );
     let split_chain = Arc::new(DpEpSplitChain::new(world_size));
     let threads = spawn_rank_threads(rank_inputs, &stop, &coordinator, |rank, (manifest, rx, ready_tx)| {
         let r_config = config.clone();
@@ -2121,6 +2133,16 @@ pub(super) unsafe fn start_dp_ep_runtime_with_cost_cache(
         finished,
         metrics,
     })
+}
+
+/// Deducts unique unaccounted mapped Engram weight bytes from host `MemAvailable` before
+/// `HostSnapshotPlan::plan_required` sizes pinned host-DRAM snapshot overflow across DP-EP ranks,
+/// matching the deduction performed during boot-time cache sizing.
+fn effective_dp_ep_available_host_memory_bytes(
+    available_host_bytes: Option<u64>,
+    pending_engram_weight_bytes: u64,
+) -> Option<u64> {
+    available_host_bytes.map(|avail| avail.saturating_sub(pending_engram_weight_bytes))
 }
 
 fn abort_and_join_startup(
@@ -11755,6 +11777,182 @@ pub(super) mod tests {
             let _ = t.join().unwrap();
         }
         assert!(!healthy2.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dp4_ep4_available_host_memory_deducts_unique_pending_mapped_engram_for_host_snapshot_plan() {
+        let gib = 1u64 << 30;
+        let table0 = Arc::new(crate::engram::MappedPlane::for_accounting_test(91 * gib, 0));
+        let table1 = Arc::new(crate::engram::MappedPlane::for_accounting_test(92 * gib, 0));
+
+        // Build a C1024-shaped DP4-EP4 VMM-aliased manifest (256 lanes/rank, 92,387 pages,
+        // 2,797 snapshots, 33 pages/snap, 3.04 MiB continuation row) matching
+        // `host_snapshot_overflow::tests::dp_ep_fixture`.
+        let max_active = 256usize;
+        let pages = 92_387u32;
+        let snapshots = 2_797u32;
+        let alias_pages = 33u32;
+        let row_bytes = 3_043_840usize;
+        let (mut config, _, _) = dp_ep_test_config_and_manifest();
+        config.contract = crate::model::testing::metadata();
+        config.limits.request_slots = max_active;
+        config.limits.max_active = max_active;
+        config.limits.pages = pages;
+        config.limits.snapshots = snapshots;
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let mut base_manifest = crate::model::testing::manifest(&config);
+        let execution_rows = 1 + max_active;
+        let total_rows = execution_rows + snapshots as usize;
+        if let Some(pool) = base_manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "state_pool")
+        {
+            pool.address = 0x1000_0000;
+            pool.dtype = crate::execution::Dtype::Uint8;
+            pool.shape = vec![total_rows, row_bytes];
+            pool.strides = vec![row_bytes, 1];
+            pool.nbytes = total_rows * row_bytes;
+        }
+        let mut snapshot_pages = Vec::with_capacity(snapshots as usize);
+        let mut cursor = pages;
+        for _ in 0..snapshots {
+            let start = cursor.saturating_sub(alias_pages);
+            snapshot_pages.push(start..cursor);
+            cursor = start;
+        }
+        base_manifest.cache = Some(flare_selene::CacheGeometry {
+            placement: Default::default(),
+            codec_fields: Vec::new(),
+            snapshot_pages,
+            page_tokens: 128,
+            page_capacity: u64::from(pages),
+            row_capacity: total_rows as u64,
+            row: flare_selene::Plane {
+                name: "state_pool".into(),
+                address: 0x1000_0000,
+                unit_bytes: row_bytes as u64,
+            },
+            planes: vec![flare_selene::Plane {
+                name: "kv_plane".into(),
+                address: 0x2000_0000,
+                unit_bytes: 128 * 1024,
+            }],
+        });
+
+        let manifests: Vec<ExecutionManifest> = (0..4)
+            .map(|rank| {
+                let mut m = base_manifest.clone();
+                let shared = crate::engram::Shared::layout_fixture_with_mapped_planes(
+                    crate::engram::Index { tables: Vec::new() },
+                    1,
+                    vec![Arc::clone(&table0), Arc::clone(&table1)],
+                );
+                m.engram = Some(crate::engram::Binding {
+                    shared,
+                    rank,
+                    events: Vec::new(),
+                });
+                m
+            })
+            .collect();
+
+        // 1. Shared planes across 4 ranks count once (183 GiB), and None RAM propagates as None.
+        let pending_initial = crate::engram::pending_mapped_weight_bytes(
+            manifests.iter().filter_map(|m| m.engram.as_ref()),
+        );
+        assert_eq!(pending_initial, 183 * gib);
+        assert_eq!(
+            effective_dp_ep_available_host_memory_bytes(None, pending_initial),
+            None
+        );
+
+        // 2. 256 GiB host during async warm (`MemAvailable = 185 GiB`, `pending = 183 GiB`):
+        //    without deduction, raw `185 GiB` activates a full host snapshot pool (double-spend);
+        //    with deduction (`2 GiB` effective), `plan_required` declines cleanly (`None`).
+        let raw_185_plan = HostSnapshotPlan::plan_required(&config, &manifests[0], Some(185 * gib))
+            .expect("raw 185 GiB plan succeeds")
+            .expect("raw 185 GiB without Engram deduction would activate host snapshots");
+        let avail_185_deducted =
+            effective_dp_ep_available_host_memory_bytes(Some(185 * gib), pending_initial);
+        assert_eq!(avail_185_deducted, Some(2 * gib));
+        let deducted_185_plan =
+            HostSnapshotPlan::plan_required(&config, &manifests[0], avail_185_deducted)
+                .expect("VMM-aliased manifest falls back cleanly to None when deducted RAM is tight");
+        assert!(
+            deducted_185_plan.is_none(),
+            "2 GiB effective host RAM after deducting 183 GiB warming Engram must decline overflow"
+        );
+
+        // 3. 256 GiB host with `MemAvailable = 230 GiB` (`47 GiB` effective after 183 GiB Engram):
+        //    deduction bounds `target_host_rows` strictly below the raw 230 GiB allocation.
+        let raw_230_plan = HostSnapshotPlan::plan_required(&config, &manifests[0], Some(230 * gib))
+            .unwrap()
+            .expect("raw 230 GiB activates full snapshot rows");
+        let avail_230_deducted =
+            effective_dp_ep_available_host_memory_bytes(Some(230 * gib), pending_initial);
+        assert_eq!(avail_230_deducted, Some(47 * gib));
+        let deducted_230_plan =
+            HostSnapshotPlan::plan_required(&config, &manifests[0], avail_230_deducted)
+                .unwrap()
+                .expect("47 GiB effective RAM still fits a bounded host snapshot tier");
+        assert!(
+            deducted_230_plan.target_host_rows < raw_230_plan.target_host_rows,
+            "deducted 47 GiB rows ({}) must be strictly smaller than raw 230 GiB rows ({})",
+            deducted_230_plan.target_host_rows,
+            raw_230_plan.target_host_rows,
+        );
+        assert!(
+            raw_185_plan.target_host_rows > deducted_230_plan.target_host_rows,
+            "raw 185 GiB without Engram deduction ({}) would exceed even deducted 230 GiB ({})",
+            raw_185_plan.target_host_rows,
+            deducted_230_plan.target_host_rows,
+        );
+
+        // 4. 384 GiB host across full Phase-2 mlock lifecycle: effective RAM and planned rows stay
+        //    invariant as `MemAvailable` and `pending_mapped_weight_bytes` decline together (no
+        //    double-subtraction once mlock finishes).
+        let plan_start = HostSnapshotPlan::plan_required(
+            &config,
+            &manifests[0],
+            effective_dp_ep_available_host_memory_bytes(Some(360 * gib), pending_initial),
+        )
+        .unwrap()
+        .expect("384 GiB host at warm start activates host snapshots");
+
+        table0.set_mlocked_bytes_for_test(45 * gib);
+        table1.set_mlocked_bytes_for_test(45 * gib);
+        let pending_half = crate::engram::pending_mapped_weight_bytes(
+            manifests.iter().filter_map(|m| m.engram.as_ref()),
+        );
+        assert_eq!(pending_half, 93 * gib);
+        let avail_half =
+            effective_dp_ep_available_host_memory_bytes(Some(270 * gib), pending_half);
+        assert_eq!(avail_half, Some(177 * gib));
+        let plan_half = HostSnapshotPlan::plan_required(&config, &manifests[0], avail_half)
+            .unwrap()
+            .expect("384 GiB host mid-mlock keeps identical host snapshots");
+        assert_eq!(plan_half.target_host_rows, plan_start.target_host_rows);
+
+        table0.set_mlocked_bytes_for_test(91 * gib);
+        table1.set_mlocked_bytes_for_test(92 * gib);
+        let pending_done = crate::engram::pending_mapped_weight_bytes(
+            manifests.iter().filter_map(|m| m.engram.as_ref()),
+        );
+        assert_eq!(pending_done, 0);
+        let avail_done =
+            effective_dp_ep_available_host_memory_bytes(Some(177 * gib), pending_done);
+        assert_eq!(avail_done, Some(177 * gib));
+        let plan_done = HostSnapshotPlan::plan_required(&config, &manifests[0], avail_done)
+            .unwrap()
+            .expect("384 GiB host post-mlock keeps identical host snapshots without double-subtract");
+        assert_eq!(plan_done.target_host_rows, plan_start.target_host_rows);
     }
 
     #[test]
