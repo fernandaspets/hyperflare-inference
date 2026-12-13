@@ -238,9 +238,10 @@ pub(super) struct TwoStageScratch {
     terminal: Vec<(crate::execution::LaneMask, f64)>,
 }
 
-/// Maximize additive value across two fixed graph capacities. Preparing rows
-/// deliver in the second graph; finishing rows deliver in the first graph.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Test-only convenience wrapper around [`best_two_stage_cohort_with_scratch`]
+/// that allocates a fresh [`TwoStageScratch`] per call. Production callers must
+/// reuse a scratch buffer via [`best_two_stage_cohort_with_scratch`].
+#[cfg(test)]
 pub(super) fn best_two_stage_cohort(
     preparing: &[(usize, f64)],
     ready: &[(usize, f64)],
@@ -261,9 +262,11 @@ pub(super) fn best_two_stage_cohort(
     )
 }
 
-/// Scratch-reusing implementation of [`best_two_stage_cohort`]. Preserves exact
-/// top-K ranking, tie-breaking, and floating-point prefix summation order while
-/// bounding sorting work to each array's maximum reachable index.
+/// Maximize additive value across two fixed graph capacities while reusing
+/// `scratch`. Preparing rows deliver in the second graph; finishing rows
+/// deliver in the first graph. Preserves exact top-K ranking, tie-breaking,
+/// and floating-point prefix summation order while bounding sorting work to
+/// each array's maximum reachable index.
 pub(super) fn best_two_stage_cohort_with_scratch(
     preparing: &[(usize, f64)],
     ready: &[(usize, f64)],

@@ -2177,11 +2177,12 @@ impl RequestScheduler {
             && r.conditioned_windows.is_empty()
     }
 
-    /// Select the highest-value packed prefill cohort of `2..=batch` lanes whose aggregate token
-    /// work fits within `packed`. When `promoted_limit` is `Some(cap)`, at least one promoted lane
-    /// (and at most `cap` promoted lanes) is reserved before ready lanes can fill the remaining
-    /// slots, matching two-stage continuation semantics.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Test-only convenience wrapper around
+    /// `select_packed_prefill_cohort_with_orders` that allocates a fresh
+    /// `PackedPrefillScratch` per call. Production callers must reuse a scratch
+    /// buffer and precomputed orders via
+    /// `select_packed_prefill_cohort_with_orders`.
+    #[cfg(test)]
     pub(super) fn select_packed_prefill_cohort(
         offers: &[(usize, usize, f64, bool)],
         slot_len: usize,
@@ -3977,8 +3978,11 @@ impl RequestScheduler {
         // periodic oldest-aged FIFO rescue wave every `SINGLE_PREFILL_AGED_RESCUE_PERIOD`
         // steps so short completing turns drain promptly without starving long prompts.
         // When 0 or 1 lanes are aged, preserve the exact non-storm selection order.
+        const INLINE_ELIGIBLE_CAP: usize = 512;
         let non_rescue_step = self.submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD != 0;
-        let mut eligible_slots: Vec<(usize, bool)> = Vec::new();
+        let mut inline_eligible = [(0u32, false); INLINE_ELIGIBLE_CAP];
+        let mut inline_len = 0usize;
+        let mut overflow_eligible: Vec<(usize, bool)> = Vec::new();
         let mut aged_count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| {
@@ -3993,7 +3997,15 @@ impl RequestScheduler {
             if aged {
                 aged_count += 1;
             }
-            eligible_slots.push((slot, aged));
+            if inline_len < INLINE_ELIGIBLE_CAP && slot <= u32::MAX as usize {
+                inline_eligible[inline_len] = (slot as u32, aged);
+                inline_len += 1;
+            } else {
+                overflow_eligible.push((slot, aged));
+            }
+        }
+        if inline_len == 0 && overflow_eligible.is_empty() {
+            return None;
         }
         let use_storm_srpt = non_rescue_step && aged_count >= 2;
         let mut best_srpt: Option<(
@@ -4009,7 +4021,11 @@ impl RequestScheduler {
             && !self.terminal_prefill_catalog.is_empty()
             && !self.is_non_terminal_prefill(kind, capacity);
         let max_prefill_cap = self.prefill_catalog.last().copied().unwrap_or(0);
-        for (slot, aged) in eligible_slots {
+        for (slot, aged) in inline_eligible[..inline_len]
+            .iter()
+            .map(|&(slot, aged)| (slot as usize, aged))
+            .chain(overflow_eligible.iter().copied())
+        {
             let r = self.slots[slot].request.as_ref().unwrap();
             let cut = self.checkpoint_cut(r);
             let work = self.prefill_work_through(r, capacity, cut);
@@ -4082,11 +4098,13 @@ impl RequestScheduler {
             // keeps cached-prefix turns and shared-preamble pioneers strictly ahead in
             // baseline slot order while breaking equal-`work` ties among concurrent
             // unshared cold arrivals by shortest remaining prompt tokens (`Reverse(remaining)`).
+            // `r.message_boundaries` is strictly ascending — enforced at admission
+            // (`helios/src/model/admission.rs:269`) — so `partition_point` locates
+            // the first boundary strictly past `r.prefix_tokens` in O(log B).
             let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
             let unshared_cold = !aged
                 && r.prefix_tokens == 0
                 && {
-                    debug_assert!(r.message_boundaries.windows(2).all(|w| w[0] <= w[1]));
                     let idx = r
                         .message_boundaries
                         .partition_point(|&b| (b as u64) <= r.prefix_tokens);
@@ -6483,6 +6501,215 @@ mod policy_fast_path_tests {
         Some(PrefillProposalPlan(plan))
     }
 
+    /// Verbatim pre-#319 `plan_single_prefill_for_proposal` oracle (two-pass slot scan +
+    /// order-insensitive `message_boundaries.iter().any(...)`) for differential parity and
+    /// A/B benchmarking.
+    fn reference_plan_single_prefill_for_proposal(
+        s: &RequestScheduler,
+        kind: GraphKind,
+        capacity: usize,
+    ) -> Option<PrefillProposalPlan> {
+        if !s.submissions.is_empty() || !kind.is_prefill() {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: 1,
+            tokens: capacity,
+            prefill: 0,
+            packed: 0,
+        };
+        let duration_ns = s.costs.duration_key(key)?;
+        let need_scope = s.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| s.checkpoint_planning_scope());
+        let expected_request_kind = if kind == GraphKind::ScoredPrefill {
+            GraphKind::ScoredPrefill
+        } else {
+            GraphKind::Prefill
+        };
+        let mut best: Option<(
+            bool,
+            bool,
+            bool,
+            std::cmp::Reverse<u64>,
+            bool,
+            usize,
+            std::cmp::Reverse<u64>,
+            usize,
+        )> = None;
+        let aged_count = s
+            .slots
+            .iter()
+            .filter_map(|e| e.request.as_ref())
+            .filter(|r| {
+                s.eligible(r)
+                    && s.request_kind(r) == Some(expected_request_kind)
+                    && s.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                        >= SINGLE_PREFILL_STARVATION_AGE_NS
+            })
+            .count();
+        let use_storm_srpt =
+            aged_count >= 2 && s.submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD != 0;
+        let mut best_srpt: Option<(
+            bool,
+            bool,
+            bool,
+            std::cmp::Reverse<u64>,
+            std::cmp::Reverse<u64>,
+            usize,
+            usize,
+        )> = None;
+        let is_standalone_full_main = kind == GraphKind::Prefill
+            && !s.terminal_prefill_catalog.is_empty()
+            && !s.is_non_terminal_prefill(kind, capacity);
+        let max_prefill_cap = s.prefill_catalog.last().copied().unwrap_or(0);
+        for (slot, entry) in s.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                s.eligible(r) && s.request_kind(r) == Some(expected_request_kind)
+            }) else {
+                continue;
+            };
+            let cut = s.checkpoint_cut(r);
+            let work = s.prefill_work_through(r, capacity, cut);
+            if work == 0 {
+                continue;
+            }
+            let Some(through) = r.scheduled_consumed.checked_add(work as u64) else {
+                continue;
+            };
+            if through > s.limits.max_sequence_tokens as u64
+                || s.pages_through(r, through) > r.reserved_pages.len()
+            {
+                continue;
+            }
+            let next_stop = cut
+                .unwrap_or(r.prompt_tokens)
+                .min(r.prefill_limit())
+                .min(r.prompt_tokens) as u64;
+            let completes_stop = through >= next_stop;
+            let completes_prompt = through >= r.prompt_tokens as u64;
+            let terminal_only = s.prefill_requires_terminal_completion(r, cut);
+            let resolved = s.resolve_prefill_kind(r, capacity, work, cut);
+            if kind == GraphKind::Prefill && (terminal_only || resolved != GraphKind::Prefill) {
+                continue;
+            }
+            if is_standalone_full_main
+                && !completes_stop
+                && max_prefill_cap > capacity
+                && s.prefill_work_through(r, max_prefill_cap, cut) > work
+            {
+                continue;
+            }
+            let prefers = resolved == kind || (kind == GraphKind::TerminalPrefill && terminal_only);
+            let in_progress = r.scheduled_consumed > r.prefix_tokens;
+            if use_storm_srpt {
+                let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+                let cand = (
+                    prefers,
+                    in_progress,
+                    completes_prompt,
+                    std::cmp::Reverse(remaining),
+                    std::cmp::Reverse(r.admission_order),
+                    work,
+                    slot,
+                );
+                if best_srpt.is_none_or(|b| {
+                    (b.0, b.1, b.2, b.3, b.4, std::cmp::Reverse(b.6))
+                        < (
+                            cand.0,
+                            cand.1,
+                            cand.2,
+                            cand.3,
+                            cand.4,
+                            std::cmp::Reverse(cand.6),
+                        )
+                }) {
+                    best_srpt = Some(cand);
+                }
+                continue;
+            }
+            let aged = s.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                >= SINGLE_PREFILL_STARVATION_AGE_NS;
+            let age_order = std::cmp::Reverse(if aged { r.admission_order } else { 0 });
+            let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+            let has_uncached_boundary = r
+                .message_boundaries
+                .iter()
+                .any(|&b| (b as u64) > r.prefix_tokens && b < r.prompt_tokens);
+            let unshared_cold = !aged && r.prefix_tokens == 0 && !has_uncached_boundary;
+            let short_rem_tiebreak = std::cmp::Reverse(if unshared_cold { remaining } else { 0 });
+            if best.is_none_or(
+                |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_short, b_slot)| {
+                    (
+                        prefers,
+                        in_progress,
+                        aged,
+                        age_order,
+                        completes_prompt,
+                        work,
+                        short_rem_tiebreak,
+                        std::cmp::Reverse(slot),
+                    ) > (
+                        b_pref,
+                        b_prog,
+                        b_aged,
+                        b_order,
+                        b_complete,
+                        b_work,
+                        b_short,
+                        std::cmp::Reverse(b_slot),
+                    )
+                },
+            ) {
+                best = Some((
+                    prefers,
+                    in_progress,
+                    aged,
+                    age_order,
+                    completes_prompt,
+                    work,
+                    short_rem_tiebreak,
+                    slot,
+                ));
+            }
+        }
+        let (work, slot) = if let Some(b) = best_srpt {
+            (b.5, b.6)
+        } else {
+            let (_, _, _, _, _, work, _, slot) = best?;
+            (work, slot)
+        };
+        let r = s.slots[slot].request.as_ref().unwrap();
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        let plan = ScheduledPlan {
+            owner: s.plan_owner.clone(),
+            step,
+            epochs: vec![r.epoch],
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: s.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        };
+        Some(PrefillProposalPlan(plan))
+    }
+
     #[test]
     fn fast_policy_paths_match_reference_oracles_bit_for_bit() {
         for &(n_dec, n_pre, n_init, n_fin) in &[
@@ -6657,8 +6884,137 @@ mod policy_fast_path_tests {
                     ref_p.0.estimated_duration_ns
                 );
             }
-            assert!(s.plan_single_prefill_for_proposal(GraphKind::Prefill, 1024).is_some());
+            for &(kind, cap) in &[
+                (GraphKind::Prefill, 256usize),
+                (GraphKind::Prefill, 1024),
+                (GraphKind::Prefill, 4096),
+                (GraphKind::TerminalPrefill, 256),
+                (GraphKind::TerminalPrefill, 1024),
+                (GraphKind::TerminalPrefill, 4096),
+            ] {
+                let got_s = s.plan_single_prefill_for_proposal(kind, cap);
+                let ref_s = reference_plan_single_prefill_for_proposal(&s, kind, cap);
+                match (got_s, ref_s) {
+                    (None, None) => {}
+                    (Some(g), Some(r)) => {
+                        assert_eq!(g.0.step.kind, r.0.step.kind);
+                        assert_eq!(g.0.step.token_capacity, r.0.step.token_capacity);
+                        assert_eq!(g.0.step.lanes, r.0.step.lanes);
+                        assert_eq!(g.0.epochs, r.0.epochs);
+                        assert_eq!(g.0.estimated_duration_ns, r.0.estimated_duration_ns);
+                    }
+                    (g, r) => panic!(
+                        "single prefill proposal Some/None mismatch kind={kind:?} cap={cap}: got={} ref={}",
+                        g.is_some(),
+                        r.is_some()
+                    ),
+                }
+            }
         }
+    }
+
+    #[test]
+    fn plan_single_prefill_for_proposal_matches_reference_across_storm_rescue_and_boundaries() {
+        let mut s = build_c256_scheduler(16, 192, 16, 16);
+        let shapes = [
+            (GraphKind::Prefill, 256usize),
+            (GraphKind::Prefill, 512),
+            (GraphKind::Prefill, 1024),
+            (GraphKind::Prefill, 2048),
+            (GraphKind::Prefill, 4096),
+            (GraphKind::TerminalPrefill, 256),
+            (GraphKind::TerminalPrefill, 512),
+            (GraphKind::TerminalPrefill, 1024),
+            (GraphKind::TerminalPrefill, 2048),
+            (GraphKind::TerminalPrefill, 4096),
+        ];
+
+        let assert_all_shapes = |sched: &RequestScheduler, label: &str| {
+            let _scope = sched.checkpoint_planning_scope();
+            for &(kind, cap) in &shapes {
+                let got = sched.plan_single_prefill_for_proposal(kind, cap);
+                let expected = reference_plan_single_prefill_for_proposal(sched, kind, cap);
+                match (got, expected) {
+                    (None, None) => {}
+                    (Some(g), Some(r)) => {
+                        assert_eq!(g.0.step.kind, r.0.step.kind, "{label} {kind:?} {cap}");
+                        assert_eq!(
+                            g.0.step.token_capacity, r.0.step.token_capacity,
+                            "{label} {kind:?} {cap}"
+                        );
+                        assert_eq!(g.0.step.lanes, r.0.step.lanes, "{label} {kind:?} {cap}");
+                        assert_eq!(g.0.epochs, r.0.epochs, "{label} {kind:?} {cap}");
+                        assert_eq!(
+                            g.0.estimated_duration_ns, r.0.estimated_duration_ns,
+                            "{label} {kind:?} {cap}"
+                        );
+                    }
+                    (g, r) => panic!(
+                        "{label} Some/None mismatch {kind:?} {cap}: got={} ref={}",
+                        g.is_some(),
+                        r.is_some()
+                    ),
+                }
+            }
+        };
+
+        // 1. Periodic oldest-aged rescue wave (`submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD == 0`).
+        s.submitted.0 = 0;
+        assert_all_shapes(&s, "rescue_step_0");
+
+        // 2. Storm SRPT wave (`aged_count >= 2` and non-rescue step).
+        s.submitted.0 = 1;
+        assert_all_shapes(&s, "storm_srpt_step_1");
+
+        // 3. Non-storm unshared-cold `partition_point` tie-break regime:
+        //    clear starvation ages so every prefiller is fresh, and exercise empty boundaries,
+        //    interior boundaries, boundary == prompt_tokens, and cached prefix_tokens > 0.
+        for (slot, entry) in s.slots.iter_mut().enumerate() {
+            if let Some(r) = entry.request.as_mut() {
+                if r.phase == RequestPhase::Prefill {
+                    r.accounting.last_progress_ns = s.now_ns.saturating_sub(500 * MS);
+                    r.scheduled_consumed = 0;
+                    r.consumed_tokens = 0;
+                    match slot % 4 {
+                        0 => {
+                            r.prefix_tokens = 0;
+                            r.message_boundaries = vec![];
+                        }
+                        1 => {
+                            r.prefix_tokens = 0;
+                            r.message_boundaries = vec![r.prompt_tokens];
+                        }
+                        2 => {
+                            r.prefix_tokens = 0;
+                            r.message_boundaries = vec![64, 128, r.prompt_tokens];
+                        }
+                        _ => {
+                            r.prefix_tokens = 128.min(r.prompt_tokens.saturating_sub(64)) as u64;
+                            r.consumed_tokens = r.prefix_tokens;
+                            r.scheduled_consumed = r.prefix_tokens;
+                            r.message_boundaries = vec![64, 128, r.prompt_tokens];
+                        }
+                    }
+                }
+            }
+        }
+        assert_all_shapes(&s, "non_storm_boundary_tiebreak");
+
+        // 4. Single aged request (`aged_count == 1`): stays on non-storm aged-FIFO branch.
+        if let Some(r) = s
+            .slots
+            .iter_mut()
+            .filter_map(|e| e.request.as_mut())
+            .find(|r| r.phase == RequestPhase::Prefill)
+        {
+            r.accounting.last_progress_ns =
+                s.now_ns.saturating_sub(SINGLE_PREFILL_STARVATION_AGE_NS + MS);
+        }
+        assert_all_shapes(&s, "single_aged_non_storm");
+
+        // 5. Empty eligible set returns None cleanly.
+        let empty = build_c256_scheduler(64, 0, 0, 0);
+        assert_all_shapes(&empty, "zero_prefillers");
     }
 
     #[test]
@@ -6878,6 +7234,48 @@ mod policy_fast_path_tests {
             assert_eq!(black_box(ref_lanes), black_box(opt_lanes));
             println!(
                 "| plan_packed_prefill_proposal_c256 | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
+                ref_us / opt_us.max(1e-9)
+            );
+        }
+
+        // 6. plan_single_prefill_for_proposal across single-prefill shapes at C256 (192 prefillers)
+        {
+            let mut s = build_c256_scheduler(32, 192, 16, 16);
+            s.submitted.0 = 0; // exercise non-SRPT boundary tie-break + rescue paths
+            let _scope = s.checkpoint_planning_scope();
+            let shapes = [
+                (GraphKind::Prefill, 256usize),
+                (GraphKind::Prefill, 1024),
+                (GraphKind::Prefill, 4096),
+                (GraphKind::TerminalPrefill, 256),
+                (GraphKind::TerminalPrefill, 1024),
+                (GraphKind::TerminalPrefill, 4096),
+            ];
+            let iters = 400usize;
+            let t0 = Instant::now();
+            let mut ref_toks = 0usize;
+            for _ in 0..iters {
+                for &(k, cap) in &shapes {
+                    if let Some(plan) = reference_plan_single_prefill_for_proposal(&s, k, cap) {
+                        ref_toks = ref_toks.wrapping_add(plan.0.step.lanes[0].tokens);
+                    }
+                }
+            }
+            let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            let mut opt_toks = 0usize;
+            for _ in 0..iters {
+                for &(k, cap) in &shapes {
+                    if let Some(plan) = s.plan_single_prefill_for_proposal(k, cap) {
+                        opt_toks = opt_toks.wrapping_add(plan.0.step.lanes[0].tokens);
+                    }
+                }
+            }
+            let opt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(black_box(ref_toks), black_box(opt_toks));
+            println!(
+                "| plan_single_prefill_proposal_c256 | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
                 ref_us / opt_us.max(1e-9)
             );
         }
