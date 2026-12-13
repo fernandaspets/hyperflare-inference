@@ -1317,6 +1317,24 @@ mod tests {
             let Ok(live) = scheduler.request(leader.request) else {
                 continue;
             };
+            // Independent exhaustive 9-variant phase predicate so the differential
+            // oracle does not share `phase_pending_at` with the production path.
+            let oracle_pending = |target: usize| -> bool {
+                let target = target as u64;
+                let scheduled = live.scheduled_consumed();
+                match live.phase {
+                    RequestPhase::Initialize | RequestPhase::Restore => {
+                        live.consumed_tokens < target
+                    }
+                    RequestPhase::Prefill => live.consumed_tokens < target && scheduled <= target,
+                    RequestPhase::Snapshot => live.consumed_tokens <= target,
+                    RequestPhase::Inbound
+                    | RequestPhase::Vision
+                    | RequestPhase::Resume
+                    | RequestPhase::Decode
+                    | RequestPhase::Finishing => false,
+                }
+            };
             if !matches!(
                 live.phase,
                 RequestPhase::Initialize
@@ -1337,7 +1355,7 @@ mod tests {
                     || target.saturating_sub(resident_tokens) < min_gain
                     || target > a_tokens.len()
                     || target > c_tokens.len()
-                    || !leader_pending(scheduler, leader.request, target)
+                    || !oracle_pending(target)
                     || (check_local_plan
                         && !scheduler.may_publish_checkpoint_at(leader.request, target))
                     || target == 0
@@ -1684,6 +1702,8 @@ mod tests {
         }
     }
 
+    /// Verifies `phase_pending_at` monotonicity across all 9 `RequestPhase` variants on
+    /// both a dense low-token grid (`0..=384`) and extreme `usize`/`u64` boundaries.
     #[test]
     fn phase_pending_at_is_monotone_in_target_across_all_phases() {
         let phases = [
@@ -1697,10 +1717,11 @@ mod tests {
             RequestPhase::Snapshot,
             RequestPhase::Finishing,
         ];
+        // 1. Dense prefix-length grid: exact equivalence `at(max_target) == any(t <= max_target)`.
         for phase in phases {
             for consumed in [0u64, 1, 64, 128, 256] {
                 for scheduled_delta in [0u64, 1, 64, 128] {
-                    let scheduled = consumed + scheduled_delta;
+                    let scheduled = consumed.saturating_add(scheduled_delta);
                     for max_target in [0usize, 1, 64, 128, 256, 384] {
                         let any_le_max = (0..=max_target)
                             .any(|t| phase_pending_at(phase, consumed, scheduled, t));
@@ -1713,8 +1734,104 @@ mod tests {
                 }
             }
         }
+        // 2. Extreme `usize`/`u64` boundary monotonicity: for every ordered target pair
+        //    `t1 <= t2`, `phase_pending_at(..., t1) => phase_pending_at(..., t2)`.
+        let boundary_counts = [
+            0u64,
+            1,
+            64,
+            (usize::MAX as u64).saturating_sub(1),
+            usize::MAX as u64,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let boundary_targets = [
+            0usize,
+            1,
+            64,
+            65,
+            usize::MAX / 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        for phase in phases {
+            for &consumed in &boundary_counts {
+                for &delta in &[0u64, 1, 64, u64::MAX] {
+                    let scheduled = consumed.saturating_add(delta);
+                    let mut seen_true = false;
+                    for &target in &boundary_targets {
+                        let pending = phase_pending_at(phase, consumed, scheduled, target);
+                        assert!(
+                            !seen_true || pending,
+                            "boundary monotonicity violated for phase={phase:?} consumed={consumed} scheduled={scheduled} target={target}"
+                        );
+                        seen_true |= pending;
+                    }
+                }
+            }
+        }
     }
 
+    /// Locks in exact equivalence between `phase_pending_at` and an explicit exhaustive
+    /// 9-variant `match` oracle (no wildcard arm, so future `RequestPhase` additions must
+    /// be classified explicitly).
+    #[test]
+    fn phase_pending_at_matches_explicit_nine_phase_oracle() {
+        let oracle =
+            |phase: RequestPhase, consumed: u64, scheduled: u64, target_tokens: usize| -> bool {
+                let target = target_tokens as u64;
+                match phase {
+                    RequestPhase::Initialize | RequestPhase::Restore => consumed < target,
+                    RequestPhase::Prefill => consumed < target && scheduled <= target,
+                    RequestPhase::Snapshot => consumed <= target,
+                    RequestPhase::Inbound
+                    | RequestPhase::Vision
+                    | RequestPhase::Resume
+                    | RequestPhase::Decode
+                    | RequestPhase::Finishing => false,
+                }
+            };
+        let phases = [
+            RequestPhase::Initialize,
+            RequestPhase::Inbound,
+            RequestPhase::Restore,
+            RequestPhase::Vision,
+            RequestPhase::Prefill,
+            RequestPhase::Resume,
+            RequestPhase::Decode,
+            RequestPhase::Snapshot,
+            RequestPhase::Finishing,
+        ];
+        let counts = [
+            0u64,
+            1,
+            63,
+            64,
+            65,
+            (usize::MAX as u64).saturating_sub(1),
+            usize::MAX as u64,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let targets = [0usize, 1, 63, 64, 65, usize::MAX - 1, usize::MAX];
+        for phase in phases {
+            for &consumed in &counts {
+                for &scheduled in &counts {
+                    for &target in &targets {
+                        assert_eq!(
+                            phase_pending_at(phase, consumed, scheduled, target),
+                            oracle(phase, consumed, scheduled, target),
+                            "phase oracle mismatch for phase={phase:?} consumed={consumed} scheduled={scheduled} target={target}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enforces the unconditional `assert_eq!` length check in `compare_prefix_chunked`.
+    /// Note: this test only distinguishes `assert_eq!` from `debug_assert_eq!` when executed
+    /// under `--release` (`cfg(not(debug_assertions))`).
     #[test]
     #[should_panic(expected = "equal-length slices")]
     fn compare_prefix_chunked_panics_on_mismatched_lengths() {
@@ -1815,7 +1932,26 @@ mod tests {
             churn_cand_toks[0] = 240_000;
             let (churn_cand, _g3) = harness.incoming(churn_cand_toks, 4);
 
-            let iters = (128 * 64 / slots).max(32);
+            const TARGET_ARM_NS: u128 = 5_000_000;
+            const MIN_CALIBRATED_ITERS: usize = 16;
+            const MAX_CALIBRATED_ITERS: usize = 200_000;
+            fn calibrate(mut f: impl FnMut()) -> usize {
+                let mut probe = 4usize;
+                loop {
+                    let t0 = Instant::now();
+                    for _ in 0..probe {
+                        f();
+                    }
+                    let elapsed = t0.elapsed().as_nanos();
+                    if elapsed >= 500_000 || probe >= MAX_CALIBRATED_ITERS {
+                        let scaled = ((TARGET_ARM_NS.saturating_mul(probe as u128))
+                            / elapsed.max(1)) as usize;
+                        return scaled.clamp(MIN_CALIBRATED_ITERS, MAX_CALIBRATED_ITERS);
+                    }
+                    probe = (probe * 4).min(MAX_CALIBRATED_ITERS);
+                }
+            }
+
             for (label, cand, narrow) in [
                 ("cold_storm_anchor", &anchor_cand.prompt, false),
                 ("multiturn_diverge_16k", &diverge_cand.prompt, false),
@@ -1853,8 +1989,7 @@ mod tests {
                 };
                 assert_eq!(opt_res, ref_res, "parity mismatch on slots={slots} {label}");
 
-                // Warmup
-                for _ in 0..3 {
+                let base_iters = calibrate(|| {
                     black_box(find_leader_naive_reference(
                         &worker.active,
                         &worker.scheduler,
@@ -1865,6 +2000,8 @@ mod tests {
                         !narrow,
                         !narrow,
                     ));
+                });
+                let opt_iters = calibrate(|| {
                     if narrow {
                         black_box(find_narrow_leader(
                             &worker.active,
@@ -1884,13 +2021,13 @@ mod tests {
                             None,
                         ));
                     }
-                }
+                });
 
                 let mut base_runs = [0.0f64; 3];
                 let mut opt_runs = [0.0f64; 3];
                 for r in 0..3 {
                     let t0 = Instant::now();
-                    for _ in 0..iters {
+                    for _ in 0..base_iters {
                         black_box(find_leader_naive_reference(
                             &worker.active,
                             &worker.scheduler,
@@ -1902,10 +2039,10 @@ mod tests {
                             !narrow,
                         ));
                     }
-                    base_runs[r] = t0.elapsed().as_nanos() as f64 / iters as f64;
+                    base_runs[r] = t0.elapsed().as_nanos() as f64 / base_iters as f64;
 
                     let t1 = Instant::now();
-                    for _ in 0..iters {
+                    for _ in 0..opt_iters {
                         if narrow {
                             black_box(find_narrow_leader(
                                 &worker.active,
@@ -1926,7 +2063,7 @@ mod tests {
                             ));
                         }
                     }
-                    opt_runs[r] = t1.elapsed().as_nanos() as f64 / iters as f64;
+                    opt_runs[r] = t1.elapsed().as_nanos() as f64 / opt_iters as f64;
                 }
                 base_runs.sort_by(f64::total_cmp);
                 opt_runs.sort_by(f64::total_cmp);
@@ -1934,12 +2071,18 @@ mod tests {
                 let opt_us = opt_runs[1] / 1000.0;
                 let speedup = base_us / opt_us.max(1e-9);
                 eprintln!(
-                    "C{:4} (slots={:3}) {:22} | baseline={:9.2} us/call | opt={:7.2} us/call | speedup={:7.1}x | res={:?}",
+                    "C{:4} (slots={:3}) {:22} | base={:9.2} us (n={:4}, range={:.2}..{:.2}) | opt={:7.3} us (n={:6}, range={:.3}..{:.3}) | speedup={:7.1}x | res={:?}",
                     slots * 4,
                     slots,
                     label,
                     base_us,
+                    base_iters,
+                    base_runs[0] / 1000.0,
+                    base_runs[2] / 1000.0,
                     opt_us,
+                    opt_iters,
+                    opt_runs[0] / 1000.0,
+                    opt_runs[2] / 1000.0,
                     speedup,
                     opt_res.map(|(_, t)| t),
                 );
