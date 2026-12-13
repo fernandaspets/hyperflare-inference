@@ -5,8 +5,8 @@
  */
 
 use super::{
-    AdmissionBlock, Incoming, PENDING_ADMISSION_FIFO_BYPASS_LIMIT, Prompt, RequestOutcome,
-    RestoreWait, Worker,
+    AdmissionBlock, Incoming, PENDING_ADMISSION_FIFO_BYPASS_LIMIT, PENDING_ADMISSION_SCAN_WINDOW,
+    Prompt, RequestOutcome, RestoreWait, Worker,
 };
 use crate::{
     cache::Fence,
@@ -1830,6 +1830,387 @@ fn coalesced_host_store_follower_notifies_reused_on_full_gpu_hit_admission() {
 }
 
 #[test]
+fn capacity_retry_preserves_cached_plan_without_host_store_and_with_host_store() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+
+    for with_store in [false, true] {
+        // 4 slots, 8 pages total: 1 active holder consumes 5 pages (3 free),
+        // so a pending 5-page request hits `AdmissionError::Capacity` inside
+        // `admit_planned_or_return` and must retain its cached `AdmissionPlan`.
+        let harness = TestHarness::new(4, 8, 8, 256);
+        let (mut worker, tx) = harness.worker(16);
+        if with_store {
+            let (store, _lookups, _fetched) = MissHostStore::empty();
+            worker.attach_store(Some(Box::new(store)));
+        }
+
+        let (holder, _gh) =
+            harness.incoming_with_boundaries(make_tokens(0, page_tokens * 4), vec![], 16);
+        tx.send(vec![holder]).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 1);
+
+        let (blocked_req, _gb) =
+            harness.incoming_with_boundaries(make_tokens(1, page_tokens * 4), vec![], 16);
+        let blocked_key = Worker::pending_plan_key(&blocked_req);
+        tx.send(vec![blocked_req]).unwrap();
+        let _ = worker.admit().unwrap();
+
+        assert_eq!(worker.pending.len(), 1);
+        assert!(
+            matches!(worker.pending[0].blocked, Some(AdmissionBlock::Capacity(_))),
+            "request must be capacity-blocked (with_store={with_store})"
+        );
+        assert!(
+            worker.pending_admission_plans.contains_key(&blocked_key),
+            "Capacity failure must preserve cached AdmissionPlan without re-hashing (with_store={with_store})"
+        );
+
+        // Free the holder and verify the blocked request admits cleanly using its cached plan.
+        worker.active[0]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .cancelled
+            .store(true, Ordering::Release);
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.pending.len(), 0);
+        assert_eq!(worker.active_count(), 1);
+        assert!(worker.pending_admission_plans.is_empty());
+    }
+
+    // Host-store inbound-hit `Capacity` deferral:
+    // While another request holds pages (`resources_in_flight() == true`), an
+    // inbound restore that hits `Capacity` defers (`restore_wait.retry_at.is_some()`)
+    // and preserves `cached_plan` in `pending_admission_plans`.
+    {
+        let harness = TestHarness::new(4, 16, 8, 256);
+        let (mut worker, tx) = harness.worker(16);
+
+        let hit_tokens = 512u64;
+        let hit_pages = (hit_tokens as usize) / page_tokens;
+        let prompt = make_tokens(2, hit_tokens as usize + page_tokens);
+        let mut hist = crate::cache::PrefixHistory::new(harness.config.identity);
+        hist.append(&prompt, &[]).unwrap();
+        let hit_key = hist.key_at(hit_tokens).unwrap();
+        let hit = flare_selene::HostHit {
+            key: hit_key,
+            consumed_tokens: hit_tokens,
+            resident_tokens: 0,
+            pages: hit_pages,
+            bytes: 1 << 20,
+            tier: flare_selene::Tier::Dram,
+            estimated_seconds: 1e-6,
+            pooled: false,
+            chain: flare_selene::index::Match {
+                key: hit_key,
+                consumed_tokens: hit_tokens,
+                resident_tokens: 0,
+                nodes: vec![hit_key],
+                skip_pages: 0,
+                pages: hit_pages,
+            },
+        };
+        let (store, lookups, _fetched) = MissHostStore::with_hit(hit);
+        worker.attach_store(Some(Box::new(store)));
+
+        // Holder occupies 10 pages (6 free): the inbound restore needs 8 inbound
+        // pages + 2 reserved tail pages = 10 > 6 pages and defers on Capacity.
+        let (holder, _gh) =
+            harness.incoming_with_boundaries(make_tokens(0, page_tokens * 9), vec![], 16);
+        tx.send(vec![holder]).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 1);
+
+        let (inbound_req, _gi) = harness.incoming_with_boundaries(prompt, vec![], 1);
+        let inbound_key = Worker::pending_plan_key(&inbound_req);
+        tx.send(vec![inbound_req]).unwrap();
+        let _ = worker.admit().unwrap();
+
+        assert!(
+            lookups.load(Ordering::Relaxed) >= 1,
+            "host store lookup must have run before inbound Capacity deferral"
+        );
+        assert_eq!(worker.pending.len(), 1);
+        assert!(matches!(
+            worker.pending[0].blocked,
+            Some(AdmissionBlock::Capacity(_))
+        ));
+        assert!(
+            worker.pending[0].restore_wait.retry_at.is_some(),
+            "inbound Capacity path must enter restore_wait deferral while resources are in flight"
+        );
+        assert!(
+            worker.pending_admission_plans.contains_key(&inbound_key),
+            "host-store inbound Capacity deferral must preserve cached AdmissionPlan"
+        );
+    }
+
+    // Host-store inbound `Capacity` -> non-inbound fallback (`LookupOutcome::CapacityRejected`)
+    // when no snapshots are free (`snapshots = 0`) and `resources_in_flight() == false`:
+    // must reuse the already-built `plan` in place and admit cleanly.
+    {
+        let harness = TestHarness::new(4, 32, 0, 256);
+        let (mut worker, tx) = harness.worker(16);
+        let hit_tokens = 512u64;
+        let hit_pages = (hit_tokens as usize) / page_tokens;
+        let prompt = make_tokens(3, hit_tokens as usize + page_tokens);
+        let mut hist = crate::cache::PrefixHistory::new(harness.config.identity);
+        hist.append(&prompt, &[]).unwrap();
+        let hit_key = hist.key_at(hit_tokens).unwrap();
+        let hit = flare_selene::HostHit {
+            key: hit_key,
+            consumed_tokens: hit_tokens,
+            resident_tokens: 0,
+            pages: hit_pages,
+            bytes: 1 << 20,
+            tier: flare_selene::Tier::Dram,
+            estimated_seconds: 1e-6,
+            pooled: false,
+            chain: flare_selene::index::Match {
+                key: hit_key,
+                consumed_tokens: hit_tokens,
+                resident_tokens: 0,
+                nodes: vec![hit_key],
+                skip_pages: 0,
+                pages: hit_pages,
+            },
+        };
+        let (store, _lookups, _fetched) = MissHostStore::with_hit(hit);
+        worker.attach_store(Some(Box::new(store)));
+
+        let (req, _gr) = harness.incoming_with_boundaries(prompt, vec![], 1);
+        tx.send(vec![req]).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 1);
+        let admitted = worker.active[0].as_ref().expect("fallback admitted");
+        assert_eq!(
+            admitted.incoming.host_lookup_outcome,
+            Some(crate::offload::LookupOutcome::CapacityRejected)
+        );
+    }
+}
+
+#[test]
+fn skipped_invalid_burst_exceeding_scan_window_does_not_starve_warm_continuation() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let invalid_burst = PENDING_ADMISSION_SCAN_WINDOW + 16;
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(invalid_burst + 16);
+    let mut seq = 0u64;
+
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+
+    // Fill all 4 slots with active holders.
+    let mut holders = Vec::new();
+    let mut holder_batch = Vec::new();
+    for h in 0..4u32 {
+        let (inc, gen_h) = harness.incoming_with_boundaries(make_tokens(h, 32), vec![], 8);
+        holder_batch.push(inc);
+        holders.push(gen_h);
+    }
+    tx.send(holder_batch).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.active_count(), 4);
+
+    // Queue: [valid cold head, 144 invalid entries (> PENDING_ADMISSION_SCAN_WINDOW), warm cont].
+    let mut queued = Vec::with_capacity(invalid_burst + 2);
+    let mut invalid_gens = Vec::with_capacity(invalid_burst);
+    let (cold_head, _gc) =
+        harness.incoming_with_boundaries(make_tokens(3, page_tokens * 3), vec![], 4);
+    queued.push(cold_head);
+    for i in 0..invalid_burst {
+        let (mut bad, gbad) = if i % 2 == 0 {
+            harness.incoming_with_boundaries(make_tokens(2, 32), vec![], 0)
+        } else {
+            let (mut inc, g) = harness.incoming_with_boundaries(make_tokens(2, 32), vec![], 4);
+            inc.prompt.logprobs = true;
+            (inc, g)
+        };
+        if i % 2 == 0 {
+            bad.prompt.max_new_tokens = 0;
+        }
+        queued.push(bad);
+        invalid_gens.push(gbad);
+    }
+    let mut warm_cont = warm_prefix.clone();
+    warm_cont.extend(vec![2u32; 16]);
+    let (warm_req, _gw) = harness.incoming_with_boundaries(warm_cont, vec![warm_prefix.len()], 4);
+    queued.push(warm_req);
+    tx.send(queued).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), invalid_burst + 2);
+
+    // Free slot 0: the scan must skip all 144 invalid entries without exhausting
+    // `PENDING_ADMISSION_SCAN_WINDOW` and admit the warm continuation ahead of
+    // the cold head, leaving the invalid entries un-rejected in FIFO order.
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    let admitted = worker.active[0].as_ref().expect("slot 0 admitted");
+    assert_eq!(
+        worker
+            .scheduler
+            .request(admitted.request)
+            .unwrap()
+            .reused_prompt_tokens(),
+        warm_prefix.len() as u64,
+        "warm continuation behind >128 invalid entries must still be selected"
+    );
+    assert_eq!(
+        worker.pending.len(),
+        invalid_burst + 1,
+        "invalid entries behind cold head must stay queued in FIFO order"
+    );
+    for g in &mut invalid_gens {
+        assert!(
+            g.admission.try_recv().is_err(),
+            "invalid entries must not be rejected ahead of the older cold head"
+        );
+    }
+
+    // Free slot 1: cold head admits first, and the invalid burst then drains/rejects
+    // in FIFO order once it reaches `first_eligible`.
+    worker.active[1]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.pending.len(),
+        invalid_burst,
+        "after warm and cold head admit, invalid burst sits at queue head"
+    );
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(
+        worker.pending.is_empty(),
+        "all invalid entries must drain and reject once at first_eligible"
+    );
+    for g in &mut invalid_gens {
+        assert!(
+            matches!(g.admission.try_recv(), Ok(Err(_))),
+            "every invalid entry must receive an admission rejection"
+        );
+    }
+    drop(holders);
+}
+
+#[test]
+fn prioritized_churn_rank_and_bounded_starvation_regression() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let per_rank_slots = 16usize;
+    let cold_burst = 8usize;
+    let warm_queued = 24usize;
+    let total_queued = cold_burst + warm_queued;
+
+    let run = |force_fifo: bool| {
+        let harness = TestHarness::new(per_rank_slots, 1024, 128, 256);
+        let (mut worker, tx) = harness.worker(total_queued + per_rank_slots);
+        let mut seq = 0u64;
+
+        let mut warm_prefixes = Vec::new();
+        for s in 0..4u32 {
+            let mut prefix = make_tokens(s, page_tokens * 2);
+            prefix[0] = (s % 4) as u32;
+            prefix[page_tokens] = (s + 1) % 4;
+            seed_checkpoint(
+                &harness,
+                &mut worker,
+                &tx,
+                per_rank_slots,
+                &mut seq,
+                &prefix,
+            );
+            warm_prefixes.push(prefix);
+        }
+
+        let mut holders = Vec::new();
+        let mut holder_batch = Vec::new();
+        for h in 0..per_rank_slots {
+            let mut toks = vec![2u32; 32];
+            toks[0] = 2;
+            toks[1] = (h % 4) as u32;
+            let (inc, gen_h) = harness.incoming_with_boundaries(toks, vec![], 8);
+            holder_batch.push(inc);
+            holders.push(gen_h);
+        }
+        tx.send(holder_batch).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let mut queued = Vec::with_capacity(total_queued);
+        let mut queued_gens = Vec::with_capacity(total_queued);
+        for c in 0..cold_burst {
+            let mut cold = vec![3u32; page_tokens * 4];
+            cold[0] = 3;
+            cold[1] = (c % 4) as u32;
+            cold[2] = ((c / 4) % 4) as u32;
+            let (inc, gen_h) = harness.incoming_with_boundaries(cold, vec![], 1);
+            queued.push(inc);
+            queued_gens.push(gen_h);
+        }
+        for w in 0..warm_queued {
+            let prefix = &warm_prefixes[w % warm_prefixes.len()];
+            let mut cont = prefix.clone();
+            cont.extend(vec![(w % 4) as u32; 16]);
+            let (inc, gen_h) = harness.incoming_with_boundaries(cont, vec![prefix.len()], 1);
+            queued.push(inc);
+            queued_gens.push(gen_h);
+        }
+        tx.send(queued).unwrap();
+        let _ = worker.admit().unwrap();
+
+        let mut warm_ranks = Vec::with_capacity(warm_queued);
+        let mut cold_ranks = Vec::with_capacity(cold_burst);
+        for rank in 0..total_queued {
+            let slot = rank % per_rank_slots;
+            worker.active[slot]
+                .as_ref()
+                .unwrap()
+                .incoming
+                .cancelled
+                .store(true, Ordering::Release);
+            if force_fifo {
+                worker.pending_admission_bypass_streak = PENDING_ADMISSION_FIFO_BYPASS_LIMIT;
+            }
+            let _ = worker.admit().unwrap();
+            let active = worker.active[slot].as_ref().expect("admitted");
+            let live = worker.scheduler.request(active.request).unwrap();
+            if live.reused_prompt_tokens() == (page_tokens * 2) as u64 {
+                warm_ranks.push(rank);
+            } else {
+                cold_ranks.push(rank);
+            }
+        }
+        drop(holders);
+        drop(queued_gens);
+        let warm_mean = warm_ranks.iter().sum::<usize>() as f64 / warm_ranks.len() as f64;
+        (warm_mean, cold_ranks[0])
+    };
+
+    let (fifo_warm_mean, fifo_first_cold) = run(true);
+    let (prio_warm_mean, prio_first_cold) = run(false);
+    assert_eq!(fifo_first_cold, 0);
+    assert_eq!(prio_first_cold, PENDING_ADMISSION_FIFO_BYPASS_LIMIT);
+    assert!(
+        prio_warm_mean < fifo_warm_mean,
+        "prioritized warm mean ({prio_warm_mean:.2}) must beat FIFO ({fifo_warm_mean:.2})"
+    );
+}
+
+#[test]
 #[ignore = "off-card CPU admission latency and churn rank microbenchmark"]
 fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
     let page_tokens = crate::model::testing::metadata().cache.page_tokens;
@@ -1945,8 +2326,14 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
         (avg_admit_us, warm_mean, warm_max, first_cold)
     };
 
-    // Measure side-by-side FIFO baseline vs prioritized admission across per-rank
+    // Measure prioritized admission against a same-head forced-FIFO reference
+    // (`force_fifo = true`, pinning `pending_admission_bypass_streak` to
+    // `PENDING_ADMISSION_FIFO_BYPASS_LIMIT` at this same build) across per-rank
     // queue depths matching DP4-EP4 C256 (64/rank) through C2048 (512/rank).
+    // For cross-commit A/B against an earlier commit, graft this benchmark
+    // function onto a clean scratch worktree of the baseline commit with zero
+    // baseline production edits and compare 3-run `--release --test-threads=1`
+    // medians.
     for (label, per_rank_slots, cold_burst, warm_queued, exact_warm) in [
         ("C256-r64", 64usize, 16usize, 48usize, false),
         ("C512-r128", 128usize, 32usize, 96usize, false),
@@ -1954,7 +2341,7 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
         ("C2048-r512", 512usize, 64usize, 192usize, false),
         ("C512-r128-exact", 128usize, 32usize, 96usize, true),
     ] {
-        let (fifo_us, fifo_warm_mean, fifo_warm_max, fifo_first_cold) =
+        let (same_head_fifo_us, fifo_warm_mean, fifo_warm_max, fifo_first_cold) =
             run_tier(per_rank_slots, cold_burst, warm_queued, exact_warm, true, 1);
         assert_eq!(
             fifo_first_cold, 0,
@@ -1972,8 +2359,9 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
             "FLARE_BENCH_CHURN label={label} slots={per_rank_slots} cold={cold_burst} warm={warm_queued} \
              batch_free=1 fifo_warm_mean={fifo_warm_mean:.2} prio_warm_mean={prio_warm_mean:.2} \
              fifo_warm_max={fifo_warm_max} prio_warm_max={prio_warm_max} first_cold_rank={first_cold} \
-             fifo_admit_us={fifo_us:.2} prio_admit_us={prio_us:.2} ratio={:.2}x",
-            prio_us / fifo_us.max(0.01)
+             same_head_fifo_us={same_head_fifo_us:.2} prio_admit_us={prio_us:.2} \
+             prio_vs_same_head_fifo={:.2}x",
+            prio_us / same_head_fifo_us.max(0.01)
         );
         assert_eq!(first_cold, PENDING_ADMISSION_FIFO_BYPASS_LIMIT);
         assert!(prio_warm_mean < fifo_warm_mean);
@@ -2053,4 +2441,64 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
     );
     assert_eq!(reused_followers, burst - 1);
     drop(gens);
+}
+
+#[test]
+#[ignore = "off-card CPU Capacity-retry AdmissionPlan reuse microbenchmark"]
+fn bench_capacity_retry_plan_reuse_non_store_and_host_store() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens; // 64
+    let retries = 256usize;
+
+    for (label, prompt_pages, with_store) in [
+        ("non-store-1024tok", 16usize, false),
+        ("host-store-1024tok", 16usize, true),
+        ("non-store-3840tok", 60usize, false),
+        ("host-store-3840tok", 60usize, true),
+    ] {
+        let prompt_len = page_tokens * prompt_pages;
+        // 4 slots, `prompt_pages + 4` total pages: holder occupies `prompt_pages / 2 + 2`
+        // pages, leaving fewer free pages than `prompt_pages + 1`, so each unblocked
+        // admission retry hits `Capacity` until the holder releases.
+        let total_pages = (prompt_pages + 4) as u32;
+        let holder_pages = prompt_pages / 2 + 1;
+        let harness = TestHarness::new(4, total_pages, 16, 256);
+        let (mut worker, tx) = harness.worker(16);
+        if with_store {
+            let (store, _lookups, _fetched) = MissHostStore::empty();
+            worker.attach_store(Some(Box::new(store)));
+        }
+
+        let (holder, _gh) = harness.incoming_with_boundaries(
+            make_tokens(0, page_tokens * holder_pages),
+            vec![],
+            16,
+        );
+        tx.send(vec![holder]).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 1);
+
+        let (retrying, _gr) =
+            harness.incoming_with_boundaries(make_tokens(1, prompt_len), vec![], 16);
+        tx.send(vec![retrying]).unwrap();
+        // Warm initial attempt so the first Capacity failure populates/drops the cache.
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.pending.len(), 1);
+
+        let start = std::time::Instant::now();
+        for _ in 0..retries {
+            worker.pending[0].blocked = None;
+            let _ = worker.admit().unwrap();
+            assert!(matches!(
+                worker.pending[0].blocked,
+                Some(AdmissionBlock::Capacity(_))
+            ));
+        }
+        let elapsed_us = start.elapsed().as_secs_f64() * 1e6;
+        let us_per_retry = elapsed_us / retries as f64;
+        eprintln!(
+            "FLARE_BENCH_CAPACITY_RETRY label={label} prompt_tokens={prompt_len} retries={retries} \
+             total_us={elapsed_us:.1} us_per_retry={us_per_retry:.2} cached_plans={}",
+            worker.pending_admission_plans.len()
+        );
+    }
 }

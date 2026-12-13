@@ -761,6 +761,11 @@ impl AdmissionPlan {
     pub(crate) fn has_prefix_hit(&self) -> bool {
         self.lookup.checkpoint.is_some()
     }
+    /// Cached GPU prefix lookup captured for this admission plan.
+    #[cfg(all(feature = "server", test, debug_assertions))]
+    pub(crate) fn lookup(&self) -> &Lookup {
+        &self.lookup
+    }
     /// Discards the local GPU prefix lookup so admission runs cold (`Init` + prefill).
     #[cfg(feature = "server")]
     pub(crate) fn clear_lookup(&mut self) {
@@ -2679,11 +2684,41 @@ impl RequestScheduler {
         inbound: Option<InboundRequest>,
         accounting: Option<CheckpointAccounting>,
     ) -> Result<Admitted> {
+        self.admit_planned_or_return(spec, plan, inbound, accounting)
+            .map_err(|(error, _plan)| error)
+    }
+
+    /// Admits a planned request, returning `Some(plan)` without cloning when
+    /// validation or capacity checks fail before any request state is allocated.
+    ///
+    /// On a pre-reservation `Capacity` failure where a cold fallback retry also
+    /// fails, the returned plan restores its original `lookup` so callers keyed
+    /// on `PrefixCheckpointCache::ready_generation` never observe an artificially
+    /// cleared lookup paired with an unchanged generation.
+    pub(crate) fn admit_planned_or_return(
+        &mut self,
+        spec: RequestSpec,
+        plan: AdmissionPlan,
+        inbound: Option<InboundRequest>,
+        accounting: Option<CheckpointAccounting>,
+    ) -> std::result::Result<Admitted, (crate::Error, Option<AdmissionPlan>)> {
         let AdmissionPlan {
             history,
             lookup,
             core_parameters,
         } = plan;
+        macro_rules! fail_with_plan {
+            ($err:expr) => {
+                return Err((
+                    $err,
+                    Some(AdmissionPlan {
+                        history,
+                        lookup,
+                        core_parameters,
+                    }),
+                ))
+            };
+        }
         // Lookups count once per admitted request, not per attempt of a waiting one.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
         let page_tokens = self.capabilities.page_tokens as u64;
@@ -2695,12 +2730,15 @@ impl RequestScheduler {
                 || inbound.pages as u64
                     != consumed / page_tokens - lookup.consumed_tokens / page_tokens
             {
-                return Err(
-                    "inbound checkpoint does not extend the admission plan's prefix history".into(),
+                fail_with_plan!(
+                    "inbound checkpoint does not extend the admission plan's prefix history".into()
                 );
             }
         }
-        let slot = self.free_slot()?;
+        let slot = match self.free_slot() {
+            Ok(slot) => slot,
+            Err(error) => fail_with_plan!(error),
+        };
         let consumed = inbound
             .as_ref()
             .map_or(lookup.consumed_tokens, |inbound| inbound.consumed_tokens);
@@ -2713,8 +2751,10 @@ impl RequestScheduler {
         } else {
             None
         };
-        if let Some(id) = pinned {
-            self.cache.pin(id)?;
+        if let Some(id) = pinned
+            && let Err(error) = self.cache.pin(id)
+        {
+            fail_with_plan!(error);
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
@@ -2724,10 +2764,12 @@ impl RequestScheduler {
             consumed,
         );
         if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
-            if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+            if let Some(id) = pinned
+                && let Err(error) = self.cache.unpin(id)
+            {
+                fail_with_plan!(error);
             }
-            return Err(crate::Error::admission(
+            fail_with_plan!(crate::Error::admission(
                 crate::AdmissionError::Context,
                 "request needs more KV pages than this server holds",
             ));
@@ -2747,18 +2789,36 @@ impl RequestScheduler {
             self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
         } {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                if let Err(unpin_error) = self.cache.unpin(id) {
+                    fail_with_plan!(unpin_error);
+                }
                 // A short prefix can pin more shared KV storage than it saves.
                 // When no other work can release storage, try a cold reservation.
                 if inbound.is_none()
-                    && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
+                    && matches!(
+                        error,
+                        crate::Error::Admission(crate::AdmissionError::Capacity(_))
+                    )
                     && !self.resources_in_flight()
                 {
-                    let cold = AdmissionPlan { history, lookup: Lookup::default(), core_parameters };
-                    return self.admit_planned_with_checkpoint_accounting(spec, cold, None, accounting);
+                    let original_lookup = lookup;
+                    let cold = AdmissionPlan {
+                        history,
+                        lookup: Lookup::default(),
+                        core_parameters,
+                    };
+                    return self
+                        .admit_planned_or_return(spec, cold, None, accounting)
+                        .map_err(|(cold_error, maybe_plan)| {
+                            let restored = maybe_plan.map(|mut cold_plan| {
+                                cold_plan.lookup = original_lookup;
+                                cold_plan
+                            });
+                            (cold_error, restored)
+                        });
                 }
             }
-            return Err(error);
+            fail_with_plan!(error);
         }
         let generation = self.slots[slot].generation + 1;
         let handle = RequestHandle {
@@ -2814,15 +2874,23 @@ impl RequestScheduler {
         };
         let mut checkpoints = match accounting {
             Some(accounting) => accounting,
-            None => CheckpointAccounting::for_epoch(self.cache.new_use_epoch()?, consumed as usize, spec.prompt.len()),
+            None => CheckpointAccounting::for_epoch(
+                self.cache.new_use_epoch().map_err(|error| (error, None))?,
+                consumed as usize,
+                spec.prompt.len(),
+            ),
         };
         checkpoints.clear_reservations();
         let demand_epoch = checkpoints.demand_epoch;
         if let Some(id) = lookup.checkpoint {
             if fresh_admission {
-                self.cache.touch_hit(id, demand_epoch)?;
+                self.cache
+                    .touch_hit(id, demand_epoch)
+                    .map_err(|error| (error, None))?;
             } else {
-                self.cache.touch(id, demand_epoch)?;
+                self.cache
+                    .touch(id, demand_epoch)
+                    .map_err(|error| (error, None))?;
             }
         }
         let suppressed_trailing_anchor = self.decide_suppressed_trailing_anchor(
@@ -2904,7 +2972,7 @@ impl RequestScheduler {
         });
         self.admissions += 1;
         if let Some(inbound) = &inbound {
-            let request = self.request(handle)?;
+            let request = self.request(handle).map_err(|error| (error, None))?;
             let role = if self.is_request_anchor_endpoint(request, inbound.consumed_tokens) {
                 RetentionRole::Anchor
             } else if request
