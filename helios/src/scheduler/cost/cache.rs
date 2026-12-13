@@ -114,6 +114,21 @@ impl CostCurveFingerprint {
         cache_dir.join(self.cache_file_name())
     }
 
+    /// Round a positive GPU power cap in watts to the nearest `10 W` bucket (`0` stays `0`).
+    pub(crate) fn quantize_power_cap_w(watts: u32) -> u32 {
+        quantize_power_cap_w(watts)
+    }
+
+    /// Return `true` when `configured_path` resolves as a fingerprint-isolated
+    /// cache directory (an existing directory, a path ending with a separator,
+    /// or a path without a file extension) rather than an explicit single-file
+    /// target.
+    pub(crate) fn is_directory_cache_path(configured_path: &Path) -> bool {
+        let raw = configured_path.to_string_lossy();
+        let ends_with_sep = raw.ends_with('/') || raw.ends_with('\\');
+        configured_path.is_dir() || ends_with_sep || configured_path.extension().is_none()
+    }
+
     /// Resolve a user-configured `--cost-cache-path` (either a directory or a file path)
     /// into a catalog-isolated cache file path.
     ///
@@ -122,11 +137,13 @@ impl CostCurveFingerprint {
     ///   `(package_digest, world_size, device_arch, power_cap_bucket_w, catalog_tag)` cleanly.
     /// - Explicit file paths (with an extension) are used directly for `"default"` and suffixed
     ///   with `.{catalog_tag}` before the extension for dual-catalog families (`"wide"`,
-    ///   `"narrow"`) so Wide and Narrow curves never overwrite each other.
+    ///   `"narrow"`) so Wide and Narrow curves never overwrite each other. Because explicit file
+    ///   paths map one slot per catalog tag, pointing two different packages, world sizes, or
+    ///   hardware envelopes at the same explicit file path overwrites the earlier occupant on
+    ///   save (loads remain fail-open via fingerprint validation); pass a directory path for
+    ///   multi-configuration isolation.
     pub(crate) fn resolve_cache_path(&self, configured_path: &Path) -> PathBuf {
-        let raw = configured_path.to_string_lossy();
-        let ends_with_sep = raw.ends_with('/') || raw.ends_with('\\');
-        if configured_path.is_dir() || ends_with_sep || configured_path.extension().is_none() {
+        if Self::is_directory_cache_path(configured_path) {
             return self.default_cache_path(configured_path);
         }
         if self.catalog_tag == "default" {
@@ -167,7 +184,6 @@ pub(crate) enum CostCurveRestoreFreshness {
     /// `Snapshot` / `Prefill` / `Decode` durations are immediately available
     /// while `stale_keys()` queues background verification probes whose first
     /// live sample replaces the seeded window and restores freshness.
-    #[cfg_attr(not(test), allow(dead_code))]
     StaleRefresh,
 }
 
@@ -189,6 +205,18 @@ impl Default for CostCurveCachePolicy {
             max_future_skew_s: MAX_FUTURE_CLOCK_SKEW_S,
             freshness: CostCurveRestoreFreshness::Fresh,
             overwrite_existing: false,
+        }
+    }
+}
+
+impl CostCurveCachePolicy {
+    /// Policy for production server boot: restores persisted durations for immediate Wave-1
+    /// use while marking entries stale so `stale_keys()` queues background verification and
+    /// clean shutdown never re-stamps un-reverified curves with a fresh TTL.
+    pub(crate) fn boot_stale_refresh() -> Self {
+        Self {
+            freshness: CostCurveRestoreFreshness::StaleRefresh,
+            ..Self::default()
         }
     }
 }
@@ -1054,6 +1082,26 @@ impl super::super::RequestScheduler {
         };
         self.import_cost_profile(&snapshot, expected, policy, now_unix_s)
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_cost_curve(&self, kind: GraphKind, nanos: u64) -> bool {
+        self.costs
+            .entries
+            .iter()
+            .any(|(key, est)| key.kind == kind && est.nanos == nanos)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measured_and_stale_cost_counts(&self) -> (usize, usize) {
+        let measured = self
+            .costs
+            .entries
+            .iter()
+            .filter(|(_, est)| est.nanos > 0)
+            .count();
+        let stale = self.costs.stale_keys().count();
+        (measured, stale)
+    }
 }
 
 #[cfg(feature = "server")]
@@ -1066,6 +1114,26 @@ impl super::super::SchedulerCatalog {
         now_unix_s: u64,
     ) -> CostCurveSnapshot {
         self.costs.export_cost_profile(fingerprint, now_unix_s)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cost_curve(&self, kind: GraphKind, nanos: u64) -> bool {
+        self.costs
+            .entries
+            .iter()
+            .any(|(key, est)| key.kind == kind && est.nanos == nanos)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measured_and_stale_cost_counts(&self) -> (usize, usize) {
+        let measured = self
+            .costs
+            .entries
+            .iter()
+            .filter(|(_, est)| est.nanos > 0)
+            .count();
+        let stale = self.costs.stale_keys().count();
+        (measured, stale)
     }
 
     /// Atomically persist a standby dual-catalog family's learned step curves.
@@ -1785,6 +1853,61 @@ mod tests {
             .prefill_duration(GraphKind::Prefill, 4096, 4096, 32_768)
             .unwrap();
         assert!(deep_4k > shallow_4k + 100_000_000);
+
+        // StaleRefresh (production boot policy) preserves the same Wave-1 17,792 checkpoint cut,
+        // 100% sibling reuse, and deep-context scaling while queuing restored curves for live
+        // re-verification and refusing to re-export unverified curves with a fresh timestamp.
+        let mut stale_restart = setup_scheduler();
+        let stale_policy = CostCurveCachePolicy {
+            freshness: CostCurveRestoreFreshness::StaleRefresh,
+            ..Default::default()
+        };
+        let stale_load = stale_restart.load_cost_profile_fail_open(
+            &cache_path,
+            &fp,
+            &stale_policy,
+            1_797_000_180,
+        );
+        assert_eq!(stale_load.applied_entries(), 6);
+        assert!(
+            stale_restart
+                .export_cost_profile(fp.clone(), 1_797_000_200)
+                .entries
+                .is_empty(),
+            "un-reverified StaleRefresh entries must not be exported before live observation"
+        );
+        let stale_h = stale_restart.admit(make_agent_spec(10)).unwrap();
+        assert_eq!(
+            stale_restart.checkpoint_cut(stale_restart.request(stale_h).unwrap()),
+            Some(17_792),
+            "StaleRefresh boot must still retain Wave-1 shared 17,792 Message checkpoint"
+        );
+        let stale_shallow_4k = stale_restart
+            .costs
+            .prefill_duration(GraphKind::Prefill, 4096, 4096, 0)
+            .unwrap();
+        let stale_deep_4k = stale_restart
+            .costs
+            .prefill_duration(GraphKind::Prefill, 4096, 4096, 32_768)
+            .unwrap();
+        assert!(stale_deep_4k > stale_shallow_4k + 100_000_000);
+        let mut stale_fence = 1u64;
+        drive_prefill_to_decode(&mut stale_restart, stale_h, &mut stale_fence, 200_000_000);
+        for u in 11..=14u32 {
+            let sh = stale_restart.admit(make_agent_spec(u)).unwrap();
+            assert_eq!(
+                stale_restart.request(sh).unwrap().admission_reused_tokens,
+                17_792
+            );
+            stale_restart.cancel(sh).unwrap();
+        }
+        assert!(
+            !stale_restart
+                .export_cost_profile(fp.clone(), 1_797_000_240)
+                .entries
+                .is_empty(),
+            "live Wave-1 observations must clear StaleRefresh so verified curves export cleanly"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

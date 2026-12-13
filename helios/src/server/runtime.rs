@@ -1402,12 +1402,12 @@ impl CostCacheBinding {
     ) -> crate::scheduler::CostCurveLoadOutcome {
         let fingerprint = self.fingerprint(config, catalog_tag);
         let cache_file = fingerprint.resolve_cache_path(&self.path);
-        let outcome = scheduler.load_cost_profile_fail_open(
-            &cache_file,
-            &fingerprint,
-            &crate::scheduler::CostCurveCachePolicy::default(),
-            unix_now_s(),
-        );
+        // Restore under `StaleRefresh` so Wave-1 durations are immediately usable while
+        // `stale_keys()` queues background verification and clean shutdown never re-stamps
+        // un-reverified curves with a fresh TTL.
+        let policy = crate::scheduler::CostCurveCachePolicy::boot_stale_refresh();
+        let outcome =
+            scheduler.load_cost_profile_fail_open(&cache_file, &fingerprint, &policy, unix_now_s());
         if self.log_to_stderr {
             match outcome {
                 crate::scheduler::CostCurveLoadOutcome::Applied {
@@ -1416,7 +1416,7 @@ impl CostCacheBinding {
                     ..
                 } => {
                     eprintln!(
-                        "cost-cache[{catalog_tag}]: restored {applied_entries} curve(s) from {} (unmatched={skipped_unmatched_entries}, arch={}, power_cap={}W)",
+                        "cost-cache[{catalog_tag}]: restored {applied_entries} curve(s) from {} (StaleRefresh, unmatched={skipped_unmatched_entries}, arch={}, power_cap={}W)",
                         cache_file.display(),
                         fingerprint.device_arch,
                         fingerprint.power_cap_bucket_w,
@@ -1458,6 +1458,21 @@ impl CostCacheBinding {
         self.write_snapshot_if_non_empty(&snapshot, &fingerprint, catalog_tag);
     }
 
+    /// When `--cost-cache-path` points to an explicit file (rather than a directory),
+    /// detect whether `cache_file` already holds valid curves for a different
+    /// configuration before overwriting it.
+    fn detect_foreign_overwrite(
+        &self,
+        cache_file: &std::path::Path,
+        fingerprint: &crate::scheduler::CostCurveFingerprint,
+    ) -> Option<crate::scheduler::CostCurveFingerprint> {
+        if crate::scheduler::CostCurveFingerprint::is_directory_cache_path(&self.path) {
+            return None;
+        }
+        let existing = crate::scheduler::CostCurveSnapshot::read_fail_open(cache_file).ok()?;
+        (existing.fingerprint != *fingerprint).then_some(existing.fingerprint)
+    }
+
     fn write_snapshot_if_non_empty(
         &self,
         snapshot: &crate::scheduler::CostCurveSnapshot,
@@ -1468,6 +1483,18 @@ impl CostCacheBinding {
             return;
         }
         let cache_file = fingerprint.resolve_cache_path(&self.path);
+        if self.log_to_stderr
+            && let Some(prev) = self.detect_foreign_overwrite(&cache_file, fingerprint)
+        {
+            eprintln!(
+                "warning: cost-cache[{catalog_tag}]: overwriting {} previously written for package={} world={} arch={} power_cap={}W; pass a directory to --cost-cache-path to isolate caches per configuration",
+                cache_file.display(),
+                prev.package_digest,
+                prev.world_size,
+                prev.device_arch,
+                prev.power_cap_bucket_w,
+            );
+        }
         match snapshot.write_atomic(&cache_file) {
             Ok(summary) if self.log_to_stderr => {
                 eprintln!(
@@ -1495,58 +1522,241 @@ fn unix_now_s() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbedGpu {
+    nvml_index: u32,
+    pci_location: Option<(u32, u32, u32)>,
+    name: String,
+    compute_capability: Option<(i32, i32)>,
+    power_limit_watts: Option<u32>,
+}
+
+impl ProbedGpu {
+    fn arch_label(&self) -> String {
+        match self.compute_capability {
+            Some((major, minor)) => format!("{}/sm_{major}{minor}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    fn normalized_power_w(&self) -> u32 {
+        self.power_limit_watts.filter(|&w| w > 0).unwrap_or(0)
+    }
+
+    fn quantized_power_bucket(&self) -> u32 {
+        crate::scheduler::CostCurveFingerprint::quantize_power_cap_w(self.normalized_power_w())
+    }
+}
+
+trait CostCacheHardwareProbe {
+    fn enumerate_gpus(&self) -> Vec<ProbedGpu>;
+    fn gpu_by_uuid(&self, uuid: &str) -> Option<ProbedGpu>;
+}
+
+struct NvmlHardwareProbe<'a>(&'a crate::nvml::Nvml);
+
+impl NvmlHardwareProbe<'_> {
+    fn inspect_device(&self, nvml_index: u32, dev: crate::nvml::Device) -> ProbedGpu {
+        let pci_location = self.0.device_pci_info(dev).ok().map(|p| p.pci_location());
+        let name = self
+            .0
+            .device_name(dev)
+            .unwrap_or_else(|_| "unknown".to_owned());
+        let compute_capability = self
+            .0
+            .device_cuda_compute_capability(dev)
+            .and_then(|res| res.ok());
+        let power_limit_watts = self
+            .0
+            .device_enforced_power_limit_watts(dev)
+            .and_then(|res| res.ok())
+            .filter(|&w| w > 0);
+        ProbedGpu {
+            nvml_index,
+            pci_location,
+            name,
+            compute_capability,
+            power_limit_watts,
+        }
+    }
+}
+
+impl CostCacheHardwareProbe for NvmlHardwareProbe<'_> {
+    fn enumerate_gpus(&self) -> Vec<ProbedGpu> {
+        let count = self.0.device_count().unwrap_or(0);
+        let mut gpus = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            if let Ok(dev) = self.0.device_by_index(idx) {
+                gpus.push(self.inspect_device(idx, dev));
+            }
+        }
+        gpus
+    }
+
+    fn gpu_by_uuid(&self, uuid: &str) -> Option<ProbedGpu> {
+        let c_uuid = std::ffi::CString::new(uuid).ok()?;
+        let dev = self.0.device_by_uuid(&c_uuid).ok()?;
+        let idx = self
+            .0
+            .device_index(dev)
+            .and_then(|res| res.ok())
+            .unwrap_or(u32::MAX);
+        Some(self.inspect_device(idx, dev))
+    }
+}
+
+fn resolve_cost_cache_hardware(
+    probe: &impl CostCacheHardwareProbe,
+    world_size: u32,
+    cuda_visible_devices: Option<&str>,
+    cuda_device_order: Option<&str>,
+) -> (String, u32) {
+    let max_devices = world_size.max(1) as usize;
+    let all_gpus = probe.enumerate_gpus();
+    let mut pci_ordered = all_gpus.clone();
+    pci_ordered.sort_by_key(|gpu| {
+        (
+            gpu.pci_location.unwrap_or((u32::MAX, u32::MAX, u32::MAX)),
+            gpu.nvml_index,
+        )
+    });
+    let host_homogeneous = pci_ordered.first().is_some_and(|first| {
+        let first_arch = first.arch_label();
+        let first_power = first.quantized_power_bucket();
+        pci_ordered.iter().skip(1).all(|gpu| {
+            gpu.arch_label() == first_arch && gpu.quantized_power_bucket() == first_power
+        })
+    });
+    let pci_bus_order =
+        cuda_device_order.is_some_and(|order| order.trim().eq_ignore_ascii_case("PCI_BUS_ID"));
+
+    let mut selected = Vec::with_capacity(max_devices);
+    let mut used_numeric_index = false;
+    let mut numeric_tokens = Vec::new();
+    let mut valid_numeric_indices = std::collections::BTreeSet::new();
+
+    if let Some(visible) = cuda_visible_devices {
+        let trimmed = visible.trim();
+        if trimmed.is_empty() {
+            return ("unknown".to_owned(), 0);
+        }
+        for raw in trimmed.split(',').map(str::trim) {
+            if selected.len() >= max_devices {
+                break;
+            }
+            if raw.is_empty() {
+                break;
+            }
+            if let Ok(idx) = raw.parse::<u32>() {
+                used_numeric_index = true;
+                let Some(gpu) = pci_ordered.get(idx as usize) else {
+                    // CUDA stops parsing CUDA_VISIBLE_DEVICES at the first invalid entry.
+                    break;
+                };
+                numeric_tokens.push(idx);
+                valid_numeric_indices.insert(idx);
+                selected.push(gpu.clone());
+            } else if raw.starts_with("GPU-") || raw.starts_with("MIG-") {
+                let Some(gpu) = probe.gpu_by_uuid(raw) else {
+                    break;
+                };
+                selected.push(gpu);
+            } else {
+                // Invalid / negative token (e.g. "-1", "NoDevFiles"): CUDA stops parsing here.
+                break;
+            }
+        }
+        if selected.is_empty() {
+            return ("unknown".to_owned(), 0);
+        }
+    } else {
+        used_numeric_index = true;
+        for (idx, gpu) in pci_ordered.iter().take(max_devices).enumerate() {
+            numeric_tokens.push(idx as u32);
+            valid_numeric_indices.insert(idx as u32);
+            selected.push(gpu.clone());
+        }
+        if selected.is_empty() {
+            return ("unknown".to_owned(), 0);
+        }
+    }
+
+    // When a heterogeneous host uses numeric CUDA_VISIBLE_DEVICES without
+    // CUDA_DEVICE_ORDER=PCI_BUS_ID, NVML cannot prove CUDA's FASTEST_FIRST ordinal
+    // permutation. If the selection covers every host GPU, the fleet set and minimum
+    // power cap are exact; otherwise isolate deterministically by selector so a
+    // subset never reuses curves recorded for a different GPU.
+    if used_numeric_index && !pci_bus_order && !host_homogeneous {
+        let all_host_selected =
+            !pci_ordered.is_empty() && valid_numeric_indices.len() == pci_ordered.len();
+        if all_host_selected {
+            let mut sigs: Vec<String> = pci_ordered.iter().map(ProbedGpu::arch_label).collect();
+            sigs.sort();
+            let power_w = pci_ordered
+                .iter()
+                .filter_map(|gpu| gpu.power_limit_watts.filter(|&w| w > 0))
+                .min()
+                .unwrap_or(0);
+            return (format!("heterogeneous[{}]", sigs.join("+")), power_w);
+        }
+        let selector = numeric_tokens
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        return (format!("unpinned-cuda-order({selector})"), 0);
+    }
+
+    let arch = selected[0].arch_label();
+    // Collective/lockstep latency tracks the lowest power-capped visible GPU in the fleet.
+    let power_w = selected
+        .iter()
+        .filter_map(|gpu| gpu.power_limit_watts.filter(|&w| w > 0))
+        .min()
+        .unwrap_or(0);
+    (arch, power_w)
+}
+
 fn detect_cost_cache_hardware(world_size: u32) -> (String, u32) {
     let Ok(nvml) = crate::nvml::Nvml::load() else {
         return ("unknown".to_owned(), 0);
     };
-    let max_devices = world_size.max(1) as usize;
-    let mut devices = Vec::with_capacity(max_devices);
-    if let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") {
-        for raw in visible.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if devices.len() >= max_devices {
-                break;
-            }
-            if let Ok(idx) = raw.parse::<u32>() {
-                if let Ok(dev) = nvml.device_by_index(idx) {
-                    devices.push(dev);
-                }
-            } else if raw.starts_with("GPU-")
-                && let Ok(c_uuid) = std::ffi::CString::new(raw)
-                && let Ok(dev) = nvml.device_by_uuid(&c_uuid)
-            {
-                devices.push(dev);
-            }
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let order = std::env::var("CUDA_DEVICE_ORDER").ok();
+    resolve_cost_cache_hardware(
+        &NvmlHardwareProbe(nvml),
+        world_size,
+        visible.as_deref(),
+        order.as_deref(),
+    )
+}
+
+/// Finalize single-worker shutdown after `worker.fail_all` and `executor.close()`,
+/// persisting live-verified step curves only when shutdown drained cleanly without error.
+fn finish_single_worker_shutdown(
+    worker: &mut Worker<'_>,
+    worker_config: &ModelConfig,
+    cost_cache: Option<&CostCacheBinding>,
+    worker_metrics: &super::metrics::Metrics,
+    error: Option<Error>,
+    mut shutdown: Shutdown,
+) -> Shutdown {
+    worker.close_store(&mut shutdown);
+    if shutdown.drained {
+        if error.is_none()
+            && shutdown.error.is_none()
+            && let Some(binding) = cost_cache
+        {
+            binding.save_scheduler(&worker.scheduler, worker_config, "default");
         }
+        let _ = worker.scheduler.release_after_shutdown(&shutdown);
+        worker_metrics.scheduler(worker.scheduler.stats());
     }
-    if devices.is_empty() {
-        let count = nvml.device_count().unwrap_or(1) as usize;
-        for idx in 0..max_devices.min(count.max(1)) {
-            if let Ok(dev) = nvml.device_by_index(idx as u32) {
-                devices.push(dev);
-            }
-        }
+    worker_metrics.pending.store(0, Ordering::Relaxed);
+    if shutdown.error.is_none() {
+        shutdown.error = error;
     }
-    let Some(&primary) = devices.first() else {
-        return ("unknown".to_owned(), 0);
-    };
-    let name = nvml
-        .device_name(primary)
-        .unwrap_or_else(|_| "unknown".to_owned());
-    let arch = match nvml.device_cuda_compute_capability(primary) {
-        Some(Ok((major, minor))) => format!("{name}/sm_{major}{minor}"),
-        _ => name,
-    };
-    // Collective/lockstep latency tracks the lowest power-capped visible GPU in the fleet.
-    let power_w = devices
-        .iter()
-        .filter_map(|&dev| {
-            nvml.device_enforced_power_limit_watts(dev)
-                .and_then(|res| res.ok())
-                .filter(|&w| w > 0)
-        })
-        .min()
-        .unwrap_or(0);
-    (arch, power_w)
+    shutdown
 }
 
 /// Build and configure a [`RequestScheduler`] from `config`, `manifest`, and `policy`.
@@ -1988,22 +2198,14 @@ impl ModelRuntime {
                     Error::execution(ExecutionError::Closed, "model runtime stopped")
                 });
                 worker.fail_all(&final_error);
-                let mut shutdown = executor.close();
-                worker.close_store(&mut shutdown);
-                if shutdown.drained {
-                    if error.is_none()
-                        && shutdown.error.is_none()
-                        && let Some(binding) = cost_cache.as_deref()
-                    {
-                        binding.save_scheduler(&worker.scheduler, &worker_config, "default");
-                    }
-                    let _ = worker.scheduler.release_after_shutdown(&shutdown);
-                    worker_metrics.scheduler(worker.scheduler.stats());
-                }
-                worker_metrics.pending.store(0, Ordering::Relaxed);
-                if shutdown.error.is_none() {
-                    shutdown.error = error;
-                }
+                let shutdown = finish_single_worker_shutdown(
+                    &mut worker,
+                    &worker_config,
+                    cost_cache.as_deref(),
+                    &worker_metrics,
+                    error,
+                    executor.close(),
+                );
                 *worker_finished.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
                 worker_finished.1.notify_all();
                 shutdown
@@ -10182,8 +10384,10 @@ mod tests {
         binding_240w.save_scheduler(&sched1, &single_cfg, "default");
         assert!(cache_file_240w.exists());
 
-        // 2. Fresh restart on the same binding restores every learned curve automatically at boot.
-        let sched2 = configure_scheduler_with_cost_cache(
+        // 2. Fresh restart on the same binding restores every learned curve automatically at boot
+        //    under `StaleRefresh`: durations are immediately active, queued in `stale_keys()`, and
+        //    excluded from export (leaving the on-disk file untouched) until re-observed live.
+        let mut sched2 = configure_scheduler_with_cost_cache(
             &single_cfg,
             &single_manifest,
             PolicyConfig::default(),
@@ -10191,12 +10395,59 @@ mod tests {
             "default",
         )
         .unwrap();
-        let restored_entries = sched2.export_cost_profile(fp_240w.clone(), 1).entries;
-        assert_eq!(restored_entries.len(), learned_entries.len());
-        for (before, after) in learned_entries.iter().zip(restored_entries.iter()) {
-            assert_eq!(before.key, after.key);
-            assert_eq!(before.nanos, after.nanos);
+        let (restored_measured, restored_stale) = sched2.measured_and_stale_cost_counts();
+        assert_eq!(restored_measured, learned_entries.len());
+        assert_eq!(restored_stale, learned_entries.len());
+        for learned in &learned_entries {
+            assert!(
+                sched2.has_cost_curve(learned.key.kind, learned.nanos),
+                "expected restored curve {:?}={} ns to be active on Wave 1",
+                learned.key.kind,
+                learned.nanos
+            );
         }
+        assert!(
+            sched2
+                .export_cost_profile(fp_240w.clone(), 1)
+                .entries
+                .is_empty(),
+            "un-reverified StaleRefresh curves must not re-export before live re-observation"
+        );
+        // Re-observing live clears `StaleRefresh` and makes the verified curves exportable again.
+        let _req2 = sched2.admit(make_spec(24, 11)).unwrap();
+        let mut fence2 = 1u64;
+        let mut now_ns2 = 2_000_000u64;
+        for _ in 0..8 {
+            let Some(_) = run_one_step(
+                &mut sched2,
+                req_cap,
+                &mut fence2,
+                &mut now_ns2,
+                &|kind| match kind {
+                    GraphKind::Init => 260_000,
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => 3_600_000,
+                    GraphKind::Snapshot => 410_000,
+                    GraphKind::Decode => 1_850_000,
+                    _ => 510_000,
+                },
+            ) else {
+                break;
+            };
+            if !sched2
+                .export_cost_profile(fp_240w.clone(), 2)
+                .entries
+                .is_empty()
+            {
+                break;
+            }
+        }
+        assert!(
+            !sched2
+                .export_cost_profile(fp_240w.clone(), 2)
+                .entries
+                .is_empty(),
+            "live re-observation must clear StaleRefresh so verified curves export cleanly"
+        );
 
         // 3. Different power-cap bucket (450 W vs 240 W) and different TP world size (TP=4 vs TP=1)
         //    each isolate into separate cache files and start cold cleanly (fail-open).
@@ -10209,11 +10460,9 @@ mod tests {
             "default",
         )
         .unwrap();
-        assert!(
-            sched_450w
-                .export_cost_profile(binding_450w.fingerprint(&single_cfg, "default"), 1)
-                .entries
-                .is_empty(),
+        assert_eq!(
+            sched_450w.measured_and_stale_cost_counts().0,
+            0,
             "450 W boot must not inherit 240 W persisted step curves"
         );
         let binding_tp4 = CostCacheBinding::for_test(dir.clone(), 4, "RTX PRO 6000/sm_120", 240);
@@ -10225,11 +10474,9 @@ mod tests {
             "default",
         )
         .unwrap();
-        assert!(
-            sched_tp4
-                .export_cost_profile(binding_tp4.fingerprint(&single_cfg, "default"), 1)
-                .entries
-                .is_empty(),
+        assert_eq!(
+            sched_tp4.measured_and_stale_cost_counts().0,
+            0,
             "TP=4 boot must not inherit TP=1 persisted step curves"
         );
 
@@ -10360,29 +10607,530 @@ mod tests {
             )
             .unwrap();
         let (_, restarted_wide) = restarted_dual.unwrap();
-        let narrow_restored = restarted_narrow.export_cost_profile(fp_narrow, 1).entries;
-        let wide_restored = restarted_wide.export_cost_profile(fp_wide, 1).entries;
         assert!(
-            narrow_restored.iter().any(|e| {
-                matches!(e.key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                    && e.nanos == 111_000
-            }),
-            "Narrow restart must restore its own 111 us Prefill curve: {narrow_restored:?}"
+            restarted_narrow.has_cost_curve(GraphKind::Prefill, 111_000)
+                || restarted_narrow.has_cost_curve(GraphKind::TerminalPrefill, 111_000),
+            "Narrow restart must restore its own 111 us Prefill curve under StaleRefresh"
         );
         assert!(
-            wide_restored.iter().any(|e| {
-                matches!(e.key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                    && e.nanos == 999_000
-            }),
-            "Wide restart must restore its own 999 us Prefill curve: {wide_restored:?}"
+            restarted_wide.has_cost_curve(GraphKind::Prefill, 999_000)
+                || restarted_wide.has_cost_curve(GraphKind::TerminalPrefill, 999_000),
+            "Wide restart must restore its own 999 us Prefill curve under StaleRefresh"
         );
         assert!(
-            !narrow_restored.iter().any(|e| e.nanos == 999_000),
+            !restarted_narrow.has_cost_curve(GraphKind::Prefill, 999_000)
+                && !restarted_narrow.has_cost_curve(GraphKind::TerminalPrefill, 999_000),
             "Wide curves must never leak into Narrow catalog"
         );
         assert!(
-            !wide_restored.iter().any(|e| e.nanos == 111_000),
+            !restarted_wide.has_cost_curve(GraphKind::Prefill, 111_000)
+                && !restarted_wide.has_cost_curve(GraphKind::TerminalPrefill, 111_000),
             "Narrow curves must never leak into Wide catalog"
+        );
+        assert_eq!(
+            restarted_narrow.measured_and_stale_cost_counts().0,
+            restarted_narrow.measured_and_stale_cost_counts().1,
+            "all restored Narrow curves must start queued in stale_keys()"
+        );
+        assert_eq!(
+            restarted_wide.measured_and_stale_cost_counts().0,
+            restarted_wide.measured_and_stale_cost_counts().1,
+            "all restored Wide curves must start queued in stale_keys()"
+        );
+        assert!(
+            restarted_narrow
+                .export_cost_profile(fp_narrow, 1)
+                .entries
+                .is_empty()
+        );
+        assert!(
+            restarted_wide
+                .export_cost_profile(fp_wide, 1)
+                .entries
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_worker_shutdown_hook_persists_only_on_clean_drained_exit() {
+        use crate::cache::Fence;
+        use crate::execution::{CompletionRecord, ExecutionTiming};
+        use crate::model::ParallelismContract;
+        use crate::scheduler::{PolicyConfig, RequestSpec, SchedulerLimits};
+        use sha2::{Digest, Sha256};
+
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 128,
+            contract: crate::model::testing::metadata(),
+            identity: [73; 32],
+            model_id: "cost-cache-shutdown-hook".into(),
+            limits: SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 128,
+                prefill_chunk_size: 64,
+                pages: 32,
+                snapshots: 16,
+            },
+            eos_token_ids: vec![0],
+            sampling_defaults: Default::default(),
+            sampling_ranges: Default::default(),
+            max_new_tokens: 16,
+            speculative_widths: (1..=8).collect(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 32,
+            decode_weight_bytes: 0,
+            parallelism: ParallelismContract::Tp,
+        };
+        let manifest = crate::model::testing::manifest(&config);
+
+        let dir = std::env::temp_dir().join(format!(
+            "helios-cost-cache-shutdown-hook-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vocab: tokenizers::models::bpe::Vocab = [("<eos>", 0u32), ("a", 1u32)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tpl_bytes = b"{% mark %}{{ messages[0].content }}";
+        let tpl_path = dir.join("chat.jinja");
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let frontend = Arc::new(
+            crate::frontend::Frontend::load(
+                crate::frontend::FrontendAssets {
+                    tokenizer: crate::frontend::Asset {
+                        range: None,
+                        path: tok_path,
+                        sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                    },
+                    tokens: Default::default(),
+                    chat_template: Some(crate::frontend::Asset {
+                        range: None,
+                        path: tpl_path,
+                        sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                    }),
+                },
+                Default::default(),
+            )
+            .unwrap(),
+        );
+
+        let cache_dir = dir.join("cache");
+        let binding = CostCacheBinding::for_test(cache_dir.clone(), 1, "RTX PRO 6000/sm_120", 240);
+        let fp = binding.fingerprint(&config, "default");
+        let cache_file = fp.resolve_cache_path(&cache_dir);
+
+        let make_observed_scheduler = || {
+            let mut sched = configure_scheduler_with_cost_cache(
+                &config,
+                &manifest,
+                PolicyConfig::default(),
+                Some(&binding),
+                "default",
+            )
+            .unwrap();
+            let _req = sched
+                .admit(RequestSpec {
+                    prompt: vec![1; 24],
+                    message_boundaries: Vec::new(),
+                    conditioning: Vec::new(),
+                    max_new_tokens: 4,
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                })
+                .unwrap();
+            let req_cap = config.limits.request_capacity();
+            let mut fence = 1u64;
+            let mut now_ns = 1_000_000u64;
+            for _ in 0..4 {
+                sched.advance_to(now_ns).unwrap();
+                let Some(plan) = sched.plan() else {
+                    break;
+                };
+                let f = Fence(fence);
+                sched.commit(&plan, f).unwrap();
+                let mut records = vec![CompletionRecord::default(); req_cap];
+                let mut produced_output = false;
+                for (row, lane) in plan.lanes.iter().enumerate() {
+                    let r = sched.request(lane.request).unwrap();
+                    let lane_kind = plan.lane_kind(row);
+                    let end = lane.start_position + lane.tokens as u64;
+                    let emitted = match lane_kind {
+                        GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                            usize::from(end == r.prompt_tokens as u64)
+                        }
+                        GraphKind::Decode | GraphKind::Resume => 1,
+                        _ => 0,
+                    };
+                    if emitted > 0 {
+                        produced_output = true;
+                    }
+                    let consumed = if matches!(
+                        lane_kind,
+                        GraphKind::Init
+                            | GraphKind::Restore
+                            | GraphKind::Snapshot
+                            | GraphKind::Vision
+                    ) {
+                        r.consumed_tokens
+                    } else {
+                        end
+                    };
+                    let generated = r.generated_tokens + emitted as u32;
+                    records[lane.request.slot as usize] = CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: f.0 as i64,
+                        consumed_tokens: consumed as i64,
+                        generated_tokens: generated as i64,
+                        token_id: if emitted > 0 { 42 } else { -1 },
+                        status: if emitted > 0 && generated == 4 { 2 } else { 1 },
+                        ..Default::default()
+                    };
+                }
+                now_ns += 750_000;
+                sched.advance_to(now_ns).unwrap();
+                let mut exec_timing = ExecutionTiming::default();
+                exec_timing.gpu_ns[0] = Some(750_000);
+                sched.complete(f, &records, exec_timing).unwrap();
+                if produced_output {
+                    for lane in &plan.lanes {
+                        let _ = sched.published_output(lane.request, f);
+                    }
+                }
+                fence += 1;
+                if sched.export_cost_profile(fp.clone(), 1).entries.len() >= 2 {
+                    break;
+                }
+            }
+            assert!(!sched.export_cost_profile(fp.clone(), 1).entries.is_empty());
+            sched
+        };
+
+        let run_hook = |sched: RequestScheduler, error: Option<Error>, shutdown: Shutdown| {
+            let stop = Arc::new(AtomicBool::new(true));
+            let metrics = Arc::new(crate::server::metrics::Metrics::with_request_capacity(
+                config.limits.pages,
+                config.contract.cache.page_tokens,
+                config.decode_weight_bytes,
+                config.completion_token_capacity,
+                config.limits.request_capacity(),
+            ));
+            let (_tx, rx) = mpsc::sync_channel(4);
+            let (_admin_tx, admin_rx) = mpsc::channel();
+            let mut worker = Worker::new(
+                &config,
+                &frontend,
+                &stop,
+                &metrics,
+                sched,
+                rx,
+                admin_rx,
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+                4,
+            );
+            finish_single_worker_shutdown(
+                &mut worker,
+                &config,
+                Some(&binding),
+                &metrics,
+                error,
+                shutdown,
+            )
+        };
+
+        // 1. Undrained shutdown must NOT persist.
+        let out_undrained = run_hook(
+            make_observed_scheduler(),
+            None,
+            Shutdown {
+                drained: false,
+                error: None,
+            },
+        );
+        assert!(!out_undrained.drained);
+        assert!(!cache_file.exists());
+
+        // 2. Worker error must NOT persist even when drained.
+        let out_worker_err = run_hook(
+            make_observed_scheduler(),
+            Some(Error::execution(
+                ExecutionError::Worker,
+                "simulated failure",
+            )),
+            Shutdown {
+                drained: true,
+                error: None,
+            },
+        );
+        assert!(out_worker_err.error.is_some());
+        assert!(!cache_file.exists());
+
+        // 3. Executor shutdown error must NOT persist even when drained.
+        let out_shutdown_err = run_hook(
+            make_observed_scheduler(),
+            None,
+            Shutdown {
+                drained: true,
+                error: Some(Error::execution(ExecutionError::Worker, "close error")),
+            },
+        );
+        assert!(out_shutdown_err.error.is_some());
+        assert!(!cache_file.exists());
+
+        // 4. Clean drained shutdown with zero errors MUST persist via production hook.
+        let out_clean = run_hook(
+            make_observed_scheduler(),
+            None,
+            Shutdown {
+                drained: true,
+                error: None,
+            },
+        );
+        assert!(out_clean.drained && out_clean.error.is_none());
+        assert!(
+            cache_file.exists(),
+            "clean drained single-worker shutdown must persist cost curves"
+        );
+        let saved_before = crate::scheduler::CostCurveSnapshot::read_fail_open(&cache_file)
+            .expect("persisted snapshot must parse cleanly");
+        assert!(!saved_before.entries.is_empty());
+
+        // 5. Idle restart + clean shutdown must NOT overwrite or re-stamp un-reverified curves.
+        let restored_idle = configure_scheduler_with_cost_cache(
+            &config,
+            &manifest,
+            PolicyConfig::default(),
+            Some(&binding),
+            "default",
+        )
+        .unwrap();
+        assert!(restored_idle.measured_and_stale_cost_counts().0 > 0);
+        assert_eq!(
+            restored_idle.measured_and_stale_cost_counts().0,
+            restored_idle.measured_and_stale_cost_counts().1
+        );
+        let original_bytes = std::fs::read(&cache_file).unwrap();
+        let _ = run_hook(
+            restored_idle,
+            None,
+            Shutdown {
+                drained: true,
+                error: None,
+            },
+        );
+        assert_eq!(
+            std::fs::read(&cache_file).unwrap(),
+            original_bytes,
+            "idle restart under StaleRefresh must preserve original on-disk file without re-stamping"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_cost_cache_hardware_handles_pci_order_uuids_mig_and_heterogeneous_hosts() {
+        struct MockProbe {
+            gpus: Vec<ProbedGpu>,
+            uuids: std::collections::HashMap<String, ProbedGpu>,
+        }
+        impl CostCacheHardwareProbe for MockProbe {
+            fn enumerate_gpus(&self) -> Vec<ProbedGpu> {
+                self.gpus.clone()
+            }
+            fn gpu_by_uuid(&self, uuid: &str) -> Option<ProbedGpu> {
+                self.uuids.get(uuid).cloned()
+            }
+        }
+
+        let rtx_pro = |nvml_index, bus, power| ProbedGpu {
+            nvml_index,
+            pci_location: Some((0, bus, 0)),
+            name: "RTX PRO 6000".into(),
+            compute_capability: Some((12, 0)),
+            power_limit_watts: power,
+        };
+        let rtx_5090 = |nvml_index, bus, power| ProbedGpu {
+            nvml_index,
+            pci_location: Some((0, bus, 0)),
+            name: "RTX 5090".into(),
+            compute_capability: Some((12, 0)),
+            power_limit_watts: power,
+        };
+
+        // 1. Homogeneous 4x fleet: order-invariant regardless of CUDA_DEVICE_ORDER.
+        let homogeneous = MockProbe {
+            gpus: vec![
+                rtx_pro(0, 0x01, Some(240)),
+                rtx_pro(1, 0x21, Some(240)),
+                rtx_pro(2, 0x81, Some(240)),
+                rtx_pro(3, 0xa1, Some(240)),
+            ],
+            uuids: Default::default(),
+        };
+        assert_eq!(
+            resolve_cost_cache_hardware(&homogeneous, 4, None, None),
+            ("RTX PRO 6000/sm_120".into(), 240)
+        );
+        assert_eq!(
+            resolve_cost_cache_hardware(&homogeneous, 2, Some("2,3"), None),
+            ("RTX PRO 6000/sm_120".into(), 240)
+        );
+
+        // 2. Heterogeneous host with inverted NVML vs PCI bus order:
+        //    NVML index 0 is bus 0x81 (RTX PRO 6000 @ 240 W),
+        //    NVML index 1 is bus 0x01 (RTX 5090 @ 450 W).
+        let gpu_uuid = "GPU-11111111-2222-3333-4444-555555555555";
+        let mig_uuid = "MIG-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let mig_gpu = ProbedGpu {
+            nvml_index: u32::MAX,
+            pci_location: None,
+            name: "H100 3g.40gb".into(),
+            compute_capability: Some((9, 0)),
+            power_limit_watts: None,
+        };
+        let mut uuids = std::collections::HashMap::new();
+        uuids.insert(gpu_uuid.into(), rtx_pro(0, 0x81, Some(240)));
+        uuids.insert(mig_uuid.into(), mig_gpu);
+        let hetero = MockProbe {
+            gpus: vec![rtx_pro(0, 0x81, Some(240)), rtx_5090(1, 0x01, Some(450))],
+            uuids,
+        };
+
+        // Under PCI_BUS_ID, CUDA ordinal 0 is bus 0x01 (RTX 5090), ordinal 1 is bus 0x81 (RTX PRO 6000).
+        assert_eq!(
+            resolve_cost_cache_hardware(&hetero, 1, Some("0"), Some("PCI_BUS_ID")),
+            ("RTX 5090/sm_120".into(), 450)
+        );
+        assert_eq!(
+            resolve_cost_cache_hardware(&hetero, 1, Some("1"), Some("PCI_BUS_ID")),
+            ("RTX PRO 6000/sm_120".into(), 240)
+        );
+        // Fleet min power tracks the lowest power-capped visible GPU.
+        assert_eq!(
+            resolve_cost_cache_hardware(&hetero, 2, Some("0,1"), Some("PCI_BUS_ID")),
+            ("RTX 5090/sm_120".into(), 240)
+        );
+
+        // Under unset / FASTEST_FIRST on a heterogeneous host, proper subsets isolate
+        // deterministically without mis-attributing PCI index 0 to FASTEST_FIRST ordinal 0.
+        let sub0 = resolve_cost_cache_hardware(&hetero, 1, Some("0"), None);
+        let sub1 = resolve_cost_cache_hardware(&hetero, 1, Some("1"), Some("FASTEST_FIRST"));
+        assert_eq!(sub0, ("unpinned-cuda-order(0)".into(), 0));
+        assert_eq!(sub1, ("unpinned-cuda-order(1)".into(), 0));
+        assert_ne!(sub0, sub1);
+        // Selecting all host GPUs knows the exact set and minimum fleet power cap.
+        assert_eq!(
+            resolve_cost_cache_hardware(&hetero, 2, Some("0,1"), None),
+            (
+                "heterogeneous[RTX 5090/sm_120+RTX PRO 6000/sm_120]".into(),
+                240
+            )
+        );
+
+        // GPU- and MIG- UUID entries resolve directly regardless of CUDA_DEVICE_ORDER.
+        assert_eq!(
+            resolve_cost_cache_hardware(&hetero, 1, Some(gpu_uuid), None),
+            ("RTX PRO 6000/sm_120".into(), 240)
+        );
+        assert_eq!(
+            resolve_cost_cache_hardware(&hetero, 1, Some(mig_uuid), None),
+            ("H100 3g.40gb/sm_90".into(), 0)
+        );
+
+        // Empty or negative CUDA_VISIBLE_DEVICES hides GPUs (never silently falls back to GPU 0),
+        // and invalid trailing tokens truncate parsing just like the CUDA runtime.
+        assert_eq!(
+            resolve_cost_cache_hardware(&homogeneous, 1, Some(""), None),
+            ("unknown".into(), 0)
+        );
+        assert_eq!(
+            resolve_cost_cache_hardware(&homogeneous, 1, Some("-1"), None),
+            ("unknown".into(), 0)
+        );
+        assert_eq!(
+            resolve_cost_cache_hardware(&hetero, 2, Some("0,-1,1"), Some("PCI_BUS_ID")),
+            ("RTX 5090/sm_120".into(), 450)
+        );
+
+        // Smoke-check live CostCacheBinding::detect (fail-open with or without NVML installed).
+        let detected =
+            CostCacheBinding::detect(std::path::PathBuf::from("/tmp/cost-cache"), 1, false);
+        assert!(!detected.device_arch.is_empty());
+    }
+
+    #[test]
+    fn explicit_file_cost_cache_detects_foreign_fingerprint_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "helios-cost-cache-foreign-overwrite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let explicit_file = dir.join("shared.helios-cache");
+        let fp_240w = crate::scheduler::CostCurveFingerprint::new(
+            "pkg-a",
+            1,
+            "RTX PRO 6000/sm_120",
+            240,
+            "default",
+        );
+        let fp_450w = crate::scheduler::CostCurveFingerprint::new(
+            "pkg-a",
+            1,
+            "RTX PRO 6000/sm_120",
+            450,
+            "default",
+        );
+        let snapshot = crate::scheduler::CostCurveSnapshot {
+            fingerprint: fp_240w.clone(),
+            saved_at_unix_s: 1_797_000_000,
+            entries: Vec::new(),
+        };
+        snapshot.write_atomic(&explicit_file).unwrap();
+
+        let file_binding =
+            CostCacheBinding::for_test(explicit_file.clone(), 1, "RTX PRO 6000/sm_120", 450);
+        assert_eq!(
+            file_binding.detect_foreign_overwrite(&explicit_file, &fp_240w),
+            None,
+            "same-fingerprint refresh must not trigger foreign overwrite warning"
+        );
+        assert_eq!(
+            file_binding.detect_foreign_overwrite(&explicit_file, &fp_450w),
+            Some(fp_240w.clone()),
+            "explicit file save must detect pre-existing foreign configuration"
+        );
+
+        let dir_binding = CostCacheBinding::for_test(dir.clone(), 1, "RTX PRO 6000/sm_120", 450);
+        assert_eq!(
+            dir_binding.detect_foreign_overwrite(&explicit_file, &fp_450w),
+            None,
+            "directory-mode caches isolate by fingerprint and never trigger foreign overwrite"
+        );
+        assert_ne!(
+            fp_240w.resolve_cache_path(&dir),
+            fp_450w.resolve_cache_path(&dir)
         );
 
         let _ = std::fs::remove_dir_all(&dir);
