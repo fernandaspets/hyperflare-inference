@@ -4,7 +4,8 @@
 
 //! Physical layout of v4 records. The packet payload is opaque to Selene.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
 
 use super::{
     record::RankSizes,
@@ -14,6 +15,73 @@ use super::{
 use crate::{Result, geometry::invalid};
 use prost::Message;
 
+#[inline]
+fn profile_hash_seed() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::sync::OnceLock;
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| RandomState::new().hash_one(0x9E37_79B9_7F4A_7C15u64))
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_profile_bytes(seed: u64, bytes: &[u8]) -> u64 {
+    let mut acc = seed ^ (bytes.len() as u64);
+    if bytes.len() == 32 {
+        let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+        let w1 = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+        let w2 = u64::from_ne_bytes(bytes[16..24].try_into().unwrap());
+        let w3 = u64::from_ne_bytes(bytes[24..32].try_into().unwrap());
+        acc = mix64(acc ^ w0);
+        acc = mix64(acc ^ w1);
+        acc = mix64(acc ^ w2);
+        return mix64(acc ^ w3);
+    }
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let w = u64::from_ne_bytes(chunk.try_into().unwrap());
+        acc = mix64(acc ^ w);
+    }
+    for &b in chunks.remainder() {
+        acc = mix64(acc ^ u64::from(b));
+    }
+    acc
+}
+
+#[derive(Clone, Copy)]
+struct ProfileBuildHasher(u64);
+
+struct ProfileHasher(u64);
+
+impl Hasher for ProfileHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = hash_profile_bytes(self.0, bytes);
+    }
+}
+
+impl BuildHasher for ProfileBuildHasher {
+    type Hasher = ProfileHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        ProfileHasher(self.0)
+    }
+}
+
 /// Header version byte for v4 packed records (raw records use `record::VERSION = 3`).
 pub const REVISION: u32 = 4;
 pub const MAX_DIRECTORY: usize = 2 * 1024 * 1024;
@@ -22,10 +90,7 @@ pub const MAX_RANKS: usize = 64;
 
 /// Whether a record tail with `pages`, optional `row`, and `ranks` fits within `MAX_UNITS`.
 pub(crate) fn fits_units(pages: usize, row: bool, ranks: usize) -> bool {
-    pages
-        .saturating_add(usize::from(row))
-        .saturating_mul(ranks)
-        <= MAX_UNITS
+    pages.saturating_add(usize::from(row)).saturating_mul(ranks) <= MAX_UNITS
 }
 
 pub fn raw_reader() -> CodecCaps {
@@ -96,7 +161,14 @@ pub fn permits<'a>(
 }
 
 pub fn permits_offer(caps: Option<&CodecCaps>, offer: &PackedOffer) -> bool {
-    permits(caps, offer.units.iter().filter(|u| u.representation != Representation::Literal as i32).map(|u| &u.profile))
+    permits(
+        caps,
+        offer
+            .units
+            .iter()
+            .filter(|u| u.representation != Representation::Literal as i32)
+            .map(|u| &u.profile),
+    )
 }
 
 pub fn permits_holding(caps: Option<&CodecCaps>, packed: bool, profiles: &[Vec<u8>]) -> bool {
@@ -423,12 +495,51 @@ impl Layout {
         self.offer.units.get(self.pages[first]..stop)
     }
     pub fn required_profiles(&self, row: bool) -> Vec<Vec<u8>> {
-        const INLINE_CAP: usize = 8;
-        let mut inline: [&[u8]; INLINE_CAP] = [&[]; INLINE_CAP];
-        let mut inline_len = 0usize;
-        let mut overflow: Option<BTreeSet<&[u8]>> = None;
+        const SMALL_CAP: usize = 4;
+        const TABLE_SLOTS: usize = 32;
+        const TABLE_MASK: usize = TABLE_SLOTS - 1;
+        const TABLE_MAX_LEN: usize = 16;
+
+        enum Dedup<'a> {
+            Small {
+                items: [&'a [u8]; SMALL_CAP],
+                len: usize,
+            },
+            StackTable {
+                seed: u64,
+                slots: [Option<&'a [u8]>; TABLE_SLOTS],
+                items: [&'a [u8]; TABLE_MAX_LEN],
+                len: usize,
+            },
+            HeapSet(HashSet<&'a [u8], ProfileBuildHasher>),
+        }
+
+        #[inline]
+        fn stack_table_insert<'a>(
+            seed: u64,
+            slots: &mut [Option<&'a [u8]>; TABLE_SLOTS],
+            prof: &'a [u8],
+        ) -> bool {
+            let mut idx = (hash_profile_bytes(seed, prof) as usize) & TABLE_MASK;
+            loop {
+                match slots[idx] {
+                    None => {
+                        slots[idx] = Some(prof);
+                        return true;
+                    }
+                    Some(existing) if existing == prof => return false,
+                    Some(_) => idx = (idx + 1) & TABLE_MASK,
+                }
+            }
+        }
+
+        let units = self.units(0, self.page_count(), row).unwrap();
+        let mut dedup = Dedup::Small {
+            items: [&[]; SMALL_CAP],
+            len: 0,
+        };
         let mut last: Option<&[u8]> = None;
-        for unit in self.units(0, self.page_count(), row).unwrap() {
+        for unit in units {
             if unit.representation != Representation::Packet as i32 {
                 continue;
             }
@@ -437,38 +548,89 @@ impl Layout {
                 continue;
             }
             last = Some(prof);
-            if let Some(set) = overflow.as_mut() {
-                set.insert(prof);
-            } else if inline[..inline_len].contains(&prof) {
-                continue;
-            } else if inline_len < INLINE_CAP {
-                inline[inline_len] = prof;
-                inline_len += 1;
-            } else {
-                let mut set = BTreeSet::new();
-                for &existing in &inline {
-                    set.insert(existing);
+            match &mut dedup {
+                Dedup::Small { items, len } => {
+                    if items[..*len].contains(&prof) {
+                        continue;
+                    }
+                    if *len < SMALL_CAP {
+                        items[*len] = prof;
+                        *len += 1;
+                    } else {
+                        let seed = profile_hash_seed();
+                        let mut slots = [None; TABLE_SLOTS];
+                        let mut table_items: [&[u8]; TABLE_MAX_LEN] = [&[]; TABLE_MAX_LEN];
+                        for (i, &existing) in items.iter().enumerate() {
+                            stack_table_insert(seed, &mut slots, existing);
+                            table_items[i] = existing;
+                        }
+                        stack_table_insert(seed, &mut slots, prof);
+                        table_items[SMALL_CAP] = prof;
+                        dedup = Dedup::StackTable {
+                            seed,
+                            slots,
+                            items: table_items,
+                            len: SMALL_CAP + 1,
+                        };
+                    }
                 }
-                set.insert(prof);
-                overflow = Some(set);
+                Dedup::StackTable {
+                    seed,
+                    slots,
+                    items,
+                    len,
+                } => {
+                    if !stack_table_insert(*seed, slots, prof) {
+                        continue;
+                    }
+                    if *len < TABLE_MAX_LEN {
+                        items[*len] = prof;
+                        *len += 1;
+                    } else {
+                        let mut set =
+                            HashSet::with_capacity_and_hasher(32, ProfileBuildHasher(*seed));
+                        for &existing in items.iter() {
+                            set.insert(existing);
+                        }
+                        set.insert(prof);
+                        dedup = Dedup::HeapSet(set);
+                    }
+                }
+                Dedup::HeapSet(set) => {
+                    set.insert(prof);
+                }
             }
         }
-        if let Some(set) = overflow {
-            let mut out = Vec::with_capacity(set.len());
-            for prof in set {
-                out.push(prof.to_vec());
+        match dedup {
+            Dedup::Small { mut items, len } => {
+                let slice = &mut items[..len];
+                if slice.len() > 1 {
+                    slice.sort_unstable();
+                }
+                let mut out = Vec::with_capacity(slice.len());
+                for &prof in slice.iter() {
+                    out.push(prof.to_vec());
+                }
+                out
             }
-            out
-        } else {
-            let slice = &mut inline[..inline_len];
-            if slice.len() > 1 {
+            Dedup::StackTable { mut items, len, .. } => {
+                let slice = &mut items[..len];
                 slice.sort_unstable();
+                let mut out = Vec::with_capacity(slice.len());
+                for &prof in slice.iter() {
+                    out.push(prof.to_vec());
+                }
+                out
             }
-            let mut out = Vec::with_capacity(slice.len());
-            for &prof in slice.iter() {
-                out.push(prof.to_vec());
+            Dedup::HeapSet(set) => {
+                let mut sorted: Vec<&[u8]> = set.into_iter().collect();
+                sorted.sort_unstable();
+                let mut out = Vec::with_capacity(sorted.len());
+                for prof in sorted {
+                    out.push(prof.to_vec());
+                }
+                out
             }
-            out
         }
     }
 }
@@ -1299,6 +1461,185 @@ mod tests {
 
         eprintln!(
             "PACKED_BENCH layout_ms={layout_ms:.3} prof_ms={prof_ms:.3} perm_ms={perm_ms:.3} win_ms={win_ms:.3} chk=({chk_layout},{chk_prof},{chk_perm},{chk_win})"
+        );
+    }
+
+    #[test]
+    fn required_profiles_matches_reference_across_inline_and_overflow_cardinalities() {
+        let ranks = vec![RankSizes {
+            planes: vec![4096],
+            row_bytes: 4096,
+        }];
+        for &distinct in &[0usize, 1, 8, 9, 15, 16, 17, 24, 32, 64, 150] {
+            let pages = (distinct * 3).max(4);
+            let mut units = Vec::with_capacity(pages + 1);
+            for p in 0..pages {
+                let is_literal = distinct == 0 || (p % 7 == 5);
+                let prof = if is_literal {
+                    Vec::new()
+                } else {
+                    let id = (p.wrapping_mul(13).wrapping_add(5)) % distinct;
+                    let mut v = vec![0x40u8; 32];
+                    v[0] = (id as u8).wrapping_mul(37).wrapping_add(3);
+                    v[1] = (id >> 8) as u8;
+                    v[31] = (id & 0xff) as u8;
+                    v
+                };
+                units.push(PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: p as u64,
+                    stored_rank: 0,
+                    replicas: Vec::new(),
+                    representation: if is_literal {
+                        Representation::Literal as i32
+                    } else {
+                        Representation::Packet as i32
+                    },
+                    profile: prof,
+                    original_length: 4096,
+                    stored_length: if is_literal { 4096 } else { 1024 },
+                    stored_crc: if is_literal { 0 } else { 1 },
+                    original_crc: if is_literal { 0 } else { 2 },
+                    raw_xxh3: 0,
+                });
+            }
+            let row_literal = distinct == 0;
+            let row_prof = if row_literal {
+                Vec::new()
+            } else {
+                vec![0xFFu8; 32]
+            };
+            units.push(PackedUnit {
+                kind: Kind::Row as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                replicas: Vec::new(),
+                representation: if row_literal {
+                    Representation::Literal as i32
+                } else {
+                    Representation::Packet as i32
+                },
+                profile: row_prof,
+                original_length: 4096,
+                stored_length: if row_literal { 4096 } else { 1024 },
+                stored_crc: if row_literal { 0 } else { 3 },
+                original_crc: if row_literal { 0 } else { 4 },
+                raw_xxh3: 0,
+            });
+            let offer = PackedOffer {
+                first_page: 0,
+                units,
+            };
+            let layout = Layout::new(offer, &ranks, 0, pages as u32).unwrap();
+            for row in [false, true] {
+                let got = layout.required_profiles(row);
+                let want = reference_required_profiles(&layout, row);
+                assert_eq!(got, want, "mismatch for distinct={distinct}, row={row}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_packed_required_profiles_mixed_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let num_ranks = 4usize;
+        let tail_pages = 1024u32;
+        let ranks: Vec<RankSizes> = (0..num_ranks)
+            .map(|_| RankSizes {
+                planes: vec![4096],
+                row_bytes: 4096,
+            })
+            .collect();
+        let make_mixed = |distinct: usize| -> Layout {
+            let profiles: Vec<Vec<u8>> = (0..distinct)
+                .map(|i| {
+                    let mut p = vec![0xB0u8; 32];
+                    p[0] = (i as u8).wrapping_mul(29).wrapping_add(7);
+                    p[1] = (i >> 8) as u8;
+                    p[31] = i as u8;
+                    p
+                })
+                .collect();
+            let mut units = Vec::with_capacity((tail_pages as usize + 1) * num_ranks);
+            for p in 0..u64::from(tail_pages) {
+                for r in 0..num_ranks as u32 {
+                    let idx = ((p as usize).wrapping_mul(7) + r as usize) % distinct;
+                    units.push(PackedUnit {
+                        kind: Kind::Page as i32,
+                        logical_index: p,
+                        stored_rank: r,
+                        replicas: Vec::new(),
+                        representation: Representation::Packet as i32,
+                        profile: profiles[idx].clone(),
+                        original_length: 4096,
+                        stored_length: 1024,
+                        stored_crc: 1,
+                        original_crc: 2,
+                        raw_xxh3: 0,
+                    });
+                }
+            }
+            for r in 0..num_ranks as u32 {
+                units.push(PackedUnit {
+                    kind: Kind::Row as i32,
+                    logical_index: 0,
+                    stored_rank: r,
+                    replicas: Vec::new(),
+                    representation: Representation::Packet as i32,
+                    profile: profiles[r as usize % distinct].clone(),
+                    original_length: 4096,
+                    stored_length: 1024,
+                    stored_crc: 3,
+                    original_crc: 4,
+                    raw_xxh3: 0,
+                });
+            }
+            Layout::new(
+                PackedOffer {
+                    first_page: 0,
+                    units,
+                },
+                &ranks,
+                0,
+                tail_pages,
+            )
+            .unwrap()
+        };
+
+        let l12 = make_mixed(12);
+        let l32 = make_mixed(32);
+        let l128 = make_mixed(128);
+
+        let mut chk12 = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..1000 {
+            let p = black_box(&l12).required_profiles(true);
+            chk12 = chk12.wrapping_add(p.len() * 31 + usize::from(p[0][0]) + usize::from(p[11][0]));
+        }
+        let p12_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut chk32 = 0usize;
+        let t1 = Instant::now();
+        for _ in 0..1000 {
+            let p = black_box(&l32).required_profiles(true);
+            chk32 = chk32.wrapping_add(p.len() * 31 + usize::from(p[0][0]) + usize::from(p[31][0]));
+        }
+        let p32_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let mut chk128 = 0usize;
+        let t2 = Instant::now();
+        for _ in 0..1000 {
+            let p = black_box(&l128).required_profiles(true);
+            chk128 =
+                chk128.wrapping_add(p.len() * 31 + usize::from(p[0][0]) + usize::from(p[127][0]));
+        }
+        let p128_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "PACKED_MIXED_BENCH p12_ms={p12_ms:.3} p32_ms={p32_ms:.3} p128_ms={p128_ms:.3} chk=({chk12},{chk32},{chk128})"
         );
     }
 }
