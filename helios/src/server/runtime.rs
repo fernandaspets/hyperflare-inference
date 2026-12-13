@@ -3397,18 +3397,7 @@ impl<'a> Worker<'a> {
             entry.refreshed_generation = ready_gen;
         } else {
             #[cfg(all(test, debug_assertions))]
-            {
-                let live = self
-                    .scheduler
-                    .cache()
-                    .lookup(entry.plan.history())
-                    .expect("cached pending plan history matches scheduler cache");
-                debug_assert_eq!(
-                    (entry.plan.resident_tokens(), entry.plan.has_prefix_hit()),
-                    (live.consumed_tokens, live.checkpoint.is_some()),
-                    "pending_admission_plans ready_generation skipped refresh on stale cache state"
-                );
-            }
+            assert_cached_plan_lookup_parity(&self.scheduler, &entry.plan);
         }
         Some((entry.plan, entry.refreshed_generation))
     }
@@ -3424,9 +3413,11 @@ impl<'a> Worker<'a> {
     /// cold arrival bursts and protect resident checkpoints from eviction.
     ///
     /// Validation and unsupported-logprobs errors at `idx > first_eligible` are
-    /// skipped during priority scans so later invalid requests never jump ahead
-    /// of older eligible admissions; they surface in arrival order once they
-    /// become `first_eligible` or on a forced FIFO turn.
+    /// skipped during priority scans without consuming
+    /// [`PENDING_ADMISSION_SCAN_WINDOW`], so later invalid requests never jump
+    /// ahead of older eligible admissions and bursts of invalid requests cannot
+    /// starve valid warm continuations behind them; invalid entries surface in
+    /// arrival order once they become `first_eligible` or on a forced FIFO turn.
     fn select_pending_admission(
         &mut self,
         resources: (crate::cache::Fence, usize, usize, usize),
@@ -3524,10 +3515,6 @@ impl<'a> Worker<'a> {
                 if idx == first_eligible {
                     return Some((idx, false, None));
                 }
-                scanned += 1;
-                if scanned >= PENDING_ADMISSION_SCAN_WINDOW {
-                    break;
-                }
                 continue;
             }
             let prompt_tokens = incoming.prompt.tokens.len() as u64;
@@ -3547,18 +3534,7 @@ impl<'a> Worker<'a> {
                 }) {
                     if entry.refreshed_generation == ready_gen {
                         #[cfg(all(test, debug_assertions))]
-                        {
-                            let live = self
-                                .scheduler
-                                .cache()
-                                .lookup(entry.plan.history())
-                                .expect("cached pending plan history matches scheduler cache");
-                            debug_assert_eq!(
-                                (entry.plan.resident_tokens(), entry.plan.has_prefix_hit()),
-                                (live.consumed_tokens, live.checkpoint.is_some()),
-                                "pending_admission_plans ready_generation skipped refresh on stale cache state"
-                            );
-                        }
+                        assert_cached_plan_lookup_parity(&self.scheduler, &entry.plan);
                         (entry.plan.resident_tokens(), entry.plan.has_prefix_hit())
                     } else if self
                         .scheduler
@@ -3571,10 +3547,6 @@ impl<'a> Worker<'a> {
                         let _ = self.pending_admission_plans.remove(&key);
                         if idx == first_eligible {
                             return Some((idx, false, None));
-                        }
-                        scanned += 1;
-                        if scanned >= PENDING_ADMISSION_SCAN_WINDOW {
-                            break;
                         }
                         continue;
                     }
@@ -3601,10 +3573,6 @@ impl<'a> Worker<'a> {
                             if idx == first_eligible {
                                 // Oldest eligible entry fails in FIFO order.
                                 return Some((idx, false, None));
-                            }
-                            scanned += 1;
-                            if scanned >= PENDING_ADMISSION_SCAN_WINDOW {
-                                break;
                             }
                             continue;
                         }
@@ -3844,13 +3812,23 @@ impl<'a> Worker<'a> {
                 )
             } else {
                 let current_ready_gen = self.scheduler.cache().ready_generation();
+                let prompt_logprobs = spec.prompt_logprobs;
                 let planned = match cached_plan.take() {
-                    Some((mut plan, plan_gen)) if !spec.prompt_logprobs => {
+                    Some((mut plan, plan_gen)) if !prompt_logprobs => {
                         if plan_gen != current_ready_gen {
-                            self.scheduler
-                                .refresh_admission_plan_in_place(&mut plan)
-                                .map(|()| (plan, current_ready_gen))
+                            match self.scheduler.refresh_admission_plan_in_place(&mut plan) {
+                                Ok(()) => Ok((plan, current_ready_gen)),
+                                Err(_) => self
+                                    .scheduler
+                                    .plan_admission_with_core_parameters(
+                                        &spec,
+                                        &incoming.prompt.core_parameters,
+                                    )
+                                    .map(|plan| (plan, current_ready_gen)),
+                            }
                         } else {
+                            #[cfg(all(test, debug_assertions))]
+                            assert_cached_plan_lookup_parity(&self.scheduler, &plan);
                             Ok((plan, plan_gen))
                         }
                     }
@@ -3874,7 +3852,7 @@ impl<'a> Worker<'a> {
                                 None,
                             )
                         {
-                            if parked.is_none() && !spec.prompt_logprobs {
+                            if parked.is_none() && !prompt_logprobs {
                                 self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                             }
                             incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
@@ -3887,14 +3865,27 @@ impl<'a> Worker<'a> {
                             }
                             continue;
                         }
-                        self.scheduler
-                            .admit_planned_with_checkpoint_accounting(
-                                spec,
-                                plan,
-                                None,
-                                checkpoint_accounting,
-                            )
-                            .map(|admitted| HostAdmission::Admitted(admitted.handle, None))
+                        match self.scheduler.admit_planned_or_return(
+                            spec,
+                            plan,
+                            None,
+                            checkpoint_accounting,
+                        ) {
+                            Ok(admitted) => Ok(HostAdmission::Admitted(admitted.handle, None)),
+                            Err((error, maybe_plan)) => {
+                                if parked.is_none()
+                                    && !prompt_logprobs
+                                    && matches!(
+                                        error,
+                                        Error::Admission(AdmissionError::Capacity(_))
+                                    )
+                                    && let Some(plan) = maybe_plan
+                                {
+                                    cached_plan = Some((plan, plan_gen));
+                                }
+                                Err(error)
+                            }
+                        }
                     }
                     Err(error) => Err(error),
                 }
@@ -7725,6 +7716,22 @@ fn begin_pool_lookup(
     true
 }
 
+#[cfg(all(test, debug_assertions))]
+fn assert_cached_plan_lookup_parity(
+    scheduler: &RequestScheduler,
+    plan: &crate::scheduler::AdmissionPlan,
+) {
+    let live = scheduler
+        .cache()
+        .lookup(plan.history())
+        .expect("cached pending plan history matches scheduler cache");
+    debug_assert_eq!(
+        plan.lookup(),
+        &live,
+        "pending_admission_plans ready_generation skipped refresh on stale cache state"
+    );
+}
+
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
@@ -7850,10 +7857,21 @@ fn admit_with_host_store(
         }
     } else if let Some((mut plan, mut plan_gen)) = owned_plan.take() {
         if !plan_refreshed || plan_gen != current_ready_gen {
-            scheduler.refresh_admission_plan_in_place(&mut plan)?;
-            plan_gen = current_ready_gen;
+            match scheduler.refresh_admission_plan_in_place(&mut plan) {
+                Ok(()) => {
+                    plan_gen = current_ready_gen;
+                    (plan, plan_gen)
+                }
+                Err(_) => (
+                    scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+                    current_ready_gen,
+                ),
+            }
+        } else {
+            #[cfg(all(test, debug_assertions))]
+            assert_cached_plan_lookup_parity(scheduler, &plan);
+            (plan, plan_gen)
         }
-        (plan, plan_gen)
     } else {
         (
             scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
@@ -7867,12 +7885,24 @@ fn admit_with_host_store(
     let result = (|| {
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
-            return Ok(HostAdmission::Admitted(
-                scheduler
-                    .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?
-                    .handle,
+            let admitted = match scheduler.admit_planned_or_return(
+                spec,
+                plan,
                 None,
-            ));
+                accounting.clone(),
+            ) {
+                Ok(admitted) => admitted,
+                Err((error, maybe_plan)) => {
+                    if return_owned_plan
+                        && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
+                        && let Some(plan) = maybe_plan
+                    {
+                        *owned_plan = Some((plan, plan_gen));
+                    }
+                    return Err(error);
+                }
+            };
+            return Ok(HostAdmission::Admitted(admitted.handle, None));
         }
         let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
         let mut outcome = LookupOutcome::NoMatch;
@@ -7963,7 +7993,23 @@ fn admit_with_host_store(
                     target_tokens,
                 });
             }
-            let handle = scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?.handle;
+            let handle = match scheduler.admit_planned_or_return(
+                spec,
+                plan,
+                None,
+                accounting.clone(),
+            ) {
+                Ok(admitted) => admitted.handle,
+                Err((error, maybe_plan)) => {
+                    if return_owned_plan
+                        && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
+                        && let Some(plan) = maybe_plan
+                    {
+                        *owned_plan = Some((plan, plan_gen));
+                    }
+                    return Err(error);
+                }
+            };
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
@@ -7997,9 +8043,23 @@ fn admit_with_host_store(
                 });
             }
             restore_wait.retry_at = None;
-            let handle = scheduler
-                .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?
-                .handle;
+            let handle = match scheduler.admit_planned_or_return(
+                spec,
+                plan,
+                None,
+                accounting.clone(),
+            ) {
+                Ok(admitted) => admitted.handle,
+                Err((error, maybe_plan)) => {
+                    if return_owned_plan
+                        && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
+                        && let Some(plan) = maybe_plan
+                    {
+                        *owned_plan = Some((plan, plan_gen));
+                    }
+                    return Err(error);
+                }
+            };
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(
@@ -8012,23 +8072,65 @@ fn admit_with_host_store(
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
         };
-        let admitted = match scheduler.admit_planned_with_checkpoint_accounting(spec.clone(), plan, Some(inbound), accounting.clone()) {
+        let admitted = match scheduler.admit_planned_or_return(
+            spec.clone(),
+            plan,
+            Some(inbound),
+            accounting.clone(),
+        ) {
             Ok(admitted) => admitted,
-            Err(Error::Admission(AdmissionError::Capacity(failure))) => {
+            Err((Error::Admission(AdmissionError::Capacity(failure)), maybe_plan)) => {
                 // Resource holders may release snapshot backing without another admission.
                 // Bound that wait by the same restore advantage used for fetch gating.
                 if scheduler.resources_in_flight()
                     && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
                 {
+                    if return_owned_plan && let Some(plan) = maybe_plan {
+                        *owned_plan = Some((plan, plan_gen));
+                    }
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(
-                    scheduler,
-                    spec,
-                    core_parameters,
-                    accounting.clone(),
-                )?;
+                let handle = if let Some(mut plan) = maybe_plan {
+                    // Reuse the already-built `PrefixHistory` after refreshing its GPU
+                    // lookup against any evictions performed during `ensure_resources`.
+                    let post_gen = scheduler.cache().ready_generation();
+                    let (plan, plan_gen) = if post_gen != plan_gen {
+                        match scheduler.refresh_admission_plan_in_place(&mut plan) {
+                            Ok(()) => (plan, post_gen),
+                            Err(_) => (
+                                scheduler.plan_admission_with_core_parameters(
+                                    &spec,
+                                    core_parameters,
+                                )?,
+                                post_gen,
+                            ),
+                        }
+                    } else {
+                        #[cfg(all(test, debug_assertions))]
+                        assert_cached_plan_lookup_parity(scheduler, &plan);
+                        (plan, plan_gen)
+                    };
+                    match scheduler.admit_planned_or_return(spec, plan, None, accounting.clone()) {
+                        Ok(admitted) => admitted.handle,
+                        Err((error, maybe_plan)) => {
+                            if return_owned_plan
+                                && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
+                                && let Some(plan) = maybe_plan
+                            {
+                                *owned_plan = Some((plan, plan_gen));
+                            }
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    admit_with_checkpoint_accounting(
+                        scheduler,
+                        spec,
+                        core_parameters,
+                        accounting.clone(),
+                    )?
+                };
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
                 return Ok(HostAdmission::Admitted(
@@ -8036,7 +8138,7 @@ fn admit_with_host_store(
                     Some(LookupOutcome::CapacityRejected),
                 ));
             }
-            Err(error) => return Err(error),
+            Err((error, _maybe_plan)) => return Err(error),
         };
         record_cost_samples(&cost_samples);
         scheduler.record_host_lookup();
