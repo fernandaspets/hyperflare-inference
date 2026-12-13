@@ -212,22 +212,28 @@ cargo bench --manifest-path helios/Cargo.toml --features frontend --bench templa
 
 ## Embedding row cache
 
-Disk-backed embedding tables use a bounded host-RAM row cache defaulting to
-4 GiB per host on discrete GPUs or 1 GiB when any selected GPU shares host
-memory (`flare run --embedding-table-cache-size SIZE`; `0` disables; RAM tables
-allocate none), deducted from host memory before KV and snapshot sizing. Cached
-entries hold immutable shared rows copied into pinned staging without altering
-consumer fences, protected by approximate usage counts with recency tie-breaks
-and periodic decay. Each server start creates an empty cache: demand gathers
-stage cache hits and direct-I/O misses into the pinned frame, signal
-`engram_ready`, and then insert misses into the cache with no persistent files.
-`/metrics` exposes `flare_engram_gather_nanoseconds_total` (pre-signal gather
-time excluding deferred insertion), disk traffic, hits, misses, evictions,
-occupancy, capacity, bytes, `flare_engram_prefetch_rows_loaded_total`, and
-`flare_engram_prefetch_errors_total` (on single-process multi-rank deployments
-with rank-partitioned tables, `/metrics` aggregates across all unique local
-rank stores while deduplicating shared stores; multi-process deployments report
-the local process's store). When a core declares `prefetch_buffer`
+Disk-backed embedding tables use a bounded host-RAM row cache that auto-sizes
+from free host RAM up to 64 GiB on discrete-GPU Linux hosts without
+`--memory-limit` (capped by table size while preserving a
+`max(available/4, 32 GiB)` host reserve), falling back to 4 GiB per host on
+other discrete GPUs or `--memory-limit` boots (pass
+`--embedding-table-cache-size 4G` to force the fixed baseline) and 1 GiB when
+any selected GPU shares host memory (`flare run --embedding-table-cache-size
+SIZE`; `0` disables; RAM tables allocate none), deducted from host memory before
+KV and snapshot sizing. Cached entries hold immutable shared rows copied into
+pinned staging without altering consumer fences, protected by approximate usage
+counts with recency tie-breaks and periodic decay. Each server start creates an
+empty cache: demand gathers stage cache hits and direct-I/O misses into the
+pinned frame, signal `engram_ready`, and then insert misses into the cache with
+no persistent files. `/metrics` exposes `flare_engram_gather_nanoseconds_total`
+(pre-signal gather time excluding deferred insertion), disk traffic, hits,
+misses, evictions, occupancy, capacity, bytes,
+`flare_engram_prefetch_rows_loaded_total`, `flare_engram_prefetch_errors_total`,
+and `flare_engram_coalesced_wait_timeouts_total` (on single-process multi-rank
+deployments with rank-partitioned tables, `/metrics` aggregates across all
+unique local rank stores while deduplicating shared stores; multi-process
+deployments report the local process's store). When a core declares
+`prefetch_buffer`
 mailboxes and `--no-embedding-table-prefetch` is unset, each reader snapshots
 advisory row IDs before signaling `engram_ready` and warms the cache between
 gathers, pinning warmed entries with a 1-bit flag until consumed or aged out

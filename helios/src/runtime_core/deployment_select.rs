@@ -1528,6 +1528,12 @@ fn check_deployment_feasibility(
         .fold(0u64, |acc, (rank, _)| {
             acc.saturating_add(rank.fixed_mapped_host_bytes)
         });
+    // Deployment selection plans against the pre-CUDA-context `host_ram.free`
+    // snapshot, whereas startup (`runtime_core::model`) re-plans after CUDA
+    // contexts are created with `available_host_ram_bytes()`. Because context
+    // creation can only lower free host RAM, startup is conservatively <=
+    // selection (never committing more row cache than selection budgeted); do
+    // not invert that order by reusing a larger pre-context snapshot at startup.
     let discrete_available_host = (!any_integrated && host_ram.total > 0).then_some(host_ram.free);
     let engram_plan = match cap.plan_engram_for_ranks_with_host(
         &selected_ranks,

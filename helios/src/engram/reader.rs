@@ -8,7 +8,7 @@
 
 use super::{
     Stats,
-    cache::{InflightRow, RowCache, SharedRowCache},
+    cache::{INFLIGHT_WAIT_TIMEOUT, InflightRow, RowCache, SharedRowCache, WaitCopyOutcome},
 };
 use crate::{Result, os::ThpAdvice, startup::Phase};
 #[cfg(unix)]
@@ -2653,6 +2653,28 @@ impl CachedScratch {
         planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
+        fetch: impl FnMut(&[i64], &mut [u8]) -> Result<()>,
+    ) -> Result<bool> {
+        self.gather_shared_with_fetch_timeout(
+            shared,
+            stats,
+            planes,
+            ids,
+            output,
+            INFLIGHT_WAIT_TIMEOUT,
+            fetch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_shared_with_fetch_timeout(
+        &mut self,
+        shared: &SharedRowCache,
+        stats: &Stats,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+        wait_timeout: Duration,
         mut fetch: impl FnMut(&[i64], &mut [u8]) -> Result<()>,
     ) -> Result<bool> {
         self.clear_pending_commit();
@@ -2728,19 +2750,28 @@ impl CachedScratch {
         // transient heap allocation exceeds `cached_reader_shared_workspace_bytes`.
         if !self.coalesced_waits.is_empty() {
             for (id, begin, end, inflight) in self.coalesced_waits.drain(..) {
-                if inflight.wait_copy(&mut self.wait_row_buf[..row_bytes]) {
-                    let w = &self.wait_row_buf[..weights];
-                    let s = &self.wait_row_buf[weights..row_bytes];
-                    for &(_, row) in &self.requests[begin..end] {
-                        output[row * weights..(row + 1) * weights].copy_from_slice(w);
-                        if scales > 0 {
-                            output[scale_base + row * scales..scale_base + (row + 1) * scales]
-                                .copy_from_slice(s);
+                match inflight.wait_copy_timeout(&mut self.wait_row_buf[..row_bytes], wait_timeout)
+                {
+                    WaitCopyOutcome::Ready => {
+                        let w = &self.wait_row_buf[..weights];
+                        let s = &self.wait_row_buf[weights..row_bytes];
+                        for &(_, row) in &self.requests[begin..end] {
+                            output[row * weights..(row + 1) * weights].copy_from_slice(w);
+                            if scales > 0 {
+                                output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                    .copy_from_slice(s);
+                            }
                         }
                     }
-                } else {
-                    self.miss_ids.push(id);
-                    self.miss_groups.push((begin, end));
+                    WaitCopyOutcome::Failed => {
+                        self.miss_ids.push(id);
+                        self.miss_groups.push((begin, end));
+                    }
+                    WaitCopyOutcome::TimedOut => {
+                        stats.coalesced_wait_timeouts.fetch_add(1, Ordering::Relaxed);
+                        self.miss_ids.push(id);
+                        self.miss_groups.push((begin, end));
+                    }
                 }
             }
             let fb_count = self.miss_ids.len() - owned_count;
@@ -3714,15 +3745,14 @@ impl Reader {
         )
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn from_test_disk_with_plan(
+    fn from_disk_with_plan(
+        disk: DiskReader,
         planes: &Planes,
         cache_plan: TableCachePlan,
         max_rows: usize,
         stats: Arc<Stats>,
         shared_planes: &ResidentPlanes,
     ) -> Result<Self> {
-        let disk = DiskReader::empty_for_test(Arc::clone(&stats));
         let data = match cache_plan {
             TableCachePlan::Disabled => Data::Disk(disk),
             TableCachePlan::Private { total_budget } => Data::Cached(Box::new(
@@ -3743,6 +3773,18 @@ impl Reader {
             stats,
             gather_pool: shared_planes.gather_pool(),
         })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn from_test_disk_with_plan(
+        planes: &Planes,
+        cache_plan: TableCachePlan,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Self> {
+        let disk = DiskReader::empty_for_test(Arc::clone(&stats));
+        Self::from_disk_with_plan(disk, planes, cache_plan, max_rows, stats, shared_planes)
     }
 
     #[cfg(test)]
@@ -3839,21 +3881,14 @@ impl Reader {
                     )?);
                 }
             }
-            match cache_plan {
-                TableCachePlan::Disabled => Data::Disk(disk),
-                TableCachePlan::Private { total_budget } => Data::Cached(Box::new(
-                    CachedReader::new(disk, planes, total_budget, max_rows)?,
-                )),
-                TableCachePlan::Shared {
-                    shared_payload_budget,
-                } => Data::Cached(Box::new(CachedReader::new_shared(
-                    disk,
-                    planes,
-                    shared_payload_budget,
-                    max_rows,
-                    shared_planes,
-                )?)),
-            }
+            return Self::from_disk_with_plan(
+                disk,
+                planes,
+                cache_plan,
+                max_rows,
+                stats,
+                shared_planes,
+            );
         };
         Ok(Self {
             data,
@@ -6937,6 +6972,11 @@ CapEff:\t0000000000004000
         let cap_ids_before = scratch1.miss_ids.capacity();
         let cap_groups_before = scratch1.miss_groups.capacity();
         let cap_out_before = scratch1.miss_output.capacity();
+        let ids_base = scratch1.miss_ids.as_ptr() as usize;
+        let ids_end = ids_base + cap_ids_before * std::mem::size_of::<i64>();
+        let out_base = scratch1.miss_output.as_ptr() as usize;
+        let out_end = out_base + cap_out_before;
+        let mut fetch_calls = 0usize;
 
         let in_fetch = Arc::new(AtomicUsize::new(0));
         let stats = Arc::new(Stats::default());
@@ -6979,12 +7019,35 @@ CapEff:\t0000000000004000
                     &r1_ids,
                     &mut r1_out,
                     |ids, out| {
+                        fetch_calls += 1;
+                        // Both the owned fetch and the fallback fetch must slice directly inside
+                        // `scratch1`'s pre-reserved `miss_ids` / `miss_output` buffers rather than
+                        // allocating transient fallback vectors.
+                        let ids_ptr = ids.as_ptr() as usize;
+                        let ids_last = ids_ptr + ids.len() * std::mem::size_of::<i64>();
+                        assert!(
+                            ids_ptr >= ids_base && ids_last <= ids_end,
+                            "fetch #{fetch_calls} received ids outside pre-reserved miss_ids buffer"
+                        );
+                        let out_ptr = out.as_ptr() as usize;
+                        let out_last = out_ptr + out.len();
+                        assert!(
+                            out_ptr >= out_base && out_last <= out_end,
+                            "fetch #{fetch_calls} received output outside pre-reserved miss_output buffer"
+                        );
                         fill_fetch(ids, out);
                         Ok(())
                     },
                 )
                 .unwrap();
         });
+
+        assert_eq!(fetch_calls, 2, "must run one owned fetch and one fallback fetch");
+        assert_eq!(
+            stats.coalesced_wait_timeouts.load(Ordering::Relaxed),
+            0,
+            "sibling error wakes waiters as Failed rather than TimedOut"
+        );
 
         // Pre-reserved workspace capacities must never grow during mixed owned + fallback gather.
         assert_eq!(scratch1.miss_ids.capacity(), cap_ids_before);
@@ -7028,6 +7091,131 @@ CapEff:\t0000000000004000
             assert_eq!(
                 &verify_out[all_ids.len() * weights + pos * scales
                     ..all_ids.len() * weights + (pos + 1) * scales],
+                &es[..]
+            );
+        }
+    }
+
+    #[test]
+    fn shared_gather_coalesced_wait_timeout_increments_metric_and_falls_back() {
+        let weights = 64usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let max_rows = 16usize;
+        let total_rows = 128usize;
+        let planes = Planes {
+            weights: Plane {
+                nbytes: total_rows * weights,
+                row_bytes: weights,
+                segments: vec![PlaneSegment {
+                    file: 0,
+                    offset: 0,
+                    nbytes: total_rows * weights,
+                }],
+            },
+            scales: Some(Plane {
+                nbytes: total_rows * scales,
+                row_bytes: scales,
+                segments: vec![PlaneSegment {
+                    file: 0,
+                    offset: (total_rows * weights) as u64,
+                    nbytes: total_rows * scales,
+                }],
+            }),
+        };
+        let shared = Arc::new(SharedRowCache::new(64 * 1024, total_rows, row_bytes).unwrap());
+        let make_row = |id: i64| -> (Vec<u8>, Vec<u8>) {
+            let w = (0..weights)
+                .map(|j| ((id as usize * 19 + j * 7) & 0xff) as u8)
+                .collect();
+            let s = (0..scales)
+                .map(|j| ((id as usize * 11 + j * 3 + 5) & 0xff) as u8)
+                .collect();
+            (w, s)
+        };
+        let fill_fetch = |ids: &[i64], out: &mut [u8]| {
+            let n = ids.len();
+            for (idx, &id) in ids.iter().enumerate() {
+                let (w, s) = make_row(id);
+                out[idx * weights..(idx + 1) * weights].copy_from_slice(&w);
+                out[n * weights + idx * scales..n * weights + (idx + 1) * scales]
+                    .copy_from_slice(&s);
+            }
+        };
+
+        let in_fetch = Arc::new(AtomicUsize::new(0));
+        let release_owner = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Stats::default());
+        let row_ids = [42i64, 43i64];
+        let mut r1_out = vec![0u8; row_ids.len() * row_bytes];
+        let (mut scratch1, _) = CachedScratch::new_shared(max_rows, row_bytes).unwrap();
+        let out_base = scratch1.miss_output.as_ptr() as usize;
+        let out_end = out_base + scratch1.miss_output.capacity();
+        let mut fallback_calls = 0usize;
+
+        std::thread::scope(|scope| {
+            let sc0 = Arc::clone(&shared);
+            let st0 = Arc::clone(&stats);
+            let inf0 = Arc::clone(&in_fetch);
+            let rel0 = Arc::clone(&release_owner);
+            let planes_ref = &planes;
+            scope.spawn(move || {
+                let (mut s0, _) = CachedScratch::new_shared(max_rows, row_bytes).unwrap();
+                let mut out0 = vec![0u8; row_ids.len() * row_bytes];
+                let res = s0.gather_shared_with_fetch(
+                    &sc0,
+                    &st0,
+                    planes_ref,
+                    &row_ids,
+                    &mut out0,
+                    |ids, out| {
+                        inf0.store(1, Ordering::Release);
+                        while !rel0.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        fill_fetch(ids, out);
+                        Ok(())
+                    },
+                );
+                assert!(res.is_ok());
+            });
+
+            while in_fetch.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            let pending = scratch1
+                .gather_shared_with_fetch_timeout(
+                    &shared,
+                    &stats,
+                    &planes,
+                    &row_ids,
+                    &mut r1_out,
+                    Duration::from_millis(20),
+                    |ids, out| {
+                        fallback_calls += 1;
+                        let out_ptr = out.as_ptr() as usize;
+                        assert!(out_ptr >= out_base && out_ptr + out.len() <= out_end);
+                        fill_fetch(ids, out);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(!pending);
+            release_owner.store(true, Ordering::Release);
+        });
+
+        assert_eq!(fallback_calls, 1);
+        assert_eq!(
+            stats.coalesced_wait_timeouts.load(Ordering::Relaxed),
+            row_ids.len() as u64,
+            "every timed-out coalesced wait must increment flare_engram_coalesced_wait_timeouts_total"
+        );
+        for (pos, &id) in row_ids.iter().enumerate() {
+            let (ew, es) = make_row(id);
+            assert_eq!(&r1_out[pos * weights..(pos + 1) * weights], &ew[..]);
+            assert_eq!(
+                &r1_out[row_ids.len() * weights + pos * scales
+                    ..row_ids.len() * weights + (pos + 1) * scales],
                 &es[..]
             );
         }

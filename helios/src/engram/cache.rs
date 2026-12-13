@@ -416,7 +416,18 @@ pub(super) struct InflightRow {
 /// Upper bound on how long a coalesced waiter blocks on a sibling rank's in-flight disk fetch
 /// before falling back to an independent fetch of its own. Bounds worst-case stall propagation
 /// if a sibling worker hangs while staying orders of magnitude above normal NVMe miss latency.
-const INFLIGHT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const INFLIGHT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Result of waiting on a sibling rank's in-flight disk miss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitCopyOutcome {
+    /// Owner published the row and its `[weights || scales]` bytes were copied into `out`.
+    Ready,
+    /// Owner failed or panicked before publishing; caller should fall back to fetching directly.
+    Failed,
+    /// Owner stayed in `Loading` past the wait budget; caller should record a timeout and fall back.
+    TimedOut,
+}
 
 impl InflightRow {
     fn new() -> Self {
@@ -445,11 +456,16 @@ impl InflightRow {
     /// Blocks up to [`INFLIGHT_WAIT_TIMEOUT`] for the owner to finish fetching this row. Copies
     /// `[weights || scales]` into `out` and returns `true` on success, or returns `false` if the
     /// owner failed, panicked, or timed out (routing the caller to its own fallback fetch).
+    #[cfg(test)]
     pub(super) fn wait_copy(&self, out: &mut [u8]) -> bool {
-        self.wait_copy_timeout(out, INFLIGHT_WAIT_TIMEOUT)
+        self.wait_copy_timeout(out, INFLIGHT_WAIT_TIMEOUT) == WaitCopyOutcome::Ready
     }
 
-    fn wait_copy_timeout(&self, out: &mut [u8], timeout: std::time::Duration) -> bool {
+    pub(super) fn wait_copy_timeout(
+        &self,
+        out: &mut [u8],
+        timeout: std::time::Duration,
+    ) -> WaitCopyOutcome {
         let deadline = std::time::Instant::now() + timeout;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -457,10 +473,10 @@ impl InflightRow {
                 InflightOutcome::Loading => {
                     let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
                     else {
-                        return false;
+                        return WaitCopyOutcome::TimedOut;
                     };
                     if remaining.is_zero() {
-                        return false;
+                        return WaitCopyOutcome::TimedOut;
                     }
                     let (next, wait_res) = self
                         .ready
@@ -468,15 +484,15 @@ impl InflightRow {
                         .unwrap_or_else(|e| e.into_inner());
                     guard = next;
                     if wait_res.timed_out() && matches!(*guard, InflightOutcome::Loading) {
-                        return false;
+                        return WaitCopyOutcome::TimedOut;
                     }
                 }
                 InflightOutcome::Ready(bytes) => {
                     debug_assert_eq!(bytes.len(), out.len());
                     out.copy_from_slice(bytes);
-                    return true;
+                    return WaitCopyOutcome::Ready;
                 }
-                InflightOutcome::Failed => return false,
+                InflightOutcome::Failed => return WaitCopyOutcome::Failed,
             }
         }
     }
@@ -2652,9 +2668,10 @@ mod tests {
         let row = InflightRow::new();
         let mut out = [0u8; 16];
         let t0 = std::time::Instant::now();
-        assert!(
-            !row.wait_copy_timeout(&mut out, std::time::Duration::from_millis(20)),
-            "stalled Loading owner must time out and return false so waiter falls back"
+        assert_eq!(
+            row.wait_copy_timeout(&mut out, std::time::Duration::from_millis(20)),
+            WaitCopyOutcome::TimedOut,
+            "stalled Loading owner must time out and return TimedOut so waiter falls back"
         );
         assert!(
             t0.elapsed() < std::time::Duration::from_secs(2),
@@ -2664,7 +2681,10 @@ mod tests {
         // Publishing before timeout succeeds with exact bytes.
         let payload = vec![0x5Au8; 16].into_boxed_slice();
         row.publish_ready(payload);
-        assert!(row.wait_copy_timeout(&mut out, std::time::Duration::from_millis(20)));
+        assert_eq!(
+            row.wait_copy_timeout(&mut out, std::time::Duration::from_millis(20)),
+            WaitCopyOutcome::Ready
+        );
         assert_eq!(out, [0x5Au8; 16]);
     }
 
@@ -2731,12 +2751,14 @@ mod tests {
             }));
             assert!(panic_res.is_err(), "truncated slice must panic");
 
-            // Every coalesced waiter must wake immediately with `Failed` (no deadlock in Loading).
+            // Every coalesced waiter must transition to `Failed` (not remain `Loading` until
+            // timeout); distinguish `Failed` from `TimedOut` explicitly with a generous timeout.
             let mut buf = vec![0u8; row_bytes];
             for (_, _, _, inflight) in sib_waits {
-                assert!(
-                    !inflight.wait_copy_timeout(&mut buf, std::time::Duration::from_millis(50)),
-                    "panic mid-publish (advisory={advisory}) must wake waiters as Failed"
+                assert_eq!(
+                    inflight.wait_copy_timeout(&mut buf, std::time::Duration::from_secs(5)),
+                    WaitCopyOutcome::Failed,
+                    "panic mid-publish (advisory={advisory}) must wake waiters as Failed, not TimedOut"
                 );
             }
             // Shard inflight maps must have zero leaked entries.
