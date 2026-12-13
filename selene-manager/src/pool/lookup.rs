@@ -213,6 +213,9 @@ impl Core {
         let mut walk_scratch: Vec<&Entry> = Vec::with_capacity(8);
         let mut seen: Option<PoolSet<(SourceId, Key, Tier)>> =
             has_dup_digests.then(PoolSet::default);
+        #[cfg(debug_assertions)]
+        let mut debug_distinct_seen: Option<PoolSet<(SourceId, Key, Tier)>> =
+            (!has_dup_digests).then(PoolSet::default);
         let mut codec_incompatible: u64 = 0;
 
         for boundary in &boundaries {
@@ -222,10 +225,19 @@ impl Core {
                     break;
                 }
                 scanned += 1;
-                if let Some(seen_set) = seen.as_mut()
-                    && !seen_set.insert((source, key, tier))
-                {
-                    continue;
+                if let Some(seen_set) = seen.as_mut() {
+                    if !seen_set.insert((source, key, tier)) {
+                        continue;
+                    }
+                } else {
+                    #[cfg(debug_assertions)]
+                    debug_assert!(
+                        debug_distinct_seen
+                            .as_mut()
+                            .expect("distinct-digest debug tracker")
+                            .insert((source, key, tier)),
+                        "ScopeIndex single-bucket invariant violated for ({source:?}, {key:?}, {tier:?}) across distinct boundary digests"
+                    );
                 }
                 // Range-prune before touching `ScopeIndex::sources` or `reach_meta`.
                 if key.consumed_tokens >= request.before_tokens
@@ -700,6 +712,51 @@ mod tests {
             Some(1),
             "duplicate-digest boundaries must not double-count codec_incompatible_total"
         );
+
+        // 2. Move `p_tip` to a fresh bucket digest and verify distinct-digest lookup
+        // hits the fast path without duplicating `(source, key, tier)`.
+        let moved_bucket = [9u8; 16];
+        let index = &mut core.scopes.get_mut(&scope).unwrap().index;
+        index.upsert(
+            peer_src,
+            Entry {
+                packed: false,
+                required_profiles: Default::default(),
+                key: p_tip,
+                parent: Some(p_root),
+                tier: Tier::Dram,
+                bucket: moved_bucket,
+                tail_pages: 2,
+                row: true,
+                bytes: 3 * 4096,
+            },
+        );
+        let (status_moved, moved_candidates) = core.answer_lookup(
+            sid,
+            v2::LookupRequest {
+                boundaries: vec![
+                    v2::PrefixKey {
+                        consumed_tokens: 128,
+                        digest: shared_bucket.to_vec(),
+                    },
+                    v2::PrefixKey {
+                        consumed_tokens: 256,
+                        digest: moved_bucket.to_vec(),
+                    },
+                ],
+                resident_tokens: 64,
+                before_tokens: 512,
+                ..Default::default()
+            },
+        );
+        assert_eq!(status_moved, v2::LookupStatus::LookupOk);
+        assert_eq!(
+            moved_candidates.len(),
+            2,
+            "moved entry must appear once under its new bucket and be absent from its old bucket"
+        );
+        assert_eq!(moved_candidates[0].key, Some(key_to(p_tip)));
+        assert_eq!(moved_candidates[1].key, Some(key_to(p_root)));
     }
 
     #[test]
