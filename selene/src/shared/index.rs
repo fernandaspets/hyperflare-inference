@@ -1705,7 +1705,7 @@ impl<L> Index<L> {
     /// between the resident checkpoint and the endpoint.
     ///
     /// Purity precondition: `History::key_at` must be a pure accessor with no
-    /// observable side effects, as [`Self::lookup_below_with`] skips calling
+    /// observable side effects, as `Self::lookup_below_with` skips calling
     /// `key_at` for compacted (`!node.row`) bucket entries.
     pub fn lookup_below(
         &mut self,
@@ -3294,8 +3294,10 @@ mod tests {
         assert_eq!(tree.ready_unpinned_leaves.tail_len, COUNT);
     }
 
-    /// Verbatim pre-change HashMap + 3× BTreeSet reference implementation for
-    /// differential parity verification and release A/B benchmarking.
+    /// Reference `HashMap` + `3× BTreeSet` implementation modeling the current
+    /// `Index` semantics (`max_age`, `last_used`, `touch`/`touch_ancestors`,
+    /// `published_ancestors`, `expired`) for differential parity verification
+    /// and release A/B benchmarking.
     #[derive(Clone)]
     struct RefNode<L> {
         key: PrefixKey,
@@ -4150,8 +4152,9 @@ mod tests {
                         let r2 = ref_idx.insert(key, parent, bucket, tail_pages, row, ready, loc);
                         assert_eq!(r1.is_ok(), r2.is_ok(), "insert parity at step {step}");
                         if r1.is_ok() {
-                            // Pin deterministic freshness/expiry timestamps on both sides so
-                            // `expired()` checks never race wall-clock execution time.
+                            // Pin deterministic freshness/expiry timestamps on both sides —
+                            // including every ancestor refreshed by `insert` — so `expired()`
+                            // checks never race wall-clock execution time.
                             let ts = if (next(&mut rng) % 4) == 0 {
                                 expired_ts
                             } else {
@@ -4159,6 +4162,18 @@ mod tests {
                             };
                             opt.node_mut(&key).unwrap().last_used = ts;
                             ref_idx.nodes.get_mut(&key).unwrap().last_used = ts;
+                            let mut anc = parent;
+                            while let Some(ak) = anc {
+                                if let Some(n) = opt.node_mut(&ak) {
+                                    n.last_used = fresh_ts;
+                                    anc = n.parent;
+                                } else {
+                                    break;
+                                }
+                                if let Some(rn) = ref_idx.nodes.get_mut(&ak) {
+                                    rn.last_used = fresh_ts;
+                                }
+                            }
                             // Offer descending intermediate ancestors between `key` and `parent`.
                             if (next(&mut rng) % 2) == 0 {
                                 let parent_tok = parent.map_or(0, |p| p.consumed_tokens);
@@ -4200,10 +4215,23 @@ mod tests {
                     }
                 }
                 6 if !known_keys.is_empty() => {
-                    // Monotonic access/touch
+                    // Monotonic access/touch; pin deterministic `last_used` across `k`
+                    // and its ancestors on both sides so `expired()` stays wall-clock-free.
                     let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
                     opt.touch(&k);
                     ref_idx.touch(&k);
+                    let mut anc = Some(k);
+                    while let Some(ak) = anc {
+                        if let Some(n) = opt.node_mut(&ak) {
+                            n.last_used = fresh_ts;
+                            anc = n.parent;
+                        } else {
+                            break;
+                        }
+                        if let Some(rn) = ref_idx.nodes.get_mut(&ak) {
+                            rn.last_used = fresh_ts;
+                        }
+                    }
                 }
                 7 if !known_keys.is_empty() => {
                     // Deliberately exercise out-of-order and duplicate ticks in `access_at`
@@ -4371,23 +4399,34 @@ mod tests {
                             consumed_tokens: k.consumed_tokens + 1,
                             digest: k.digest,
                         };
-                        for (role, children) in [
-                            (crate::CaptureRole::Endpoint, 0u32),
-                            (crate::CaptureRole::Endpoint, 1),
-                            (crate::CaptureRole::Endpoint, 2),
-                            (crate::CaptureRole::Anchor, 0),
-                        ] {
-                            let c1 =
-                                opt.covered_endpoint(probe_key, Some(k), role, children, |n| {
-                                    n.ready
-                                });
-                            let c2 =
-                                ref_idx.covered_endpoint(probe_key, Some(k), role, children, |n| {
-                                    n.ready
-                                });
-                            assert_eq!(c1, c2, "covered_endpoint mismatch at step {step}");
-                            if c1 {
-                                saw_covered_true = true;
+                        for parent_probe in [Some(k), None] {
+                            for (role, children) in [
+                                (crate::CaptureRole::Endpoint, 0u32),
+                                (crate::CaptureRole::Endpoint, 1),
+                                (crate::CaptureRole::Endpoint, 2),
+                                (crate::CaptureRole::Anchor, 0),
+                            ] {
+                                let c1 = opt.covered_endpoint(
+                                    probe_key,
+                                    parent_probe,
+                                    role,
+                                    children,
+                                    |n| n.ready,
+                                );
+                                let c2 = ref_idx.covered_endpoint(
+                                    probe_key,
+                                    parent_probe,
+                                    role,
+                                    children,
+                                    |n| n.ready,
+                                );
+                                assert_eq!(
+                                    c1, c2,
+                                    "covered_endpoint mismatch parent={parent_probe:?} at step {step}"
+                                );
+                                if c1 {
+                                    saw_covered_true = true;
+                                }
                             }
                         }
                         q1.insert(k);
@@ -4412,6 +4451,30 @@ mod tests {
                     assert!(ref_idx.expired(|_| true).is_empty());
                 }
             }
+        }
+
+        // Explicitly exercise the `.take(64)` cap in `expired()` with 80 eligible expired nodes.
+        {
+            let mut cap_opt: Index<u64> = Index::new(64);
+            cap_opt.max_age = Duration::from_secs(60);
+            let mut cap_ref: ReferenceIndex<u64> = ReferenceIndex::new(64);
+            cap_ref.set_max_age(Duration::from_secs(60));
+            for i in 0..80u64 {
+                let mut d = [0u8; 16];
+                d[..8].copy_from_slice(&(i + 1).to_le_bytes());
+                let k = PrefixKey {
+                    consumed_tokens: 64,
+                    digest: d,
+                };
+                cap_opt.insert(k, None, d, 1, true, true, i).unwrap();
+                cap_ref.insert(k, None, d, 1, true, true, i).unwrap();
+                cap_opt.node_mut(&k).unwrap().last_used = expired_ts;
+                cap_ref.nodes.get_mut(&k).unwrap().last_used = expired_ts;
+            }
+            let cap_exp1 = cap_opt.expired(|_| true);
+            let cap_exp2 = cap_ref.expired(|_| true);
+            assert_eq!(cap_exp1.len(), 64, "expired() must cap sweep at 64 entries");
+            assert_eq!(cap_exp1, cap_exp2, "expired() 64-entry cap parity mismatch");
         }
 
         opt.assert_eviction_invariants();
