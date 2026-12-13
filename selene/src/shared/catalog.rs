@@ -30,8 +30,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File, OpenOptions};
-use std::hash::{Hash, Hasher};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -56,6 +56,153 @@ const MAX_PAYLOAD_BYTES: usize = full_frame_payload_len(MAX_NAME_BYTES, MAX_META
 pub(crate) const MAX_CATALOG_BYTES: u64 = 512 << 20;
 const CAPPED_FRAME_BYTES: u64 = 9;
 const LOCK_STRIPES: usize = 64;
+const CATALOG_IO_BUF_BYTES: usize = 256 * 1024;
+const STACK_FRAME_BYTES: usize = 1024;
+const MAX_STAT_FRAME_BYTES: usize = 8 + 1 + STAMP_BYTES * 2 + 2 + MAX_NAME_BYTES;
+
+/// Lowercase ASCII hex LUT matching `record::parse_file_name` (`0-9`, `a-f` only).
+const HEX_LOWER_VAL: [u8; 256] = {
+    let mut lut = [0xffu8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        lut[b as usize] = b - b'0';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        lut[b as usize] = b - b'a' + 10;
+        b += 1;
+    }
+    lut
+};
+
+/// Fast non-cryptographic hasher for process-local `DirectoryLock`-owned `Catalog` maps
+/// keyed by `PrefixKey` (`consumed_tokens: u64` + 128-bit digest).
+#[derive(Clone, Copy, Default)]
+struct PrefixKeyBuildHasher;
+
+struct PrefixKeyHasher {
+    state: u64,
+}
+
+impl BuildHasher for PrefixKeyBuildHasher {
+    type Hasher = PrefixKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        PrefixKeyHasher {
+            state: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+}
+
+impl Hasher for PrefixKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.state;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = self
+            .state
+            .rotate_left(5)
+            .wrapping_mul(0x517c_c1b7_2722_0a95)
+            ^ i.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            self.write_u64(word);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (idx, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (idx * 8);
+            }
+            self.write_u64(tail ^ ((rem.len() as u64) << 56));
+        }
+    }
+}
+
+#[inline]
+fn trimmed_fixed_len(fixed_block: &[u8]) -> usize {
+    let mut len = fixed_block.len();
+    while len >= 32 {
+        let s = &fixed_block[len - 32..len];
+        let w0 = u64::from_ne_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        let w1 = u64::from_ne_bytes([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]);
+        let w2 = u64::from_ne_bytes([s[16], s[17], s[18], s[19], s[20], s[21], s[22], s[23]]);
+        let w3 = u64::from_ne_bytes([s[24], s[25], s[26], s[27], s[28], s[29], s[30], s[31]]);
+        if (w0 | w1 | w2 | w3) != 0 {
+            break;
+        }
+        len -= 32;
+    }
+    while len >= 8 {
+        let s = &fixed_block[len - 8..len];
+        let w = u64::from_ne_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        if w != 0 {
+            break;
+        }
+        len -= 8;
+    }
+    while len > 0 && fixed_block[len - 1] == 0 {
+        len -= 1;
+    }
+    len
+}
+
+#[inline]
+fn parse_ckpt_name_bytes(bytes: &[u8]) -> Option<PrefixKey> {
+    if bytes.len() != 54 || bytes[16] != b'-' || &bytes[49..54] != b".ckpt" {
+        return None;
+    }
+    let mut consumed = 0u64;
+    let mut bad = 0u8;
+    for i in 0..8 {
+        let hi = HEX_LOWER_VAL[bytes[i * 2] as usize];
+        let lo = HEX_LOWER_VAL[bytes[i * 2 + 1] as usize];
+        bad |= hi | lo;
+        consumed = (consumed << 8) | u64::from((hi << 4) | lo);
+    }
+    let mut digest = [0u8; 16];
+    let d_bytes = &bytes[17..49];
+    for i in 0..16 {
+        let hi = HEX_LOWER_VAL[d_bytes[i * 2] as usize];
+        let lo = HEX_LOWER_VAL[d_bytes[i * 2 + 1] as usize];
+        bad |= hi | lo;
+        digest[i] = (hi << 4) | lo;
+    }
+    if (bad & 0xf0) != 0 {
+        return None;
+    }
+    Some(PrefixKey {
+        consumed_tokens: consumed,
+        digest,
+    })
+}
+
+/// Validates UTF-8 and parses `<16-lower-hex>-<32-lower-hex>.ckpt` in a single pass for
+/// well-formed `.ckpt` catalog frames, falling back to `from_utf8` + `parse_file_name`
+/// so invalid UTF-8 still fails closed (`Err(())`) and non-`.ckpt` UTF-8 names return `Ok(None)`.
+#[inline]
+fn parse_catalog_name(bytes: &[u8]) -> Result<Option<PrefixKey>, ()> {
+    if let Some(key) = parse_ckpt_name_bytes(bytes) {
+        return Ok(Some(key));
+    }
+    let name = std::str::from_utf8(bytes).map_err(|_| ())?;
+    Ok(parse_file_name(name))
+}
 
 const fn full_frame_payload_len(name_len: usize, meta_len: usize) -> usize {
     1 + STAMP_BYTES + 2 + name_len + 2 + 4 + meta_len
@@ -95,34 +242,36 @@ impl FileStamp {
         }
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.dev.to_le_bytes());
-        out.extend_from_slice(&self.ino.to_le_bytes());
-        out.extend_from_slice(&self.size.to_le_bytes());
-        out.extend_from_slice(&self.mtime_sec.to_le_bytes());
-        out.extend_from_slice(&self.mtime_nsec.to_le_bytes());
-        out.extend_from_slice(&self.ctime_sec.to_le_bytes());
-        out.extend_from_slice(&self.ctime_nsec.to_le_bytes());
-        out.extend_from_slice(&self.mode.to_le_bytes());
-        out.extend_from_slice(&self.uid.to_le_bytes());
-        out.extend_from_slice(&self.gid.to_le_bytes());
+    #[inline]
+    fn to_bytes(self) -> [u8; STAMP_BYTES] {
+        let mut out = [0u8; STAMP_BYTES];
+        out[0..8].copy_from_slice(&self.dev.to_le_bytes());
+        out[8..16].copy_from_slice(&self.ino.to_le_bytes());
+        out[16..24].copy_from_slice(&self.size.to_le_bytes());
+        out[24..32].copy_from_slice(&self.mtime_sec.to_le_bytes());
+        out[32..40].copy_from_slice(&self.mtime_nsec.to_le_bytes());
+        out[40..48].copy_from_slice(&self.ctime_sec.to_le_bytes());
+        out[48..56].copy_from_slice(&self.ctime_nsec.to_le_bytes());
+        out[56..60].copy_from_slice(&self.mode.to_le_bytes());
+        out[60..64].copy_from_slice(&self.uid.to_le_bytes());
+        out[64..68].copy_from_slice(&self.gid.to_le_bytes());
+        out
     }
 
+    #[inline]
     fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < STAMP_BYTES {
-            return None;
-        }
+        let b: &[u8; STAMP_BYTES] = bytes.get(..STAMP_BYTES)?.try_into().ok()?;
         Some(Self {
-            dev: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
-            ino: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
-            size: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
-            mtime_sec: i64::from_le_bytes(bytes[24..32].try_into().ok()?),
-            mtime_nsec: i64::from_le_bytes(bytes[32..40].try_into().ok()?),
-            ctime_sec: i64::from_le_bytes(bytes[40..48].try_into().ok()?),
-            ctime_nsec: i64::from_le_bytes(bytes[48..56].try_into().ok()?),
-            mode: u32::from_le_bytes(bytes[56..60].try_into().ok()?),
-            uid: u32::from_le_bytes(bytes[60..64].try_into().ok()?),
-            gid: u32::from_le_bytes(bytes[64..68].try_into().ok()?),
+            dev: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            ino: u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            size: u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            mtime_sec: i64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+            mtime_nsec: i64::from_le_bytes([b[32], b[33], b[34], b[35], b[36], b[37], b[38], b[39]]),
+            ctime_sec: i64::from_le_bytes([b[40], b[41], b[42], b[43], b[44], b[45], b[46], b[47]]),
+            ctime_nsec: i64::from_le_bytes([b[48], b[49], b[50], b[51], b[52], b[53], b[54], b[55]]),
+            mode: u32::from_le_bytes([b[56], b[57], b[58], b[59]]),
+            uid: u32::from_le_bytes([b[60], b[61], b[62], b[63]]),
+            gid: u32::from_le_bytes([b[64], b[65], b[66], b[67]]),
         })
     }
 }
@@ -156,6 +305,22 @@ pub(crate) struct CompactMetaRef<'a> {
 }
 
 impl<'a> CompactMetaRef<'a> {
+    pub(crate) fn from_raw(raw: &'a [u8]) -> Option<Self> {
+        if raw.len() < HEADER_BYTES {
+            return None;
+        }
+        let fixed_block = &raw[..HEADER_BYTES];
+        let dir = &raw[HEADER_BYTES..];
+        if dir.len() > packed::MAX_DIRECTORY {
+            return None;
+        }
+        let trimmed_len = trimmed_fixed_len(fixed_block);
+        Some(Self {
+            fixed: &fixed_block[..trimmed_len],
+            dir,
+        })
+    }
+
     pub(crate) fn fixed(self) -> &'a [u8] {
         self.fixed
     }
@@ -196,26 +361,12 @@ pub(crate) struct CompactMeta {
 
 impl CompactMeta {
     pub(crate) fn from_raw(raw: &[u8]) -> Option<Self> {
-        if raw.len() < HEADER_BYTES {
-            return None;
-        }
-        let fixed_block = &raw[..HEADER_BYTES];
-        let trimmed_len = fixed_block
-            .iter()
-            .rposition(|&b| b != 0)
-            .map_or(0, |idx| idx + 1);
-        Self::from_parts(&fixed_block[..trimmed_len], &raw[HEADER_BYTES..])
-    }
-
-    fn from_parts(fixed: &[u8], dir: &[u8]) -> Option<Self> {
-        if fixed.len() > HEADER_BYTES || dir.len() > packed::MAX_DIRECTORY {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(fixed.len() + dir.len());
-        bytes.extend_from_slice(fixed);
-        bytes.extend_from_slice(dir);
+        let borrowed = CompactMetaRef::from_raw(raw)?;
+        let mut bytes = Vec::with_capacity(borrowed.fixed.len() + borrowed.dir.len());
+        bytes.extend_from_slice(borrowed.fixed);
+        bytes.extend_from_slice(borrowed.dir);
         Some(Self {
-            fixed_len: fixed.len() as u16,
+            fixed_len: borrowed.fixed.len() as u16,
             bytes,
         })
     }
@@ -256,7 +407,7 @@ struct CatalogEntry {
 }
 
 pub(crate) struct Catalog {
-    entries: HashMap<PrefixKey, CatalogEntry>,
+    entries: HashMap<PrefixKey, CatalogEntry, PrefixKeyBuildHasher>,
     blob: Vec<u8>,
     euid: u32,
     existed: bool,
@@ -274,7 +425,7 @@ impl Catalog {
         blob_capacity: usize,
     ) -> Self {
         Self {
-            entries: HashMap::with_capacity(entry_capacity),
+            entries: HashMap::with_capacity_and_hasher(entry_capacity, PrefixKeyBuildHasher),
             blob: Vec::with_capacity(blob_capacity),
             euid,
             existed,
@@ -309,8 +460,8 @@ impl Catalog {
         }
         let entry_hint = ((meta.len() / 256) as usize).min(65_536);
         let blob_hint = ((meta.len() * 3 / 4) as usize).min(max_bytes as usize);
-        Self::parse_reader(
-            BufReader::with_capacity(64 * 1024, file),
+        Self::parse_buf_reader(
+            BufReader::with_capacity(CATALOG_IO_BUF_BYTES, file),
             euid,
             max_bytes,
             entry_hint,
@@ -318,8 +469,8 @@ impl Catalog {
         )
     }
 
-    fn parse_reader(
-        mut reader: impl Read,
+    fn parse_buf_reader(
+        mut reader: impl BufRead,
         euid: u32,
         max_bytes: u64,
         entry_hint: usize,
@@ -335,10 +486,73 @@ impl Catalog {
         let mut catalog = Self::empty(euid, true, false, entry_hint, blob_hint);
         let mut read_bytes = FILE_HEADER_BYTES as u64;
         let mut frame_head = [0u8; 8];
-        let mut payload = Vec::new();
+        let mut scratch = Vec::new();
         loop {
+            let (pos, avail_len, corrupted) = match reader.fill_buf() {
+                Ok(avail) if avail.is_empty() => break, // Clean EOF
+                Ok(avail) => {
+                    let avail_len = avail.len();
+                    let mut pos = 0usize;
+                    let mut corrupted = false;
+                    while avail_len - pos >= 8 {
+                        let payload_len = u32::from_le_bytes([
+                            avail[pos],
+                            avail[pos + 1],
+                            avail[pos + 2],
+                            avail[pos + 3],
+                        ]) as usize;
+                        let expected_crc = u32::from_le_bytes([
+                            avail[pos + 4],
+                            avail[pos + 5],
+                            avail[pos + 6],
+                            avail[pos + 7],
+                        ]);
+                        let next_bytes = read_bytes
+                            .saturating_add(8)
+                            .saturating_add(payload_len as u64);
+                        if payload_len == 0
+                            || payload_len > MAX_PAYLOAD_BYTES
+                            || next_bytes > max_bytes
+                        {
+                            corrupted = true;
+                            break;
+                        }
+                        let frame_len = 8 + payload_len;
+                        if avail_len - pos < frame_len {
+                            break;
+                        }
+                        let payload = &avail[pos + 8..pos + frame_len];
+                        pos += frame_len;
+                        read_bytes = next_bytes;
+                        if crc32fast::hash(payload) != expected_crc {
+                            corrupted = true;
+                            break;
+                        }
+                        catalog.total_frames += 1;
+                        if !catalog.apply_payload(payload) {
+                            corrupted = true;
+                            break;
+                        }
+                    }
+                    (pos, avail_len, corrupted)
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    catalog.had_corruption = true;
+                    break;
+                }
+            };
+            reader.consume(pos);
+            if corrupted {
+                catalog.had_corruption = true;
+                break;
+            }
+            if pos == avail_len {
+                continue;
+            }
+            // Frame header or payload straddles the buffer boundary; read one frame via scratch.
             match read_frame_header(&mut reader, &mut frame_head) {
-                Ok(false) => break, // Clean EOF
+                Ok(false) => break,
                 Ok(true) => {}
                 Err(()) => {
                     catalog.had_corruption = true;
@@ -354,18 +568,21 @@ impl Catalog {
                 catalog.had_corruption = true;
                 break;
             }
-            payload.resize(payload_len, 0);
-            if reader.read_exact(&mut payload).is_err() {
+            if scratch.len() < payload_len {
+                scratch.resize(payload_len, 0);
+            }
+            let payload = &mut scratch[..payload_len];
+            if reader.read_exact(payload).is_err() {
                 catalog.had_corruption = true;
                 break;
             }
             read_bytes = next_bytes;
-            if crc32fast::hash(&payload) != expected_crc {
+            if crc32fast::hash(payload) != expected_crc {
                 catalog.had_corruption = true;
                 break;
             }
             catalog.total_frames += 1;
-            if !catalog.apply_payload(&payload) {
+            if !catalog.apply_payload(payload) {
                 catalog.had_corruption = true;
                 break;
             }
@@ -429,9 +646,7 @@ impl Catalog {
                 if name_len == 0 || name_len > MAX_NAME_BYTES || rest.len() < name_len + 6 {
                     return false;
                 }
-                let Ok(name) = std::str::from_utf8(&rest[..name_len]) else {
-                    return false;
-                };
+                let name_bytes = &rest[..name_len];
                 let rest = &rest[name_len..];
                 let fixed_len = u16::from_le_bytes(rest[0..2].try_into().unwrap()) as usize;
                 let dir_len = u32::from_le_bytes(rest[2..6].try_into().unwrap()) as usize;
@@ -445,7 +660,10 @@ impl Catalog {
                 {
                     return false;
                 }
-                if let Some(key) = parse_file_name(name) {
+                let Ok(maybe_key) = parse_catalog_name(name_bytes) else {
+                    return false;
+                };
+                if let Some(key) = maybe_key {
                     let offset = self.blob.len();
                     self.blob.extend_from_slice(rest);
                     self.entries.insert(
@@ -476,14 +694,14 @@ impl Catalog {
                 if name_len == 0 || name_len > MAX_NAME_BYTES || rest.len() != name_len {
                     return false;
                 }
-                let Ok(name) = std::str::from_utf8(rest) else {
+                let Ok(maybe_key) = parse_catalog_name(rest) else {
                     return false;
                 };
                 if new_stamp.dev == old_stamp.dev
                     && new_stamp.ino == old_stamp.ino
                     && new_stamp.size < old_stamp.size
                     && new_stamp.size >= HEADER_BYTES as u64
-                    && let Some(key) = parse_file_name(name)
+                    && let Some(key) = maybe_key
                     && let Some(entry) = self.entries.get_mut(&key)
                     && entry.stamp == old_stamp
                 {
@@ -592,31 +810,40 @@ fn rewrite_with_limit(
     let temp_path = directory.join(CATALOG_TEMP_NAME);
     let _ = fs::remove_file(&temp_path);
     let result: io::Result<()> = (|| {
-        let file = create_new_nofollow(&temp_path)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        write_file_header(&mut writer)?;
+        let mut file = create_new_nofollow(&temp_path)?;
+        let mut buf = Vec::with_capacity(CATALOG_IO_BUF_BYTES);
+        buf.extend_from_slice(&file_header_bytes());
         let mut written = FILE_HEADER_BYTES as u64;
-        let mut frame = Vec::new();
         let mut capped = false;
         for &(stamp, name, meta) in items {
-            if !encode_full_frame(&mut frame, stamp, name, meta) {
+            let Some(payload_len) = validated_full_frame_payload_len(name, meta) else {
                 continue;
-            }
-            let next_written = written.saturating_add(frame.len() as u64);
+            };
+            let frame_bytes = 8 + payload_len;
+            let next_written = written.saturating_add(frame_bytes as u64);
             // Reserve space for `KIND_CAPPED` whenever more items may follow.
             if next_written.saturating_add(CAPPED_FRAME_BYTES) > max_bytes {
                 capped = true;
                 break;
             }
-            writer.write_all(&frame)?;
+            if !buf.is_empty() && buf.len() + frame_bytes > CATALOG_IO_BUF_BYTES {
+                file.write_all(&buf)?;
+                buf.clear();
+            }
+            append_full_frame_unchecked(&mut buf, payload_len, stamp, name, meta);
             written = next_written;
         }
         if capped {
-            encode_capped_frame(&mut frame);
-            writer.write_all(&frame)?;
+            if !buf.is_empty() && buf.len() + (CAPPED_FRAME_BYTES as usize) > CATALOG_IO_BUF_BYTES {
+                file.write_all(&buf)?;
+                buf.clear();
+            }
+            append_capped_frame(&mut buf);
         }
-        writer.flush()?;
-        drop(writer);
+        if !buf.is_empty() {
+            file.write_all(&buf)?;
+        }
+        drop(file);
         fs::rename(&temp_path, &final_path)?;
         Ok(())
     })();
@@ -638,14 +865,22 @@ pub(crate) fn append_published(path: &Path, file: &File, raw_meta: &[u8]) {
         return;
     };
     let stamp = FileStamp::from_metadata(&file_meta);
-    let Some(compact) = CompactMeta::from_raw(raw_meta) else {
+    let Some(compact) = CompactMetaRef::from_raw(raw_meta) else {
         return;
     };
-    let mut frame = Vec::new();
-    if !encode_full_frame(&mut frame, stamp, name, compact.as_ref()) {
+    let Some(payload_len) = validated_full_frame_payload_len(name, compact) else {
         return;
+    };
+    let total_len = 8 + payload_len;
+    if total_len <= STACK_FRAME_BYTES {
+        let mut stack = [0u8; STACK_FRAME_BYTES];
+        write_full_frame_slice(&mut stack[..total_len], payload_len, stamp, name, compact);
+        append_frame(directory, &stack[..total_len], true);
+    } else {
+        let mut frame = Vec::with_capacity(total_len);
+        append_full_frame_unchecked(&mut frame, payload_len, stamp, name, compact);
+        append_frame(directory, &frame, true);
     }
-    append_frame(directory, &frame, true);
 }
 
 /// Best-effort append of a post-truncate stat update so row-truncated `.ckpt`
@@ -666,86 +901,140 @@ pub(crate) fn append_stat_update(path: &Path, old_meta: &fs::Metadata, new_meta:
     {
         return;
     }
-    let mut frame = Vec::new();
-    if !encode_stat_frame(&mut frame, old_stamp, new_stamp, name) {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
         return;
     }
-    append_frame(directory, &frame, false);
+    let payload_len = 1 + STAMP_BYTES * 2 + 2 + name.len();
+    let total_len = 8 + payload_len;
+    let mut stack = [0u8; MAX_STAT_FRAME_BYTES];
+    let buf = &mut stack[..total_len];
+    buf[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    buf[8] = KIND_STAT;
+    buf[9..9 + STAMP_BYTES].copy_from_slice(&old_stamp.to_bytes());
+    buf[9 + STAMP_BYTES..9 + STAMP_BYTES * 2].copy_from_slice(&new_stamp.to_bytes());
+    let name_len_off = 9 + STAMP_BYTES * 2;
+    buf[name_len_off..name_len_off + 2].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    buf[name_len_off + 2..total_len].copy_from_slice(name.as_bytes());
+    let crc = crc32fast::hash(&buf[8..total_len]);
+    buf[4..8].copy_from_slice(&crc.to_le_bytes());
+    append_frame(directory, buf, false);
 }
 
-fn write_file_header(writer: &mut impl Write) -> io::Result<()> {
+#[inline]
+fn file_header_bytes() -> [u8; FILE_HEADER_BYTES] {
     let mut header = [0u8; FILE_HEADER_BYTES];
     header[..8].copy_from_slice(&MAGIC);
     header[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    writer.write_all(&header)
+    header
 }
 
-fn encode_frame(
+#[cfg(test)]
+fn write_file_header(writer: &mut impl Write) -> io::Result<()> {
+    writer.write_all(&file_header_bytes())
+}
+
+#[inline]
+fn validated_full_frame_payload_len(name: &str, meta: CompactMetaRef<'_>) -> Option<usize> {
+    let fixed = meta.fixed();
+    let dir = meta.dir();
+    if name.is_empty() || name.len() > MAX_NAME_BYTES || fixed.len() > HEADER_BYTES {
+        return None;
+    }
+    let payload_len = full_frame_payload_len(name.len(), fixed.len() + dir.len());
+    (payload_len > 0 && payload_len <= MAX_PAYLOAD_BYTES).then_some(payload_len)
+}
+
+#[inline]
+fn write_full_frame_slice(
+    out: &mut [u8],
+    payload_len: usize,
+    stamp: FileStamp,
+    name: &str,
+    meta: CompactMetaRef<'_>,
+) {
+    let fixed = meta.fixed();
+    let dir = meta.dir();
+    let name_bytes = name.as_bytes();
+    debug_assert_eq!(out.len(), 8 + payload_len);
+    out[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    out[8] = KIND_FULL;
+    let mut pos = 9;
+    out[pos..pos + STAMP_BYTES].copy_from_slice(&stamp.to_bytes());
+    pos += STAMP_BYTES;
+    out[pos..pos + 2].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    pos += 2;
+    out[pos..pos + name_bytes.len()].copy_from_slice(name_bytes);
+    pos += name_bytes.len();
+    out[pos..pos + 2].copy_from_slice(&(fixed.len() as u16).to_le_bytes());
+    pos += 2;
+    out[pos..pos + 4].copy_from_slice(&(dir.len() as u32).to_le_bytes());
+    pos += 4;
+    out[pos..pos + fixed.len()].copy_from_slice(fixed);
+    pos += fixed.len();
+    out[pos..pos + dir.len()].copy_from_slice(dir);
+    pos += dir.len();
+    debug_assert_eq!(pos, out.len());
+    let crc = crc32fast::hash(&out[8..]);
+    out[4..8].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn append_full_frame_unchecked(
     out: &mut Vec<u8>,
     payload_len: usize,
-    write_payload: impl FnOnce(&mut Vec<u8>),
-) -> bool {
-    if payload_len == 0 || payload_len > MAX_PAYLOAD_BYTES {
-        return false;
-    }
-    out.clear();
+    stamp: FileStamp,
+    name: &str,
+    meta: CompactMetaRef<'_>,
+) {
+    let fixed = meta.fixed();
+    let dir = meta.dir();
+    let frame_start = out.len();
     out.reserve(8 + payload_len);
     out.extend_from_slice(&(payload_len as u32).to_le_bytes());
     out.extend_from_slice(&[0u8; 4]);
     let payload_start = out.len();
-    write_payload(out);
+    out.push(KIND_FULL);
+    out.extend_from_slice(&stamp.to_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&(fixed.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(dir.len() as u32).to_le_bytes());
+    out.extend_from_slice(fixed);
+    out.extend_from_slice(dir);
     debug_assert_eq!(out.len() - payload_start, payload_len);
     let crc = crc32fast::hash(&out[payload_start..]);
-    out[4..8].copy_from_slice(&crc.to_le_bytes());
-    true
+    out[frame_start + 4..frame_start + 8].copy_from_slice(&crc.to_le_bytes());
 }
 
+fn append_capped_frame(out: &mut Vec<u8>) {
+    let frame_start = out.len();
+    out.reserve(9);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]);
+    let payload_start = out.len();
+    out.push(KIND_CAPPED);
+    let crc = crc32fast::hash(&out[payload_start..]);
+    out[frame_start + 4..frame_start + 8].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[cfg(test)]
 fn encode_full_frame(
     out: &mut Vec<u8>,
     stamp: FileStamp,
     name: &str,
     meta: CompactMetaRef<'_>,
 ) -> bool {
-    let fixed = meta.fixed();
-    let dir = meta.dir();
-    if name.is_empty() || name.len() > MAX_NAME_BYTES || fixed.len() > HEADER_BYTES {
+    let Some(payload_len) = validated_full_frame_payload_len(name, meta) else {
         return false;
-    }
-    let payload_len = full_frame_payload_len(name.len(), fixed.len() + dir.len());
-    encode_frame(out, payload_len, |buf| {
-        buf.push(KIND_FULL);
-        stamp.encode(buf);
-        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        buf.extend_from_slice(name.as_bytes());
-        buf.extend_from_slice(&(fixed.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&(dir.len() as u32).to_le_bytes());
-        buf.extend_from_slice(fixed);
-        buf.extend_from_slice(dir);
-    })
+    };
+    out.clear();
+    append_full_frame_unchecked(out, payload_len, stamp, name, meta);
+    true
 }
 
-fn encode_stat_frame(
-    out: &mut Vec<u8>,
-    old_stamp: FileStamp,
-    new_stamp: FileStamp,
-    name: &str,
-) -> bool {
-    if name.is_empty() || name.len() > MAX_NAME_BYTES {
-        return false;
-    }
-    let payload_len = 1 + STAMP_BYTES * 2 + 2 + name.len();
-    encode_frame(out, payload_len, |buf| {
-        buf.push(KIND_STAT);
-        old_stamp.encode(buf);
-        new_stamp.encode(buf);
-        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        buf.extend_from_slice(name.as_bytes());
-    })
-}
-
+#[cfg(test)]
 fn encode_capped_frame(out: &mut Vec<u8>) {
-    let ok = encode_frame(out, 1, |buf| buf.push(KIND_CAPPED));
-    debug_assert!(ok);
+    out.clear();
+    append_capped_frame(out);
 }
 
 fn append_frame(directory: &Path, frame: &[u8], create: bool) {
@@ -778,10 +1067,18 @@ fn append_frame(directory: &Path, frame: &[u8], create: bool) {
         return;
     }
     let write_result = if prev_len == 0 {
-        let mut combined = Vec::with_capacity(FILE_HEADER_BYTES + frame.len());
-        let _ = write_file_header(&mut combined);
-        combined.extend_from_slice(frame);
-        file.write_all(&combined)
+        let total = FILE_HEADER_BYTES + frame.len();
+        if total <= STACK_FRAME_BYTES {
+            let mut combined = [0u8; STACK_FRAME_BYTES];
+            combined[..FILE_HEADER_BYTES].copy_from_slice(&file_header_bytes());
+            combined[FILE_HEADER_BYTES..total].copy_from_slice(frame);
+            file.write_all(&combined[..total])
+        } else {
+            let mut combined = Vec::with_capacity(total);
+            combined.extend_from_slice(&file_header_bytes());
+            combined.extend_from_slice(frame);
+            file.write_all(&combined)
+        }
     } else {
         file.write_all(frame)
     };
@@ -1429,5 +1726,531 @@ mod tests {
             scan_with_stats(&lock, &IDENTITY, &FINGERPRINT, PAGE_TOKENS, &ranks).unwrap();
         assert_eq!(scanned.len(), 1);
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn trimmed_fixed_len_matches_rposition_at_every_position() {
+        let mut block = [0u8; HEADER_BYTES];
+        assert_eq!(trimmed_fixed_len(&block), 0);
+        // Check every possible last-nonzero position across 0..HEADER_BYTES,
+        // including all 8-byte and 32-byte word boundaries.
+        for pos in 0..HEADER_BYTES {
+            block[pos] = ((pos % 255) + 1) as u8;
+            let expected = block.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            assert_eq!(trimmed_fixed_len(&block), expected, "mismatch at pos={pos}");
+            block[pos] = 0;
+        }
+        // Check shorter slices (not multiples of 8/32).
+        for slice_len in [0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65] {
+            let mut s = vec![0u8; slice_len];
+            assert_eq!(trimmed_fixed_len(&s), 0);
+            for pos in 0..slice_len {
+                s[pos] = 0x5a;
+                let expected = s.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+                assert_eq!(trimmed_fixed_len(&s), expected);
+                s[pos] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn parse_catalog_name_matches_from_utf8_and_parse_file_name_exhaustively() {
+        let key = PrefixKey {
+            consumed_tokens: 0x0123_4567_89ab_cdef,
+            digest: [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+                0x32, 0x10,
+            ],
+        };
+        let valid = file_name(&key);
+        assert_eq!(parse_catalog_name(valid.as_bytes()), Ok(Some(key)));
+
+        // Uppercase hex must match `parse_file_name` (valid UTF-8, returns Ok(None)).
+        let upper = valid.to_ascii_uppercase();
+        assert_eq!(parse_file_name(&upper), None);
+        assert_eq!(parse_catalog_name(upper.as_bytes()), Ok(None));
+
+        // Mutating any single character to every possible byte value must match reference.
+        let base = valid.as_bytes();
+        for &pos in &[0usize, 1, 15, 16, 17, 48, 49, 53] {
+            for b in 0u8..=255 {
+                let mut mutated = base.to_vec();
+                mutated[pos] = b;
+                let expected = std::str::from_utf8(&mutated)
+                    .map(parse_file_name)
+                    .map_err(|_| ());
+                assert_eq!(
+                    parse_catalog_name(&mutated),
+                    expected,
+                    "mismatch at pos={pos} byte={b:#04x}"
+                );
+            }
+        }
+
+        // Non-.ckpt UTF-8 and invalid UTF-8 of arbitrary lengths.
+        for sample in [
+            b"".as_slice(),
+            b"other.txt",
+            b"0000000000000000-00000000000000000000000000000000.tmp",
+            &[0xff, 0xfe, 0xfd],
+        ] {
+            let expected = std::str::from_utf8(sample)
+                .map(parse_file_name)
+                .map_err(|_| ());
+            assert_eq!(parse_catalog_name(sample), expected);
+        }
+    }
+
+    #[test]
+    fn parse_buf_reader_matches_reference_across_buffer_sizes_and_truncations() {
+        // Verbatim pre-optimization streaming reader oracle.
+        let reference_parse = |bytes: &[u8], euid: u32, max_bytes: u64| -> Catalog {
+            let mut reader = io::Cursor::new(bytes);
+            let mut header = [0u8; FILE_HEADER_BYTES];
+            if reader.read_exact(&mut header).is_err()
+                || header[..8] != MAGIC
+                || u32::from_le_bytes(header[8..12].try_into().unwrap()) != VERSION
+            {
+                return Catalog::empty(euid, true, true, 0, 0);
+            }
+            let mut catalog = Catalog::empty(euid, true, false, 64, 4096);
+            let mut read_bytes = FILE_HEADER_BYTES as u64;
+            let mut frame_head = [0u8; 8];
+            let mut payload = Vec::new();
+            loop {
+                match read_frame_header(&mut reader, &mut frame_head) {
+                    Ok(false) => break,
+                    Ok(true) => {}
+                    Err(()) => {
+                        catalog.had_corruption = true;
+                        break;
+                    }
+                }
+                let payload_len =
+                    u32::from_le_bytes(frame_head[0..4].try_into().unwrap()) as usize;
+                let expected_crc = u32::from_le_bytes(frame_head[4..8].try_into().unwrap());
+                let next_bytes = read_bytes
+                    .saturating_add(8)
+                    .saturating_add(payload_len as u64);
+                if payload_len == 0 || payload_len > MAX_PAYLOAD_BYTES || next_bytes > max_bytes {
+                    catalog.had_corruption = true;
+                    break;
+                }
+                payload.resize(payload_len, 0);
+                if reader.read_exact(&mut payload).is_err() {
+                    catalog.had_corruption = true;
+                    break;
+                }
+                read_bytes = next_bytes;
+                if crc32fast::hash(&payload) != expected_crc {
+                    catalog.had_corruption = true;
+                    break;
+                }
+                catalog.total_frames += 1;
+                if !catalog.apply_payload(&payload) {
+                    catalog.had_corruption = true;
+                    break;
+                }
+            }
+            catalog
+        };
+
+        let assert_same_catalog = |actual: &Catalog, expected: &Catalog, label: &str| {
+            assert_eq!(actual.existed, expected.existed, "{label}: existed");
+            assert_eq!(
+                actual.had_corruption, expected.had_corruption,
+                "{label}: had_corruption"
+            );
+            assert_eq!(actual.capped, expected.capped, "{label}: capped");
+            assert_eq!(
+                actual.total_frames, expected.total_frames,
+                "{label}: total_frames"
+            );
+            assert_eq!(
+                actual.entries.len(),
+                expected.entries.len(),
+                "{label}: entries.len"
+            );
+            for (&k, exp_entry) in &expected.entries {
+                let act_entry = actual
+                    .entries
+                    .get(&k)
+                    .unwrap_or_else(|| panic!("{label}: missing key {k:?}"));
+                assert_eq!(act_entry.stamp, exp_entry.stamp, "{label}: stamp");
+                assert_eq!(
+                    actual.meta_for(act_entry),
+                    expected.meta_for(exp_entry),
+                    "{label}: meta"
+                );
+            }
+        };
+
+        let euid = current_euid();
+        let mut raw_stream = Vec::new();
+        raw_stream.extend_from_slice(&file_header_bytes());
+        let mut frame = Vec::new();
+        for i in 0..18u64 {
+            let h = make_header(i / 3, i % 3, i % 2 == 1);
+            let meta = if h.packed.is_some() {
+                h.packed_metadata().unwrap()
+            } else {
+                h.encode().unwrap().to_vec()
+            };
+            let compact = CompactMetaRef::from_raw(&meta).unwrap();
+            let stamp = FileStamp {
+                dev: 7,
+                ino: 1000 + i,
+                size: h.length_with_row(),
+                mtime_sec: 1_750_000_000 + i as i64,
+                mtime_nsec: 0,
+                ctime_sec: 1_750_000_000 + i as i64,
+                ctime_nsec: 0,
+                mode: 0o100600,
+                uid: euid,
+                gid: 0,
+            };
+            let name = if i == 5 {
+                "non-ckpt-ignored.txt".to_owned()
+            } else {
+                file_name(&h.key)
+            };
+            assert!(encode_full_frame(&mut frame, stamp, &name, compact));
+            raw_stream.extend_from_slice(&frame);
+        }
+        encode_capped_frame(&mut frame);
+        raw_stream.extend_from_slice(&frame);
+
+        let mut test_streams: Vec<(String, Vec<u8>, u64)> = vec![
+            ("valid-full".into(), raw_stream.clone(), MAX_CATALOG_BYTES),
+            ("max-bytes-mid".into(), raw_stream.clone(), (raw_stream.len() / 2) as u64),
+        ];
+        // Truncations at every offset in the last 24 bytes (header + payload + cap boundaries).
+        for drop_n in [1usize, 3, 5, 7, 8, 9, 12, 17, 24] {
+            if drop_n < raw_stream.len() {
+                test_streams.push((
+                    format!("trunc-{drop_n}"),
+                    raw_stream[..raw_stream.len() - drop_n].to_vec(),
+                    MAX_CATALOG_BYTES,
+                ));
+            }
+        }
+        // Flipped CRC in middle of stream.
+        let mut bad_crc = raw_stream.clone();
+        bad_crc[raw_stream.len() / 2] ^= 0x01;
+        test_streams.push(("bad-crc".into(), bad_crc, MAX_CATALOG_BYTES));
+
+        // Zero-length payload frame appended to valid stream.
+        let mut zero_payload = raw_stream.clone();
+        zero_payload.extend_from_slice(&[0u8; 8]);
+        test_streams.push(("zero-payload".into(), zero_payload, MAX_CATALOG_BYTES));
+
+        // Invalid UTF-8 filename inside a validly-CRC'd frame.
+        let mut bad_utf8 = raw_stream.clone();
+        let h0 = make_header(99, 0, false);
+        let raw0 = h0.encode().unwrap();
+        let c0 = CompactMetaRef::from_raw(&raw0).unwrap();
+        let bad_name: &[u8] = &[0xff, 0xfe, b'.', b'c', b'k', b'p', b't'];
+        let payload_len = full_frame_payload_len(bad_name.len(), c0.fixed().len());
+        let mut bad_frame = Vec::with_capacity(8 + payload_len);
+        bad_frame.extend_from_slice(&(payload_len as u32).to_le_bytes());
+        bad_frame.extend_from_slice(&[0u8; 4]);
+        let p_start = bad_frame.len();
+        bad_frame.push(KIND_FULL);
+        bad_frame.extend_from_slice(&FileStamp {
+            dev: 1,
+            ino: 2,
+            size: HEADER_BYTES as u64,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mode: 0o100600,
+            uid: euid,
+            gid: 0,
+        }.to_bytes());
+        bad_frame.extend_from_slice(&(bad_name.len() as u16).to_le_bytes());
+        bad_frame.extend_from_slice(bad_name);
+        bad_frame.extend_from_slice(&(c0.fixed().len() as u16).to_le_bytes());
+        bad_frame.extend_from_slice(&0u32.to_le_bytes());
+        bad_frame.extend_from_slice(c0.fixed());
+        let crc = crc32fast::hash(&bad_frame[p_start..]);
+        bad_frame[4..8].copy_from_slice(&crc.to_le_bytes());
+        bad_utf8.extend_from_slice(&bad_frame);
+        test_streams.push(("bad-utf8-name".into(), bad_utf8, MAX_CATALOG_BYTES));
+
+        for (label, stream, limit) in &test_streams {
+            let expected = reference_parse(stream, euid, *limit);
+            for &buf_cap in &[1usize, 3, 7, 8, 9, 17, 64, 512, 4096, 65536] {
+                let reader = BufReader::with_capacity(buf_cap, io::Cursor::new(stream.as_slice()));
+                let actual = Catalog::parse_buf_reader(reader, euid, *limit, 64, 4096);
+                assert_same_catalog(&actual, &expected, &format!("{label}/cap={buf_cap}"));
+            }
+        }
+    }
+
+    #[test]
+    fn append_published_stack_and_heap_paths_match_encoded_bytes() {
+        let dir = TempDir::new("append-stack-heap");
+        let h_small = make_header(1, 0, false);
+        let (p_small, meta_small) = write_ckpt(&dir.0, &h_small);
+        let f_small = File::open(&p_small).unwrap();
+        let stamp_small = FileStamp::from_metadata(&f_small.metadata().unwrap());
+
+        // First publish creates `.catalog` via the stack header+frame path (<= 1024 B).
+        append_published(&p_small, &f_small, &meta_small);
+
+        // Second publish exercises the > 1024 B heap fallback via a large 40-page v4 directory.
+        let ranks = ranks();
+        let big_pages = 40u64;
+        let big_key = PrefixKey {
+            consumed_tokens: big_pages * PAGE_TOKENS,
+            digest: [0x22; 16],
+        };
+        let h_big_base = Header::from_sizes(
+            PAGE_TOKENS,
+            ranks.clone(),
+            IDENTITY,
+            FINGERPRINT,
+            big_key,
+            None,
+            BUCKET,
+            big_pages as u32,
+            1_750_000_200,
+        )
+        .unwrap();
+        let mut units: Vec<PackedUnit> = (0..big_pages)
+            .map(|idx| PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: idx,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x42; 32],
+                original_length: ranks[0].page_record_bytes(),
+                stored_length: 256,
+                replicas: Vec::new(),
+                stored_crc: idx as u32 + 1,
+                original_crc: idx as u32 + 101,
+                raw_xxh3: 0,
+            })
+            .collect();
+        units.push(PackedUnit {
+            kind: Kind::Row as i32,
+            logical_index: 0,
+            stored_rank: 0,
+            representation: Representation::Packet as i32,
+            profile: vec![0x42; 32],
+            original_length: ranks[0].row_record_bytes(),
+            stored_length: 256,
+            replicas: Vec::new(),
+            stored_crc: 999,
+            original_crc: 1999,
+            raw_xxh3: 0,
+        });
+        let h_big = h_big_base
+            .with_packed(PackedOffer {
+                first_page: 0,
+                units,
+            })
+            .unwrap();
+        let (p_big, meta_big) = write_ckpt(&dir.0, &h_big);
+        assert!(
+            CompactMetaRef::from_raw(&meta_big).unwrap().dir().len() > STACK_FRAME_BYTES,
+            "expected large v4 directory exceeding STACK_FRAME_BYTES"
+        );
+        let f_big = File::open(&p_big).unwrap();
+        let stamp_big = FileStamp::from_metadata(&f_big.metadata().unwrap());
+        append_published(&p_big, &f_big, &meta_big);
+
+        // Compare on-disk `.catalog` byte-for-byte against `encode_full_frame`.
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&file_header_bytes());
+        let mut frame = Vec::new();
+        assert!(encode_full_frame(
+            &mut frame,
+            stamp_small,
+            p_small.file_name().unwrap().to_str().unwrap(),
+            CompactMetaRef::from_raw(&meta_small).unwrap()
+        ));
+        expected.extend_from_slice(&frame);
+        assert!(encode_full_frame(
+            &mut frame,
+            stamp_big,
+            p_big.file_name().unwrap().to_str().unwrap(),
+            CompactMetaRef::from_raw(&meta_big).unwrap()
+        ));
+        expected.extend_from_slice(&frame);
+        let actual_bytes = fs::read(dir.0.join(CATALOG_NAME)).unwrap();
+        assert_eq!(actual_bytes, expected);
+
+        let loaded = Catalog::load(&dir.0);
+        assert!(!loaded.had_corruption);
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(
+            loaded
+                .lookup(h_small.key, stamp_small)
+                .unwrap()
+                .decode_header_into(&mut Vec::new())
+                .unwrap(),
+            h_small
+        );
+        assert_eq!(
+            loaded
+                .lookup(h_big.key, stamp_big)
+                .unwrap()
+                .decode_header_into(&mut Vec::new())
+                .unwrap(),
+            h_big
+        );
+    }
+
+    #[test]
+    fn prefix_key_hasher_distinguishes_keys_and_folds_state() {
+        let bh = PrefixKeyBuildHasher;
+        let hash_of = |k: PrefixKey| {
+            let mut h = bh.build_hasher();
+            k.hash(&mut h);
+            h.finish()
+        };
+        let mut seen = std::collections::HashSet::with_capacity(1024);
+        for chain in 0..128u64 {
+            for step in 0..8u64 {
+                assert!(seen.insert(hash_of(make_key(chain, step))));
+            }
+        }
+        // Single-bit perturbations in consumed_tokens and every digest byte change the hash.
+        let base = make_key(7, 3);
+        let base_h = hash_of(base);
+        let mut k_tok = base;
+        k_tok.consumed_tokens ^= 1;
+        assert_ne!(hash_of(k_tok), base_h);
+        for byte_idx in 0..16 {
+            let mut k_dig = base;
+            k_dig.digest[byte_idx] ^= 1;
+            assert_ne!(hash_of(k_dig), base_h);
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_catalog_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = TempDir::new("bench-catalog");
+        let n_records = 16_384usize;
+        let euid = current_euid();
+
+        // Build realistic v3 + v4 headers and raw metadata buffers outside timed regions.
+        let mut raw_v3 = Vec::with_capacity(64);
+        let mut raw_v4 = Vec::with_capacity(64);
+        let mut records = Vec::with_capacity(n_records);
+        for i in 0..n_records {
+            let chain = (i / 8) as u64;
+            let step = (i % 8) as u64;
+            let packed = i % 3 == 0;
+            let h = make_header(chain, step, packed);
+            let name = file_name(&h.key);
+            let stamp = FileStamp {
+                dev: 42,
+                ino: 100_000 + i as u64,
+                size: h.length_with_row(),
+                mtime_sec: 1_750_000_000 + (i as i64),
+                mtime_nsec: 123_456_789,
+                ctime_sec: 1_750_000_000 + (i as i64),
+                ctime_nsec: 123_456_789,
+                mode: 0o100600,
+                uid: euid,
+                gid: 0,
+            };
+            let raw = if packed {
+                h.packed_metadata().unwrap()
+            } else {
+                h.encode().unwrap().to_vec()
+            };
+            if raw_v3.len() < 64 && !packed {
+                raw_v3.push(raw.clone());
+            } else if raw_v4.len() < 64 && packed {
+                raw_v4.push(raw.clone());
+            }
+            let compact = CompactMeta::from_raw(&raw).unwrap();
+            records.push((h.key, stamp, name, compact));
+        }
+
+        // 1. CompactMeta::from_raw on 163,840 realistic v3/v4 raw headers.
+        let t0 = Instant::now();
+        let mut trim_acc = 0usize;
+        for iter in 0..163_840usize {
+            let buf = if iter % 3 == 0 {
+                &raw_v4[iter % raw_v4.len()]
+            } else {
+                &raw_v3[iter % raw_v3.len()]
+            };
+            let cm = CompactMeta::from_raw(black_box(buf)).unwrap();
+            trim_acc = trim_acc.wrapping_add(cm.fixed().len() + cm.dir().len());
+        }
+        let from_raw_ms = t0.elapsed().as_secs_f64() * 1e3;
+        black_box(trim_acc);
+
+        // 2. rewrite() writing a 16,384-record catalog (15 iterations).
+        let borrowed: Vec<(FileStamp, &str, CompactMetaRef<'_>)> = records
+            .iter()
+            .map(|(_, s, n, m)| (*s, n.as_str(), m.as_ref()))
+            .collect();
+        let t1 = Instant::now();
+        for _ in 0..15 {
+            rewrite(&dir.0, black_box(&borrowed));
+        }
+        let rewrite_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 3. Catalog::load reading the 16,384-record catalog from disk (30 iterations).
+        // Warm once so page cache is hot for both BASE and OPT.
+        let warm = Catalog::load(&dir.0);
+        assert_eq!(warm.entries.len(), n_records);
+        drop(warm);
+        let t2 = Instant::now();
+        let mut load_acc = 0usize;
+        for _ in 0..30 {
+            let cat = Catalog::load(black_box(&dir.0));
+            load_acc = load_acc.wrapping_add(cat.entries.len());
+        }
+        let load_ms = t2.elapsed().as_secs_f64() * 1e3;
+        black_box(load_acc);
+
+        // 4. Catalog::lookup hot hits + ~12.5% misses (60 passes over 16,384 records).
+        let cat = Catalog::load(&dir.0);
+        let miss_key = make_key(999_999, 7);
+        let t3 = Instant::now();
+        let mut lookup_acc = 0usize;
+        for _ in 0..60 {
+            for (i, &(key, stamp, _, _)) in records.iter().enumerate() {
+                let q = if i & 7 == 7 { miss_key } else { key };
+                if let Some(m) = cat.lookup(black_box(q), black_box(stamp)) {
+                    lookup_acc = lookup_acc.wrapping_add(m.fixed().len() + m.dir().len());
+                }
+            }
+        }
+        let lookup_ms = t3.elapsed().as_secs_f64() * 1e3;
+        black_box(lookup_acc);
+
+        // 5. append_published (10,000 v3/v4 appends into a fresh directory).
+        let app_dir = TempDir::new("bench-catalog-append");
+        let sample_ckpt = app_dir.0.join(&records[0].2);
+        fs::write(&sample_ckpt, &raw_v3[0]).unwrap();
+        let sample_file = File::open(&sample_ckpt).unwrap();
+        let t4 = Instant::now();
+        for i in 0..10_000usize {
+            let buf = if i % 3 == 0 {
+                &raw_v4[i % raw_v4.len()]
+            } else {
+                &raw_v3[i % raw_v3.len()]
+            };
+            append_published(black_box(&sample_ckpt), black_box(&sample_file), black_box(buf));
+        }
+        let append_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "BENCH_CATALOG records={} from_raw_ms={:.2} rewrite_ms={:.2} load_ms={:.2} lookup_ms={:.2} append_ms={:.2}",
+            n_records, from_raw_ms, rewrite_ms, load_ms, lookup_ms, append_ms
+        );
     }
 }
