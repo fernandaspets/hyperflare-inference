@@ -1944,6 +1944,31 @@ fn capacity_retry_preserves_cached_plan_without_host_store_and_with_host_store()
             worker.pending_admission_plans.contains_key(&inbound_key),
             "host-store inbound Capacity deferral must preserve cached AdmissionPlan"
         );
+
+        // Release the active holder and re-admit the deferred request: must reuse
+        // the preserved plan (exercising parity/refresh + full host admission)
+        // and leave `pending_admission_plans` empty (#287 rev=8621 Note 4).
+        worker.active[0]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .cancelled
+            .store(true, Ordering::Release);
+        let _ = worker.admit().unwrap();
+        assert!(
+            worker.pending.is_empty(),
+            "deferred host-store inbound request must re-admit once capacity frees"
+        );
+        assert!(
+            worker.pending_admission_plans.is_empty(),
+            "re-admitted host-store inbound request must consume its cached plan"
+        );
+        assert_eq!(worker.active_count(), 1);
+        let readmitted = worker.active[0].as_ref().expect("inbound request admitted");
+        assert_eq!(
+            readmitted.incoming.host_lookup_outcome,
+            Some(crate::offload::LookupOutcome::Admitted)
+        );
     }
 
     // Host-store inbound `Capacity` -> non-inbound fallback (`LookupOutcome::CapacityRejected`)
@@ -2223,6 +2248,7 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
         let total_queued = cold_burst + warm_queued;
         let harness = TestHarness::new(per_rank_slots, 4096, 512, 256);
         let (mut worker, tx) = harness.worker(total_queued + per_rank_slots);
+        worker.verify_cached_plan_parity = false;
         let mut seq = 0u64;
 
         let mut warm_prefixes = Vec::new();
@@ -2463,6 +2489,7 @@ fn bench_capacity_retry_plan_reuse_non_store_and_host_store() {
         let holder_pages = prompt_pages / 2 + 1;
         let harness = TestHarness::new(4, total_pages, 16, 256);
         let (mut worker, tx) = harness.worker(16);
+        worker.verify_cached_plan_parity = false;
         if with_store {
             let (store, _lookups, _fetched) = MissHostStore::empty();
             worker.attach_store(Some(Box::new(store)));
@@ -2499,6 +2526,384 @@ fn bench_capacity_retry_plan_reuse_non_store_and_host_store() {
             "FLARE_BENCH_CAPACITY_RETRY label={label} prompt_tokens={prompt_len} retries={retries} \
              total_us={elapsed_us:.1} us_per_retry={us_per_retry:.2} cached_plans={}",
             worker.pending_admission_plans.len()
+        );
+    }
+}
+
+#[test]
+fn take_fresh_pending_admission_plan_falls_back_on_refresh_failure() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let harness = TestHarness::new(4, 64, 16, 256);
+    let (mut worker, _tx) = harness.worker(16);
+
+    let prompt = make_tokens(1, page_tokens * 2);
+    let (incoming, _gen) = harness.incoming_with_boundaries(prompt.clone(), vec![], 4);
+    let key = Worker::pending_plan_key(&incoming);
+
+    // Build an `AdmissionPlan` from a scheduler with a different `ModelIdentity`
+    // so `refresh_admission_plan_in_place` returns `Err(identity mismatch)` when
+    // `refreshed_generation` is stale (`0`).
+    let mut foreign_harness = TestHarness::new(4, 64, 16, 256);
+    foreign_harness.config.identity[0] ^= 0xff;
+    let (mut foreign_worker, _ftx) = foreign_harness.worker(16);
+    let stale_plan = foreign_worker
+        .scheduler
+        .plan_admission(&incoming.spec(false))
+        .unwrap();
+    worker.pending.push_back(incoming);
+    worker.pending_admission_plans.insert(
+        key,
+        super::PendingAdmissionPlan {
+            owner: Arc::downgrade(&worker.pending[0].failure),
+            plan: stale_plan,
+            refreshed_generation: 0,
+        },
+    );
+
+    let (rebuilt, plan_gen) = worker
+        .take_fresh_pending_admission_plan(0)
+        .expect("refresh failure must fall back to borrowed plan rebuild (#287 rev=8621 Note 1)");
+    assert_eq!(plan_gen, worker.scheduler.cache().ready_generation());
+    assert_eq!(rebuilt.history().token_count(), prompt.len() as u64);
+    super::assert_cached_plan_lookup_parity(&worker.scheduler, &rebuilt);
+    assert!(worker.pending_admission_plans.is_empty());
+}
+
+#[test]
+fn prompt_logprobs_without_scored_catalog_fails_pre_hash_and_invalid_burst_caches_in_o1() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let invalid_burst = PENDING_ADMISSION_SCAN_WINDOW + 16;
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(invalid_burst + 16);
+    let mut seq = 0u64;
+    assert!(
+        !worker.scheduler.has_scored_prefill_catalog(),
+        "test core has empty scored_prefill_catalog"
+    );
+
+    // Structural proof that `prompt_logprobs && scored_prefill_catalog.is_empty()`
+    // fails BEFORE `history.append` (#287 rev=8621 Note 2): with an out-of-bounds
+    // conditioning event, running `history.append` first would return a conditioning
+    // ordering error rather than `AdmissionError::Invalid` for prompt logprobs.
+    let bad_prompt_logprobs_spec = crate::scheduler::RequestSpec {
+        prompt: make_tokens(0, 64),
+        message_boundaries: vec![],
+        conditioning: vec![crate::cache::ConditioningEvent {
+            position: 999,
+            identity: [7u8; 32],
+        }],
+        max_new_tokens: 4,
+        grammar_constrained: false,
+        prompt_logprobs: true,
+        growable_output: true,
+        preserve_message_anchor: false,
+    };
+    let err = worker
+        .scheduler
+        .plan_admission(&bad_prompt_logprobs_spec)
+        .err()
+        .expect("unsupported prompt_logprobs must be rejected");
+    assert!(
+        matches!(
+            err,
+            crate::Error::Admission(crate::AdmissionError::Invalid(_))
+        ) && err.to_string().contains("prompt logprobs"),
+        "prompt_logprobs check must precede PrefixHistory::append, got: {err}"
+    );
+
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+
+    let mut holders = Vec::new();
+    let mut holder_batch = Vec::new();
+    for h in 0..4u32 {
+        let (inc, gen_h) = harness.incoming_with_boundaries(make_tokens(h, 32), vec![], 8);
+        holder_batch.push(inc);
+        holders.push(gen_h);
+    }
+    tx.send(holder_batch).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.active_count(), 4);
+
+    // Queue: [cold_head, 144 invalid entries (half doomed prompt_logprobs with
+    // empty scored_prefill_catalog, half out-of-bounds conditioning that fail in
+    // plan_admission_slices), warm_cont_0, warm_cont_1].
+    let mut queued = Vec::with_capacity(invalid_burst + 3);
+    let mut invalid_gens = Vec::with_capacity(invalid_burst);
+    let (cold_head, _gc) =
+        harness.incoming_with_boundaries(make_tokens(3, page_tokens * 3), vec![], 4);
+    queued.push(cold_head);
+    for i in 0..invalid_burst {
+        let (mut bad, gbad) = harness.incoming_with_boundaries(make_tokens(2, 32), vec![], 4);
+        if i % 2 == 0 {
+            // Doomed prompt_logprobs on an empty scored_prefill_catalog core.
+            bad.prompt_scored = 0;
+            bad.prompt_score_end = bad.prompt.tokens.len();
+        } else {
+            // Invalid conditioning event: fails inside plan_admission_slices and
+            // must be cached in `pending_invalid_plans` for O(1) subsequent skips.
+            bad.prompt.conditioning = vec![crate::cache::ConditioningEvent {
+                position: 999,
+                identity: [i as u8; 32],
+            }];
+        }
+        queued.push(bad);
+        invalid_gens.push(gbad);
+    }
+    let mut warm_gens = Vec::new();
+    for w in 0..2u32 {
+        let mut warm_cont = warm_prefix.clone();
+        warm_cont.extend(vec![(w + 1) % 4; 16]);
+        let (warm_req, gw) =
+            harness.incoming_with_boundaries(warm_cont, vec![warm_prefix.len()], 4);
+        queued.push(warm_req);
+        warm_gens.push(gw);
+    }
+    tx.send(queued).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), invalid_burst + 3);
+
+    // Free slot 0: must skip all 144 doomed prompt_logprobs + invalid-conditioning
+    // entries without starving warm_cont_0, and cache every conditioning-invalid
+    // key in `pending_invalid_plans`.
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    let admitted0 = worker.active[0].as_ref().expect("slot 0 admitted");
+    assert_eq!(
+        worker
+            .scheduler
+            .request(admitted0.request)
+            .unwrap()
+            .reused_prompt_tokens(),
+        warm_prefix.len() as u64
+    );
+    assert_eq!(
+        worker.pending_invalid_plans.len(),
+        invalid_burst / 2,
+        "conditioning-invalid entries behind first_eligible must be cached for O(1) skips"
+    );
+
+    // Free slot 1: second contested scan hits cached `pending_invalid_plans` and
+    // admits warm_cont_1 while keeping all invalid entries queued behind cold_head.
+    worker.active[1]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    let admitted1 = worker.active[1].as_ref().expect("slot 1 admitted");
+    assert_eq!(
+        worker
+            .scheduler
+            .request(admitted1.request)
+            .unwrap()
+            .reused_prompt_tokens(),
+        warm_prefix.len() as u64
+    );
+    for g in &mut invalid_gens {
+        assert!(
+            g.admission.try_recv().is_err(),
+            "invalid entries must wait behind older cold_head"
+        );
+    }
+
+    // Free slots 2 & 3: cold_head admits first, then all 144 invalid entries reject
+    // in FIFO order and clear `pending_invalid_plans`.
+    worker.active[2]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    worker.active[3]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(worker.pending.is_empty());
+    assert!(worker.pending_invalid_plans.is_empty());
+    for g in &mut invalid_gens {
+        assert!(matches!(g.admission.try_recv(), Ok(Err(_))));
+    }
+    drop(holders);
+}
+
+#[test]
+fn parked_capacity_retry_preserves_cached_plan_and_guards_prompt_growth() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+
+    for with_store in [false, true] {
+        // 4 slots, 8 pages total: admit `victim` (5 pages), requeue it into
+        // `worker.parked`, then occupy 5 pages with `holder` so `victim` hits
+        // `AdmissionError::Capacity` on readmission retries and preserves its
+        // cached `AdmissionPlan` in `worker.parked_admission_plans` (#287 rev=8621 Note 5).
+        let harness = TestHarness::new(4, 8, 8, 256);
+        let (mut worker, tx) = harness.worker(16);
+        if with_store {
+            let (store, _lookups, _fetched) = MissHostStore::empty();
+            worker.attach_store(Some(Box::new(store)));
+        }
+
+        let (victim, _gv) =
+            harness.incoming_with_boundaries(make_tokens(1, page_tokens * 4), vec![], 16);
+        let victim_key = Worker::pending_plan_key(&victim);
+        tx.send(vec![victim]).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 1);
+        let victim_handle = worker.active[0].as_ref().unwrap().request;
+        worker.scheduler.cancel(victim_handle).unwrap();
+        worker.requeue(victim_handle, with_store);
+        assert_eq!(worker.parked.len(), 1);
+        worker.parked[0].0.blocked = Some(AdmissionBlock::StoreInbound);
+
+        let (holder, _gh) =
+            harness.incoming_with_boundaries(make_tokens(0, page_tokens * 4), vec![], 16);
+        tx.send(vec![holder]).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 1);
+
+        // Unblock parked victim -> hits Capacity and caches its AdmissionPlan.
+        worker.parked[0].0.blocked = None;
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.parked.len(), 1);
+        assert!(
+            matches!(
+                worker.parked[0].0.blocked,
+                Some(AdmissionBlock::Capacity(_))
+            ),
+            "parked request must be capacity-blocked (with_store={with_store})"
+        );
+        assert!(
+            worker.parked_admission_plans.contains_key(&victim_key),
+            "parked Capacity failure must preserve cached AdmissionPlan (with_store={with_store})"
+        );
+
+        // Second Capacity retry reuses the cached plan (and executes full Lookup
+        // parity in both debug and `--release` tests) and preserves it again.
+        worker.parked[0].0.blocked = None;
+        let _ = worker.admit().unwrap();
+        assert!(worker.parked_admission_plans.contains_key(&victim_key));
+
+        // Guard test: if a parked request's prompt grew since a cached plan was
+        // built, `take_fresh_admission_plan_from` must reject the stale plan.
+        let mut grown = worker.parked[0].0.prompt.tokens.clone();
+        grown.push(0);
+        let orig_tokens = std::mem::replace(&mut worker.parked[0].0.prompt.tokens, grown);
+        assert!(
+            Worker::take_fresh_admission_plan_from(
+                &mut worker.scheduler,
+                &mut worker.parked_admission_plans,
+                &worker.parked[0].0,
+                true,
+            )
+            .is_none(),
+            "cached plan with mismatched prompt length must be rejected"
+        );
+        worker.parked[0].0.prompt.tokens = orig_tokens;
+        // Re-populate via one more Capacity retry, then release holder and admit.
+        worker.parked[0].0.blocked = None;
+        let _ = worker.admit().unwrap();
+        assert!(worker.parked_admission_plans.contains_key(&victim_key));
+
+        worker.active[0]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .cancelled
+            .store(true, Ordering::Release);
+        let _ = worker.admit().unwrap();
+        assert!(worker.parked.is_empty());
+        assert!(worker.parked_admission_plans.is_empty());
+        assert_eq!(worker.active_count(), 1);
+
+        // Verify cancelling a parked request with a cached plan clears `parked_admission_plans`.
+        let h2 = worker.active[0].as_ref().unwrap().request;
+        worker.scheduler.cancel(h2).unwrap();
+        worker.requeue(h2, with_store);
+        let (holder2, _gh2) =
+            harness.incoming_with_boundaries(make_tokens(2, page_tokens * 4), vec![], 16);
+        worker.parked[0].0.blocked = Some(AdmissionBlock::StoreInbound);
+        tx.send(vec![holder2]).unwrap();
+        let _ = worker.admit().unwrap();
+        worker.parked[0].0.blocked = None;
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.parked_admission_plans.len(), 1);
+        worker.parked[0].0.cancelled.store(true, Ordering::Release);
+        let _ = worker.admit().unwrap();
+        assert!(worker.parked.is_empty());
+        assert!(worker.parked_admission_plans.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "off-card CPU parked Capacity-retry AdmissionPlan reuse microbenchmark"]
+fn bench_parked_capacity_retry_plan_reuse() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens; // 64
+    let retries = 2_048usize;
+
+    for (label, prompt_pages, with_store) in [
+        ("parked-non-store-1024tok", 16usize, false),
+        ("parked-host-store-1024tok", 16usize, true),
+        ("parked-non-store-3840tok", 60usize, false),
+        ("parked-host-store-3840tok", 60usize, true),
+    ] {
+        let prompt_len = page_tokens * prompt_pages;
+        let total_pages = (prompt_pages + 4) as u32;
+        let holder_pages = prompt_pages / 2 + 1;
+        let harness = TestHarness::new(4, total_pages, 16, 256);
+        let (mut worker, tx) = harness.worker(16);
+        worker.verify_cached_plan_parity = false;
+        if with_store {
+            let (store, _lookups, _fetched) = MissHostStore::empty();
+            worker.attach_store(Some(Box::new(store)));
+        }
+
+        let (victim, _gv) =
+            harness.incoming_with_boundaries(make_tokens(1, prompt_len), vec![], 16);
+        tx.send(vec![victim]).unwrap();
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        worker.scheduler.cancel(handle).unwrap();
+        worker.requeue(handle, with_store);
+        worker.parked[0].0.blocked = Some(AdmissionBlock::StoreInbound);
+
+        let (holder, _gh) = harness.incoming_with_boundaries(
+            make_tokens(0, page_tokens * holder_pages),
+            vec![],
+            16,
+        );
+        tx.send(vec![holder]).unwrap();
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 1);
+
+        // Warm initial attempt so the first Capacity failure populates/drops the cache.
+        worker.parked[0].0.blocked = None;
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.parked.len(), 1);
+
+        let start = std::time::Instant::now();
+        for _ in 0..retries {
+            worker.parked[0].0.blocked = None;
+            let _ = worker.admit().unwrap();
+            assert!(matches!(
+                worker.parked[0].0.blocked,
+                Some(AdmissionBlock::Capacity(_))
+            ));
+        }
+        let elapsed_us = start.elapsed().as_secs_f64() * 1e6;
+        let us_per_retry = elapsed_us / retries as f64;
+        eprintln!(
+            "FLARE_BENCH_PARKED_CAPACITY_RETRY label={label} prompt_tokens={prompt_len} retries={retries} \
+             total_us={elapsed_us:.1} us_per_retry={us_per_retry:.2} cached_parked_plans={}",
+            worker.parked_admission_plans.len()
         );
     }
 }
