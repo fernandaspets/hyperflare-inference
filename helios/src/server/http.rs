@@ -603,12 +603,21 @@ impl<V> RenderedPrefixCache<V> {
     }
 
     #[inline]
-    fn report_arena_invariant_violation(&self, msg: &str) {
+    fn report_violation(#[cfg(test)] allow_corrupted_recovery: bool, msg: &str) {
         #[cfg(test)]
-        if self.allow_corrupted_recovery {
+        if allow_corrupted_recovery {
             return;
         }
         debug_assert!(false, "{msg}");
+    }
+
+    #[inline]
+    fn report_arena_invariant_violation(&self, msg: &str) {
+        Self::report_violation(
+            #[cfg(test)]
+            self.allow_corrupted_recovery,
+            msg,
+        );
     }
 
     /// Atomically clears all cached entries, tier lists, arena slots, and byte
@@ -641,15 +650,18 @@ impl<V> RenderedPrefixCache<V> {
 
     #[inline]
     fn slot_mut(&mut self, idx: u32) -> Option<&mut PrefixSlot<V>> {
-        if !matches!(self.slots.get(idx as usize), Some(ArenaSlot::Occupied(_))) {
-            self.report_arena_invariant_violation(
-                "live index referenced an invalid or free SLRU slot",
-            );
-            return None;
-        }
+        #[cfg(test)]
+        let allow_corrupted_recovery = self.allow_corrupted_recovery;
         match self.slots.get_mut(idx as usize) {
             Some(ArenaSlot::Occupied(slot)) => Some(slot),
-            _ => None,
+            _ => {
+                Self::report_violation(
+                    #[cfg(test)]
+                    allow_corrupted_recovery,
+                    "live index referenced an invalid or free SLRU slot",
+                );
+                None
+            }
         }
     }
 
@@ -666,7 +678,9 @@ impl<V> RenderedPrefixCache<V> {
             self.report_arena_invariant_violation(
                 "free list referenced an invalid or occupied SLRU slot",
             );
-            self.free_head = NONE_SLOT;
+            // Reset atomically rather than merely detaching `free_head`, so no
+            // existing `ArenaSlot::Free` entries are orphaned inside `self.slots`.
+            self.reset_corrupted_state();
         }
         let Ok(idx) = u32::try_from(self.slots.len()) else {
             self.report_arena_invariant_violation("SLRU arena exceeded u32::MAX slots");
@@ -834,6 +848,9 @@ impl<V> RenderedPrefixCache<V> {
         {
             let victim_idx = self.tiers[usize::from(TIER_PROTECTED)].lru;
             if victim_idx == NONE_SLOT {
+                self.report_arena_invariant_violation(
+                    "protected tier LRU empty while protected_entries exceeded cap",
+                );
                 self.reset_corrupted_state();
                 break;
             }
@@ -1062,8 +1079,7 @@ impl<V> RenderedPrefixCache<V> {
         }
     }
 
-    fn track_arc_bytes(&mut self, prefix: &Arc<V>, bytes: usize) {
-        let ptr = Arc::as_ptr(prefix) as usize;
+    fn track_arc_ptr_bytes(&mut self, ptr: usize, bytes: usize) {
         match self.arc_counts.entry(ptr) {
             std::collections::hash_map::Entry::Occupied(mut occ) => {
                 occ.get_mut().0 = occ.get().0.saturating_add(1);
@@ -1073,6 +1089,10 @@ impl<V> RenderedPrefixCache<V> {
                 self.total_bytes = self.total_bytes.saturating_add(bytes);
             }
         }
+    }
+
+    fn track_arc_bytes(&mut self, prefix: &Arc<V>, bytes: usize) {
+        self.track_arc_ptr_bytes(Arc::as_ptr(prefix) as usize, bytes);
     }
 
     #[cfg(test)]
@@ -1097,8 +1117,12 @@ impl<V> RenderedPrefixCache<V> {
                 let old_tier = existing.tier;
                 let old_bytes = existing.estimated_bytes;
                 let eff_tier = old_tier.max(tier);
-                let new_arc = Arc::clone(&prefix);
-                let old = std::mem::replace(&mut existing.prefix, prefix);
+                let same_arc = Arc::as_ptr(&existing.prefix) as usize == ptr;
+                let replaced_old = if same_arc {
+                    None
+                } else {
+                    Some(std::mem::replace(&mut existing.prefix, prefix))
+                };
                 existing.estimated_bytes = bytes;
                 if old_tier == TIER_PROTECTED {
                     self.protected_bytes = self.protected_bytes.saturating_sub(old_bytes);
@@ -1109,9 +1133,9 @@ impl<V> RenderedPrefixCache<V> {
                     }
                     self.protected_bytes = self.protected_bytes.saturating_add(bytes);
                 }
-                if Arc::as_ptr(&old) as usize != ptr {
+                if let Some(old) = replaced_old {
                     self.release_arc_bytes(&old);
-                    self.track_arc_bytes(&new_arc, bytes);
+                    self.track_arc_ptr_bytes(ptr, bytes);
                 }
                 if !self.move_to_mru(idx, eff_tier) {
                     self.reset_corrupted_state();
@@ -4230,6 +4254,7 @@ mod tests {
             next_free: NONE_SLOT,
         };
         cache.insert_sized(10, Arc::new(11), 256);
+        cache.allow_corrupted_recovery = false;
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.total_bytes, 256);
         assert_eq!(cache.arc_counts.len(), 1);
@@ -4249,6 +4274,7 @@ mod tests {
         // Point protected LRU at an out-of-bounds slot and trigger demotion cap.
         cache.tiers[usize::from(TIER_PROTECTED)].lru = 999;
         cache.insert_sized_with_tier(4, Arc::new(4), 128, TIER_PROTECTED);
+        cache.allow_corrupted_recovery = false;
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes, 0);
         assert_eq!(cache.protected_entries, 0);
@@ -4271,6 +4297,7 @@ mod tests {
             next_free: NONE_SLOT,
         };
         cache.insert_sized(3, Arc::new(3), 96);
+        cache.allow_corrupted_recovery = false;
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.total_bytes, 96);
         assert_eq!(cache.lookup_deepest(&[3]).as_deref(), Some(&3));
@@ -4287,12 +4314,116 @@ mod tests {
             next_free: NONE_SLOT,
         };
         assert!(cache.lookup_deepest(&[100, 200]).is_none());
+        cache.allow_corrupted_recovery = false;
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes, 0);
         assert!(cache.arc_counts.is_empty());
         cache.assert_invariants();
         cache.insert_sized(300, Arc::new(300), 64);
         assert_eq!(cache.lookup_deepest(&[300]).as_deref(), Some(&300));
+        cache.assert_invariants();
+
+        // 5. Corrupted `free_head` during `alloc_slot` resets atomically so no
+        //    existing `ArenaSlot::Free` slots are orphaned, preserves `inflight`,
+        //    and admits the incoming entry at slot 0.
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(4, 1024);
+        cache.allow_corrupted_recovery = true;
+        cache.insert_sized(1, Arc::new(1), 64);
+        cache.insert_sized(2, Arc::new(2), 64);
+        cache.inflight.insert(777, Arc::clone(&inflight_cell));
+        // Point `free_head` at an occupied slot while keeping arena entries alive.
+        cache.free_head = cache.index[&1];
+        cache.insert_sized(3, Arc::new(3), 96);
+        cache.allow_corrupted_recovery = false;
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.slots.len(), 1);
+        assert_eq!(cache.free_head, NONE_SLOT);
+        assert_eq!(cache.total_bytes, 96);
+        assert_eq!(cache.lookup_deepest(&[3]).as_deref(), Some(&3));
+        assert!(cache.inflight.contains_key(&777));
+        cache.assert_invariants();
+
+        // 6. Mid-mutation `link_mru` failure (corrupted `old_mru`) resets atomically
+        //    instead of leaving the newly allocated slot half-linked, then keeps serving.
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(4, 1024);
+        cache.allow_corrupted_recovery = true;
+        cache.insert_sized(1, Arc::new(1), 64);
+        cache.inflight.insert(666, Arc::clone(&inflight_cell));
+        cache.tiers[usize::from(TIER_PROBATIONARY)].mru = 999;
+        cache.insert_sized(2, Arc::new(2), 64);
+        cache.allow_corrupted_recovery = false;
+        assert_eq!(cache.len(), 0);
+        assert!(cache.slots.is_empty());
+        assert_eq!(cache.total_bytes, 0);
+        assert!(cache.arc_counts.is_empty());
+        assert!(cache.inflight.contains_key(&666));
+        cache.assert_invariants();
+        cache.insert_sized(50, Arc::new(50), 64);
+        assert_eq!(cache.lookup_deepest(&[50]).as_deref(), Some(&50));
+        cache.assert_invariants();
+
+        // 7. Mid-mutation `unlink` failure (corrupted `prev` / `next` neighbor)
+        //    resets atomically on touch, then strictly enforces invariants while serving.
+        for corrupt_prev in [true, false] {
+            let mut cache = RenderedPrefixCache::<u32>::with_limits(4, 1024);
+            cache.allow_corrupted_recovery = true;
+            cache.insert_sized(1, Arc::new(1), 64);
+            cache.insert_sized(2, Arc::new(2), 64);
+            cache.insert_sized(3, Arc::new(3), 64);
+            cache.inflight.insert(555, Arc::clone(&inflight_cell));
+            let idx2 = cache.index[&2];
+            if let ArenaSlot::Occupied(slot2) = &mut cache.slots[idx2 as usize] {
+                if corrupt_prev {
+                    slot2.prev = 999;
+                } else {
+                    slot2.next = 999;
+                }
+            }
+            assert!(cache.lookup_deepest(&[2]).is_none());
+            cache.allow_corrupted_recovery = false;
+            assert_eq!(cache.len(), 0);
+            assert!(cache.slots.is_empty());
+            assert_eq!(cache.total_bytes, 0);
+            assert!(cache.arc_counts.is_empty());
+            assert!(cache.inflight.contains_key(&555));
+            cache.assert_invariants();
+            cache.insert_sized(60, Arc::new(60), 64);
+            assert_eq!(cache.lookup_deepest(&[60]).as_deref(), Some(&60));
+            cache.assert_invariants();
+        }
+
+        // 8. Empty protected tier (`lru == NONE_SLOT`) with drifted `protected_entries`
+        //    fires the invariant violation hook and resets atomically, then keeps serving.
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(4, 1024);
+        cache.allow_corrupted_recovery = true;
+        cache.insert_sized_with_tier(1, Arc::new(1), 64, TIER_PROTECTED);
+        cache.inflight.insert(444, Arc::clone(&inflight_cell));
+        cache.tiers[usize::from(TIER_PROTECTED)].lru = NONE_SLOT;
+        cache.protected_entries = 4;
+        cache.demote_protected_if_needed();
+        cache.allow_corrupted_recovery = false;
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.protected_entries, 0);
+        assert_eq!(cache.total_bytes, 0);
+        assert!(cache.inflight.contains_key(&444));
+        cache.assert_invariants();
+        cache.insert_sized(70, Arc::new(70), 64);
+        assert_eq!(cache.lookup_deepest(&[70]).as_deref(), Some(&70));
+        cache.assert_invariants();
+
+        // 9. Same-Arc refresh on an existing key keeps refcount/accounting intact
+        //    without cloning the Arc or drifting `arc_counts`/`total_bytes`.
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(4, 1024);
+        let shared = Arc::new(77u32);
+        cache.insert_sized(10, Arc::clone(&shared), 128);
+        assert_eq!(Arc::strong_count(&shared), 2);
+        cache.insert_sized_with_tier(10, Arc::clone(&shared), 128, TIER_PROTECTED);
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes, 128);
+        assert_eq!(cache.protected_entries, 1);
+        assert_eq!(cache.protected_bytes, 128);
+        assert_eq!(cache.lookup_deepest(&[10]).as_deref(), Some(&77));
         cache.assert_invariants();
     }
 }

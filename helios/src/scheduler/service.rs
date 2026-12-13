@@ -591,6 +591,16 @@ impl ServiceAccounting {
     }
 }
 
+/// Per-family input parameters for [`RequestScheduler::apply_fixed_width_speculative_delivery_references`].
+struct FixedSpecDeliveryInput<'a> {
+    mask: LaneMask,
+    rates: &'a [Option<f64>],
+    uniform_best: (f64, f64),
+    count: f64,
+    base_excluded: f64,
+    base_share: f64,
+}
+
 impl RequestScheduler {
     #[cfg(test)]
     pub(super) fn delivery_references(
@@ -620,15 +630,18 @@ impl RequestScheduler {
     #[inline(never)]
     fn apply_fixed_width_speculative_delivery_references(
         &self,
-        mask: LaneMask,
-        rates: &[Option<f64>],
-        mut uniform_best: (f64, f64),
-        count: f64,
-        base_excluded: f64,
-        base_share: f64,
+        input: FixedSpecDeliveryInput<'_>,
         best_decode: &mut (f64, f64, u64),
         references: &mut [Option<DeliveryReference>],
     ) {
+        let FixedSpecDeliveryInput {
+            mask,
+            rates,
+            mut uniform_best,
+            count,
+            base_excluded,
+            base_share,
+        } = input;
         let streams = mask.count_ones() as usize;
         let lanes = self.slots.len();
         let update_best = |entry: &mut (f64, f64), nanos: u64, served: usize| {
@@ -741,6 +754,7 @@ impl RequestScheduler {
                 let use_hist = shape.max_tokens <= DELIVERY_HIST_MAX_TOKENS;
                 if use_hist {
                     delivery_scratch.hist[..=shape.max_tokens].fill(0);
+                    delivery_scratch.served_by_len[..=shape.max_tokens].fill(0);
                 } else {
                     delivery_scratch.sorted_lengths.clear();
                 }
@@ -825,6 +839,7 @@ impl RequestScheduler {
                         };
                     }
                     for &(slot, lane_len) in &delivery_scratch.eligible {
+                        debug_assert!(delivery_scratch.hist[lane_len] != 0);
                         let served = delivery_scratch.served_by_len[lane_len];
                         update_best(&mut delivery_scratch.best[slot], ns, served);
                     }
@@ -1025,12 +1040,14 @@ impl RequestScheduler {
             }
             if matches!(kind, GraphKind::Speculative) && self.speculative_fixed_width.is_some() {
                 self.apply_fixed_width_speculative_delivery_references(
-                    mask,
-                    rates,
-                    uniform_best,
-                    count,
-                    base_excluded,
-                    base_share,
+                    FixedSpecDeliveryInput {
+                        mask,
+                        rates,
+                        uniform_best,
+                        count,
+                        base_excluded,
+                        base_share,
+                    },
                     &mut best_decode,
                     references,
                 );
