@@ -974,6 +974,10 @@ pub(super) fn available_host_ram_bytes() -> Option<u64> {
 /// Decides whether default (unspecified) embedding-table storage should promote weight
 /// planes to shared `MAP_PRIVATE` host mappings with background `MADV_POPULATE_READ`
 /// warming instead of `O_DIRECT` disk reads through a bounded row cache.
+///
+/// Reserves configured `--prefix-cache-memory` (`options.prefix_cache.memory_bytes`) in
+/// addition to mapped-host allocations, staging, scales, and the reserve margin so auto-mapping
+/// cannot starve an explicit host prefix-cache DRAM budget.
 pub(super) fn should_auto_map_engram(
     has_tables: bool,
     weight_bytes: u64,
@@ -999,9 +1003,11 @@ pub(super) fn should_auto_map_engram(
         return false;
     };
     let reserve = (available / 8).max(AUTO_MAPPED_ENGRAM_MIN_RESERVE_BYTES);
+    let prefix_cache_memory_bytes = options.prefix_cache.memory_bytes.unwrap_or(0);
     weight_bytes
         .checked_add(scale_bytes)
         .and_then(|tables| tables.checked_add(other_host_bytes))
+        .and_then(|total| total.checked_add(prefix_cache_memory_bytes))
         .and_then(|total| total.checked_add(reserve))
         .is_some_and(|needed| available >= needed)
 }
@@ -5090,6 +5096,70 @@ SwapTotal:              0 kB
             assert_eq!(plan.total_bytes, scales + staging);
             assert_eq!(plan.pending_mapped_weight_bytes, weights);
         }
+    }
+
+    #[test]
+    fn should_auto_map_engram_reserves_configured_prefix_cache_memory() {
+        let gib = 1u64 << 30;
+        let weights = 183 * gib;
+        let scales = 6 * gib;
+        let staging = 128u64 << 20;
+        let prefetch_q = 16u64 << 20;
+        let host_256 = Some(256 * gib); // reserve = 32 GiB; base needed = 221.125 GiB
+        let host_384 = Some(360 * gib); // reserve = 45 GiB; base needed = 234.125 GiB
+
+        // Zero explicit prefix-cache memory behaves identically to unset.
+        let mut zero_kv = LoadOptions::default();
+        zero_kv.prefix_cache.memory_bytes = Some(0);
+        assert_eq!(
+            should_auto_map_engram(true, weights, scales, staging, false, host_256, &zero_kv),
+            cfg!(target_os = "linux")
+        );
+
+        // Modest 16 GiB prefix-cache memory still fits alongside mapped Engram on 256 GiB
+        // (183 + 6 + 0.125 + 16 + 32 = 237.125 GiB <= 256 GiB).
+        let mut small_kv = LoadOptions::default();
+        small_kv.prefix_cache.memory_bytes = Some(16 * gib);
+        assert_eq!(
+            should_auto_map_engram(true, weights, scales, staging, false, host_256, &small_kv),
+            cfg!(target_os = "linux")
+        );
+
+        // 64 GiB prefix-cache memory on a 256 GiB host exceeds budget with auto-mapped Engram
+        // (183 + 6 + 0.125 + 64 + 32 = 285.125 GiB > 256 GiB), so Engram stays on disk.
+        let mut large_kv = LoadOptions::default();
+        large_kv.prefix_cache.memory_bytes = Some(64 * gib);
+        assert!(!should_auto_map_engram(
+            true, weights, scales, staging, false, host_256, &large_kv
+        ));
+        let disk_plan = plan_engram_host_memory_for_host(
+            true, true, weights, scales, staging, prefetch_q, 0, false, host_256, &large_kv,
+        )
+        .unwrap();
+        assert!(!disk_plan.auto_mapped_weights);
+        assert_eq!(disk_plan.pending_mapped_weight_bytes, 0);
+        assert!(disk_plan.resident_scales);
+        assert_eq!(disk_plan.cache_bytes, 4 * gib);
+
+        // The same 64 GiB prefix-cache memory fits cleanly alongside auto-mapped Engram on a
+        // 384 GiB host (183 + 6 + 0.125 + 64 + 45 = 298.125 GiB <= 360 GiB).
+        assert_eq!(
+            should_auto_map_engram(true, weights, scales, staging, false, host_384, &large_kv),
+            cfg!(target_os = "linux")
+        );
+
+        // Overflowing prefix-cache memory fails closed (no auto-map).
+        let mut overflow_kv = LoadOptions::default();
+        overflow_kv.prefix_cache.memory_bytes = Some(u64::MAX);
+        assert!(!should_auto_map_engram(
+            true,
+            weights,
+            scales,
+            staging,
+            false,
+            host_384,
+            &overflow_kv
+        ));
     }
 
     #[test]
