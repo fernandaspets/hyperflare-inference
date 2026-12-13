@@ -22,62 +22,6 @@ pub(super) struct Formatting<'a> {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-pub(super) fn format_json_hinted(
-    value: &Json,
-    kwargs: &serde_json::Map<String, Json>,
-    hints: &[(&str, Vec<usize>)],
-) -> Result<(String, Vec<usize>), String> {
-    let indent = match kwargs.get("indent") {
-        None | Some(Json::Null) => None,
-        Some(Json::String(s)) => Some(Cow::Borrowed(s.as_str())),
-        Some(v) => Some(Cow::Owned(
-            " ".repeat(
-                usize::try_from(
-                    v.as_i64()
-                        .ok_or("indent must be an integer or string")?
-                        .max(0),
-                )
-                .map_err(|_| "indent is too large")?,
-            ),
-        )),
-    };
-    let (item_separator, key_separator) = match kwargs.get("separators") {
-        None => (if indent.is_some() { "," } else { ", " }, ": "),
-        Some(Json::Array(v)) if v.len() == 2 => (
-            v[0].as_str().ok_or("invalid separators")?,
-            v[1].as_str().ok_or("invalid separators")?,
-        ),
-        _ => return Err("invalid separators".into()),
-    };
-    for key in kwargs.keys() {
-        if !matches!(
-            key.as_str(),
-            "indent" | "separators" | "ensure_ascii" | "sort_keys"
-        ) {
-            return Err(format!("unknown keyword argument {key}"));
-        }
-    }
-    let formatting = Formatting {
-        ascii: kwargs
-            .get("ensure_ascii")
-            .and_then(Json::as_bool)
-            .unwrap_or(false),
-        indent,
-        item_separator,
-        key_separator,
-        sort_keys: kwargs
-            .get("sort_keys")
-            .and_then(Json::as_bool)
-            .unwrap_or(false),
-    };
-    let mut output = String::new();
-    let mut positions = Vec::new();
-    formatting.write(value, 0, &mut output, hints, &mut positions);
-    Ok((output, positions))
-}
-
-#[cfg(test)]
 fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidOperation, message.to_owned())
 }
@@ -360,8 +304,14 @@ pub(super) fn write_python_float(value: f64, output: &mut String) {
     let mut len = 0usize;
     for &b in mantissa.as_bytes() {
         if b != b'.' {
-            digits[len] = b;
-            len += 1;
+            debug_assert!(
+                len < digits.len(),
+                "ryu format64 mantissa exceeds 32-byte buffer"
+            );
+            if let Some(slot) = digits.get_mut(len) {
+                *slot = b;
+                len += 1;
+            }
         }
     }
     let leading = digits[..len].iter().take_while(|&&b| b == b'0').count();
