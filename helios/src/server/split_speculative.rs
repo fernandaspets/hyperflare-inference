@@ -513,7 +513,7 @@ const HETERO_PREFILL_FLOOR_BUCKET_NS: u64 = 10_000_000;
 /// long-lived Wide servers never accumulate unbounded state across prefill-floor regimes.
 const MAX_HETERO_PRESTAGE_ENTRIES: usize = 256;
 
-type HeteroPrestageKey = (usize, usize, usize, usize, u64);
+type HeteroPrestageKey = (usize, usize, usize, usize, u64, bool);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct HeteroPrestageEntry {
@@ -1744,6 +1744,7 @@ impl SplitDepthController {
     /// sampling temperature `T >= 0` while harvesting free drafts hidden behind long sibling
     /// prefills (`verify_wave_ns <= prefill_wave_ns`) and capping oversized verifiers behind
     /// short sibling prefills.
+    #[cfg(test)]
     pub(crate) fn choose_hetero_verify_entry_causal<'a>(
         &self,
         ladder: &'a SplitLadder,
@@ -1911,6 +1912,7 @@ impl SplitDepthController {
         ladder: &SplitLadder,
         verify_budget: usize,
         prefill_floor_ns: Option<u64>,
+        require_packed_grammar_mask: bool,
     ) -> HeteroPrestageKey {
         let floor_bucket = prefill_floor_ns.map_or(0, |ns| {
             (ns / HETERO_PREFILL_FLOOR_BUCKET_NS).saturating_add(1)
@@ -1921,6 +1923,7 @@ impl SplitDepthController {
             ladder.draft_tokens,
             verify_budget,
             floor_bucket,
+            require_packed_grammar_mask,
         )
     }
 
@@ -1928,12 +1931,15 @@ impl SplitDepthController {
     /// unmasked ranks can overlap `retarget_split_verify + commit + pack` inside Phase-1 GPU
     /// shadow. Returns `Some((entry, needs_retrospective_audit))`:
     /// - Single eligible rung or host ceiling-capped waves return `(candidates[0], false)` —
-    ///   provably identical to [`Self::choose_hetero_verify_entry_causal`].
+    ///   provably identical to [`Self::choose_hetero_verify_entry_causal_for_grammar`], including
+    ///   restricting candidate election to binding verifiers when `require_packed_grammar_mask`
+    ///   is `true` and at least one eligible verifier binds `packed_grammar_mask`.
     /// - Multi-rung waves return `(entry, true)` once the causal midpoint selector has settled on
     ///   `entry` for [`HETERO_PRESTAGE_WARMUP_STREAK`] consecutive waves under the same
-    ///   `(batch, width, drafts, verify_budget, prefill_floor_bucket)`, bounded by periodic
-    ///   midpoint refresh every [`HETERO_PRESTAGE_AUDIT_INTERVAL`] waves and immediate 1-wave
-    ///   fallback upon any retrospective causal disagreement.
+    ///   `(batch, width, drafts, verify_budget, prefill_floor_bucket, require_packed_grammar_mask)`,
+    ///   bounded by periodic midpoint refresh every [`HETERO_PRESTAGE_AUDIT_INTERVAL`] waves and
+    ///   immediate 1-wave fallback upon any retrospective causal disagreement.
+    #[cfg(test)]
     pub(crate) fn predict_hetero_prestage<'a>(
         &mut self,
         ladder: &'a SplitLadder,
@@ -1942,19 +1948,50 @@ impl SplitDepthController {
         verify_budget: usize,
         prefill_floor_ns: Option<u64>,
     ) -> Option<(&'a SplitVerifyEntry, bool)> {
+        self.predict_hetero_prestage_for_grammar(
+            ladder,
+            live_lanes,
+            total_ceiling,
+            verify_budget,
+            prefill_floor_ns,
+            false,
+        )
+    }
+
+    pub(crate) fn predict_hetero_prestage_for_grammar<'a>(
+        &mut self,
+        ladder: &'a SplitLadder,
+        live_lanes: usize,
+        total_ceiling: usize,
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+        require_packed_grammar_mask: bool,
+    ) -> Option<(&'a SplitVerifyEntry, bool)> {
         if live_lanes == 0 || ladder.verifiers.is_empty() {
             return None;
         }
+        let prefer_binding = require_packed_grammar_mask
+            && ladder.verifiers.iter().any(|entry| {
+                entry.binds_packed_grammar_mask
+                    && entry.packed_token_capacity >= live_lanes
+                    && entry.packed_token_capacity <= verify_budget
+            });
         let mut eligible = ladder.verifiers.iter().filter(|entry| {
             entry.packed_token_capacity >= live_lanes
                 && entry.packed_token_capacity <= verify_budget
+                && (!prefer_binding || entry.binds_packed_grammar_mask)
         });
         let first = eligible.next()?;
         let second = eligible.next();
         if second.is_none() || total_ceiling <= first.packed_token_capacity {
             return Some((first, false));
         }
-        let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+        let key = Self::hetero_prestage_key(
+            ladder,
+            verify_budget,
+            prefill_floor_ns,
+            require_packed_grammar_mask,
+        );
         let state = self.hetero_prestage.get_mut(&key)?;
         if state.pending_disagreement || state.streak < HETERO_PRESTAGE_WARMUP_STREAK {
             return None;
@@ -1970,6 +2007,7 @@ impl SplitDepthController {
             .filter(|entry| {
                 entry.packed_token_capacity >= live_lanes
                     && entry.packed_token_capacity <= verify_budget
+                    && (!prefer_binding || entry.binds_packed_grammar_mask)
             })
             .take(MAX_DP_EP_SPLIT_RUNGS)
             .find(|entry| entry.packed_token_capacity == target_packed)
@@ -1982,15 +2020,31 @@ impl SplitDepthController {
     }
 
     /// Invalidates any settled `HeteroSplit` pre-staging entry for `(ladder, verify_budget,
-    /// prefill_floor_ns)` (for example when the causal selector falls through to the demand
-    /// fallback).
+    /// prefill_floor_ns, require_packed_grammar_mask)` (for example when the causal selector
+    /// falls through to the demand fallback).
+    #[cfg(test)]
     pub(crate) fn invalidate_hetero_prestage(
         &mut self,
         ladder: &SplitLadder,
         verify_budget: usize,
         prefill_floor_ns: Option<u64>,
     ) {
-        let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+        self.invalidate_hetero_prestage_for_grammar(ladder, verify_budget, prefill_floor_ns, false);
+    }
+
+    pub(crate) fn invalidate_hetero_prestage_for_grammar(
+        &mut self,
+        ladder: &SplitLadder,
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+        require_packed_grammar_mask: bool,
+    ) {
+        let key = Self::hetero_prestage_key(
+            ladder,
+            verify_budget,
+            prefill_floor_ns,
+            require_packed_grammar_mask,
+        );
         self.hetero_prestage.remove(&key);
     }
 
@@ -2001,6 +2055,7 @@ impl SplitDepthController {
 
     /// Records a causal midpoint `HeteroSplit` verifier election to warm up or maintain settled
     /// multi-rung shadow pre-staging.
+    #[cfg(test)]
     pub(crate) fn observe_hetero_midpoint(
         &mut self,
         ladder: &SplitLadder,
@@ -2008,7 +2063,29 @@ impl SplitDepthController {
         prefill_floor_ns: Option<u64>,
         chosen_packed: usize,
     ) {
-        let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+        self.observe_hetero_midpoint_for_grammar(
+            ladder,
+            verify_budget,
+            prefill_floor_ns,
+            false,
+            chosen_packed,
+        );
+    }
+
+    pub(crate) fn observe_hetero_midpoint_for_grammar(
+        &mut self,
+        ladder: &SplitLadder,
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+        require_packed_grammar_mask: bool,
+        chosen_packed: usize,
+    ) {
+        let key = Self::hetero_prestage_key(
+            ladder,
+            verify_budget,
+            prefill_floor_ns,
+            require_packed_grammar_mask,
+        );
         if !self.hetero_prestage.contains_key(&key)
             && self.hetero_prestage.len() >= MAX_HETERO_PRESTAGE_ENTRIES
             && let Some(evict_key) = self
@@ -2035,9 +2112,10 @@ impl SplitDepthController {
 
     /// Retrospectively audits a shadow-prestaged multi-rung `HeteroSplit` wave against Phase 1's
     /// actual `proposal_confidence` on the exact same causal makespan basis as
-    /// [`Self::choose_hetero_verify_entry_causal`]. Any disagreement immediately resets stability
-    /// so the next wave re-elects at the midpoint (1-wave drift recovery). Returns `true` when
-    /// the retrospective causal choice agreed with `chosen_packed`.
+    /// [`Self::choose_hetero_verify_entry_causal_for_grammar`]. Any disagreement immediately resets
+    /// stability so the next wave re-elects at the midpoint (1-wave drift recovery). Returns
+    /// `true` when the retrospective causal choice agreed with `chosen_packed`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_hetero_prestage_retrospective(
         &mut self,
@@ -2082,7 +2160,12 @@ impl SplitDepthController {
             verify_wave_duration_for,
         );
         if retro.packed_token_capacity != chosen_packed {
-            let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+            let key = Self::hetero_prestage_key(
+                ladder,
+                verify_budget,
+                prefill_floor_ns,
+                require_packed_grammar_mask,
+            );
             if let Some(state) = self.hetero_prestage.get_mut(&key) {
                 state.pending_disagreement = true;
                 state.streak = 0;
@@ -2449,13 +2532,37 @@ impl SplitCatalog {
     }
 
     /// Returns `(batch, drafts, width, packed, grammar_width)` for every split verification graph
-    /// in this catalog that explicitly binds `packed_grammar_mask`.
+    /// in this catalog that explicitly binds `packed_grammar_mask` (single-family catalogs built
+    /// via [`Self::from_manifest_family`] naturally restrict to that family; callers holding a
+    /// dual-family catalog should prefer [`Self::packed_grammar_shapes_for_family`]).
     pub fn packed_grammar_shapes(&self) -> Vec<(usize, usize, usize, usize, usize)> {
+        self.packed_grammar_shapes_filtered(None)
+    }
+
+    /// Family-scoped variant of [`Self::packed_grammar_shapes`], returning only shapes belonging
+    /// to Wide (`is_narrow == false`) or Narrow (`is_narrow == true`) split ladders so identical
+    /// `(batch, drafts, width, packed)` tuples in the other family cannot cross-contaminate
+    /// binding checks.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn packed_grammar_shapes_for_family(
+        &self,
+        is_narrow: bool,
+    ) -> Vec<(usize, usize, usize, usize, usize)> {
+        self.packed_grammar_shapes_filtered(Some(is_narrow))
+    }
+
+    fn packed_grammar_shapes_filtered(
+        &self,
+        family: Option<bool>,
+    ) -> Vec<(usize, usize, usize, usize, usize)> {
         let Some(layout) = self.packed_grammar else {
             return Vec::new();
         };
         let mut shapes = Vec::new();
         for ladder in &self.ladders {
+            if family.is_some_and(|want| ladder.is_narrow != want) {
+                continue;
+            }
             let grammar_width = layout.width.min(ladder.token_capacity);
             if grammar_width <= 1 {
                 continue;
@@ -2504,7 +2611,9 @@ impl SplitCatalog {
 
     /// Maximum effective per-lane packed-grammar verification width across any binding split
     /// ladder in either family (Wide or Narrow). Returns `0` when no verifier binds
-    /// `packed_grammar_mask`.
+    /// `packed_grammar_mask`. Production DP-EP paths use [`Self::max_packed_grammar_width_for_family`]
+    /// so Wide and Narrow ladders stay family-isolated.
+    #[cfg(test)]
     pub fn max_packed_grammar_width(&self) -> usize {
         self.max_packed_grammar_width_for_family(false)
             .max(self.max_packed_grammar_width_for_family(true))
@@ -2928,6 +3037,9 @@ pub(crate) struct PackedGrammarScratch {
     /// Reusable dirty-slot list cleared by `SlotMapGuard::drop` so constrained waves avoid
     /// per-round heap allocations while preserving exact reset on early error or unwind.
     dirty_slots: Vec<usize>,
+    /// Reusable `(submission_row, slot, word_offset, limit)` metadata staging buffer, avoiding
+    /// a per-wave heap allocation across constrained decode waves.
+    job_meta: Vec<(usize, usize, usize, usize)>,
 }
 
 impl PackedGrammarScratch {
@@ -2948,7 +3060,7 @@ impl PackedGrammarScratch {
 
     /// Computes active-prefix packed grammar slices for all grammar-constrained lanes in `step`,
     /// reusing internal word capacity across rounds and fanning out wide constrained waves
-    /// (`>= 4` constrained lanes) across bounded scoped threads.
+    /// (`>= 4` constrained lanes) across the persistent packed-grammar worker pool.
     #[cfg(test)]
     pub(crate) fn build_active<'a, I>(
         &mut self,
@@ -2970,6 +3082,31 @@ impl PackedGrammarScratch {
         )
     }
 
+    /// Test-only helper running the exact same [`Self::build_active`] pipeline while dispatching
+    /// parallel waves via per-wave `std::thread::scope` instead of `packed_grammar_pool()` so
+    /// A/B/B/A microbenchmarks compare pool vs scoped-thread dispatch strictly like-for-like.
+    #[cfg(test)]
+    pub(crate) fn build_active_with_scoped_threads<'a, I>(
+        &mut self,
+        layout: PackedGrammarLayout,
+        step: &ScheduledStep,
+        drafts: &[Vec<i32>],
+        admissions: &[Option<Admission>],
+        grammars_by_slot: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (usize, Option<&'a mut crate::grammar::RequestGrammar>)>,
+    {
+        self.build_active_with_optional_drafts_dispatch(
+            layout,
+            step,
+            Some(drafts),
+            admissions,
+            grammars_by_slot,
+            false,
+        )
+    }
+
     /// Like [`Self::build_active`], allowing `drafts = None` when every grammar-constrained lane
     /// in `step` is provably draft-independent (`limit <= 1` or one-shot `admission_mask` with no
     /// streaming `RequestGrammar`). Any draft-dependent lane with `drafts = None` fails closed.
@@ -2980,6 +3117,28 @@ impl PackedGrammarScratch {
         drafts: Option<&[Vec<i32>]>,
         admissions: &[Option<Admission>],
         grammars_by_slot: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (usize, Option<&'a mut crate::grammar::RequestGrammar>)>,
+    {
+        self.build_active_with_optional_drafts_dispatch(
+            layout,
+            step,
+            drafts,
+            admissions,
+            grammars_by_slot,
+            true,
+        )
+    }
+
+    fn build_active_with_optional_drafts_dispatch<'a, I>(
+        &mut self,
+        layout: PackedGrammarLayout,
+        step: &ScheduledStep,
+        drafts: Option<&[Vec<i32>]>,
+        admissions: &[Option<Admission>],
+        grammars_by_slot: I,
+        use_pool: bool,
     ) -> Result<()>
     where
         I: IntoIterator<Item = (usize, Option<&'a mut crate::grammar::RequestGrammar>)>,
@@ -3027,26 +3186,24 @@ impl PackedGrammarScratch {
         }
 
         self.spans.clear();
+        self.job_meta.clear();
         let step_width = effective_packed_grammar_step_width(layout, step);
         let mut slot_guard = SlotMapGuard::new(&mut self.slot_to_job, &mut self.dirty_slots);
-        let mut job_meta: Vec<(usize, usize, usize, &[i32], Option<&[i32]>)> = Vec::new();
         let mut total_words = 0usize;
         for (row, lane) in step.lanes.iter().enumerate() {
             let slot = lane.request.slot as usize;
-            let Some(admission_mask) = admissions
+            let Some(_admission_mask) = admissions
                 .get(slot)
                 .and_then(Option::as_ref)
                 .and_then(|admission| admission.grammar.mask())
             else {
                 continue;
             };
-            let draft_row: &[i32] = match drafts {
-                Some(rows) => rows
-                    .get(row)
-                    .ok_or("split proposal drafts do not cover active lane row")?
-                    .as_slice(),
-                None => &[],
-            };
+            if let Some(rows) = drafts
+                && rows.get(row).is_none()
+            {
+                return Err("split proposal drafts do not cover active lane row".into());
+            }
             let limit = lane.tokens.min(step_width).max(1);
             let slice_words = limit
                 .checked_mul(layout.mask_words)
@@ -3055,11 +3212,11 @@ impl PackedGrammarScratch {
             total_words = total_words
                 .checked_add(slice_words)
                 .ok_or("packed grammar scratch extent overflow")?;
-            let job_idx = job_meta.len();
+            let job_idx = self.job_meta.len();
             slot_guard.set(slot, job_idx);
-            job_meta.push((row, offset, limit, draft_row, Some(admission_mask)));
+            self.job_meta.push((row, slot, offset, limit));
         }
-        if job_meta.is_empty() {
+        if self.job_meta.is_empty() {
             return Ok(());
         }
         if self.words.len() < total_words {
@@ -3077,12 +3234,19 @@ impl PackedGrammarScratch {
             result: Result<usize>,
         }
 
-        let mut jobs: Vec<Job<'a, '_>> = Vec::with_capacity(job_meta.len());
+        let mut jobs: Vec<Job<'a, '_>> = Vec::with_capacity(self.job_meta.len());
         let mut rest = &mut self.words[..total_words];
-        for &(row, offset, limit, draft_row, admission_mask) in &job_meta {
+        for &(row, slot, offset, limit) in &self.job_meta {
             let slice_words = limit * layout.mask_words;
             let (out, tail) = rest.split_at_mut(slice_words);
             rest = tail;
+            let draft_row: &[i32] = match drafts {
+                Some(rows) => rows[row].as_slice(),
+                None => &[],
+            };
+            let admission_mask = admissions[slot]
+                .as_ref()
+                .and_then(|admission| admission.grammar.mask());
             jobs.push(Job {
                 row,
                 offset,
@@ -3108,20 +3272,37 @@ impl PackedGrammarScratch {
             return Err("DP-EP split proposal completion lacks packed_grammar_drafts".into());
         }
 
-        let parallel_pool = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
-            packed_grammar_pool().filter(|pool| {
-                pool.current_num_threads()
-                    .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
-                    .min(jobs.len() / 2)
-                    >= 2
-            })
-        } else {
-            None
-        };
+        if use_pool {
+            let parallel_pool = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+                packed_grammar_pool().and_then(|pool| {
+                    let workers = pool
+                        .current_num_threads()
+                        .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
+                        .min(jobs.len() / 2);
+                    (workers >= 2).then_some((pool, workers))
+                })
+            } else {
+                None
+            };
 
-        if let Some(pool) = parallel_pool {
-            pool.install(|| {
-                jobs.par_iter_mut().with_min_len(2).for_each(|job| {
+            if let Some((pool, workers)) = parallel_pool {
+                let chunk = jobs.len().div_ceil(workers).max(2);
+                pool.install(|| {
+                    jobs.par_chunks_mut(chunk).for_each(|job_chunk| {
+                        for job in job_chunk {
+                            job.result = fill_packed_grammar_active_for_lane(
+                                layout,
+                                job.grammar.as_deref_mut(),
+                                job.admission_mask,
+                                job.draft_row,
+                                job.limit,
+                                job.out,
+                            );
+                        }
+                    });
+                });
+            } else {
+                for job in &mut jobs {
                     job.result = fill_packed_grammar_active_for_lane(
                         layout,
                         job.grammar.as_deref_mut(),
@@ -3130,18 +3311,47 @@ impl PackedGrammarScratch {
                         job.limit,
                         job.out,
                     );
-                });
-            });
+                }
+            }
         } else {
-            for job in &mut jobs {
-                job.result = fill_packed_grammar_active_for_lane(
-                    layout,
-                    job.grammar.as_deref_mut(),
-                    job.admission_mask,
-                    job.draft_row,
-                    job.limit,
-                    job.out,
-                );
+            let workers = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+                std::thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(1)
+                    .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
+                    .min(jobs.len() / 2)
+            } else {
+                1
+            };
+            if workers >= 2 {
+                let chunk = jobs.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    for job_chunk in jobs.chunks_mut(chunk) {
+                        scope.spawn(move || {
+                            for job in job_chunk {
+                                job.result = fill_packed_grammar_active_for_lane(
+                                    layout,
+                                    job.grammar.as_deref_mut(),
+                                    job.admission_mask,
+                                    job.draft_row,
+                                    job.limit,
+                                    job.out,
+                                );
+                            }
+                        });
+                    }
+                });
+            } else {
+                for job in &mut jobs {
+                    job.result = fill_packed_grammar_active_for_lane(
+                        layout,
+                        job.grammar.as_deref_mut(),
+                        job.admission_mask,
+                        job.draft_row,
+                        job.limit,
+                        job.out,
+                    );
+                }
             }
         }
 
@@ -7599,7 +7809,7 @@ mod tests {
         assert!(masked.binds_packed_grammar_mask);
 
         // Retrospective audit with `require_packed_grammar_mask = true` agrees on P=128.
-        ctrl.observe_hetero_midpoint(&ladder, 256, Some(5_000_000), 128);
+        ctrl.observe_hetero_midpoint_for_grammar(&ladder, 256, Some(5_000_000), true, 128);
         assert!(ctrl.observe_hetero_prestage_retrospective_for_grammar(
             &ladder,
             &lanes,
@@ -7621,6 +7831,145 @@ mod tests {
             dur,
         );
         assert_eq!(tight.packed_token_capacity, 64);
+    }
+
+    #[test]
+    fn predict_hetero_prestage_for_grammar_prefers_binding_across_fast_and_settled_paths() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 1,
+            verifiers: vec![
+                SplitVerifyEntry {
+                    graph_index: 10,
+                    packed_token_capacity: 64,
+                    binds_packed_grammar_mask: false,
+                },
+                SplitVerifyEntry {
+                    graph_index: 11,
+                    packed_token_capacity: 128,
+                    binds_packed_grammar_mask: true,
+                },
+                SplitVerifyEntry {
+                    graph_index: 12,
+                    packed_token_capacity: 256,
+                    binds_packed_grammar_mask: true,
+                },
+            ],
+        };
+        let mut ctrl = SplitDepthController::default();
+
+        // 1. Fast path `second.is_none()` under verify_budget=128: two eligible rungs exist
+        //    (P=64 non-binding, P=128 binding), so binding-filtered election has only P=128 ->
+        //    fast-path pre-stage immediately returns `(P=128, false)` without waiting for warmup.
+        let (single_binding, audit_single) = ctrl
+            .predict_hetero_prestage_for_grammar(&ladder, 32, 256, 128, Some(5_000_000), true)
+            .expect("single binding rung must hit pre-stage fast path");
+        assert_eq!(single_binding.packed_token_capacity, 128);
+        assert!(single_binding.binds_packed_grammar_mask);
+        assert!(!audit_single);
+
+        // 2. Fast path `total_ceiling <= first.packed_token_capacity`: with verify_budget=256 and
+        //    total_ceiling=96 (exceeds non-binding P=64, fits binding P=128), `require_packed_grammar_mask=true`
+        //    returns `(P=128, false)` directly, while `false` does NOT hit the P=64 ceiling cap.
+        let (cap_binding, audit_cap) = ctrl
+            .predict_hetero_prestage_for_grammar(&ladder, 32, 96, 256, Some(5_000_000), true)
+            .expect("binding ceiling-cap fast path must select P=128");
+        assert_eq!(cap_binding.packed_token_capacity, 128);
+        assert!(cap_binding.binds_packed_grammar_mask);
+        assert!(!audit_cap);
+        assert!(
+            ctrl.predict_hetero_prestage_for_grammar(&ladder, 32, 96, 256, Some(5_000_000), false)
+                .is_none(),
+            "unmasked cold multi-rung wave (96 > P=64) must wait for settled warmup"
+        );
+
+        // 3. Multi-rung settled paths for `require_packed_grammar_mask = false` vs `true` settle
+        //    independently without clobbering each other's streak on alternating waves.
+        for _ in 0..HETERO_PRESTAGE_WARMUP_STREAK {
+            ctrl.observe_hetero_midpoint_for_grammar(&ladder, 256, Some(5_000_000), false, 64);
+            ctrl.observe_hetero_midpoint_for_grammar(&ladder, 256, Some(5_000_000), true, 256);
+        }
+        let (settled_unmasked, audit_unmasked) = ctrl
+            .predict_hetero_prestage_for_grammar(&ladder, 32, 256, 256, Some(5_000_000), false)
+            .expect("unmasked wave must settle on P=64");
+        assert_eq!(settled_unmasked.packed_token_capacity, 64);
+        assert!(!settled_unmasked.binds_packed_grammar_mask);
+        assert!(audit_unmasked);
+
+        let (settled_masked, audit_masked) = ctrl
+            .predict_hetero_prestage_for_grammar(&ladder, 32, 256, 256, Some(5_000_000), true)
+            .expect("draft-dependent wave must settle independently on binding P=256");
+        assert_eq!(settled_masked.packed_token_capacity, 256);
+        assert!(settled_masked.binds_packed_grammar_mask);
+        assert!(audit_masked);
+
+        // 4. When verify_budget=64 leaves zero binding rungs, fallback still returns `(P=64, false)`
+        //    matching `choose_hetero_verify_entry_causal_for_grammar`.
+        let (fallback, audit_fb) = ctrl
+            .predict_hetero_prestage_for_grammar(&ladder, 32, 256, 64, Some(5_000_000), true)
+            .expect("budget-only fallback must still return P=64");
+        assert_eq!(fallback.packed_token_capacity, 64);
+        assert!(!fallback.binds_packed_grammar_mask);
+        assert!(!audit_fb);
+    }
+
+    #[test]
+    fn packed_grammar_shapes_for_family_isolates_narrow_and_wide_bindings() {
+        let mut catalog = SplitCatalog {
+            ladders: vec![
+                SplitLadder {
+                    is_narrow: false,
+                    batch_capacity: 4,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    proposal_graph: 1,
+                    verifiers: vec![SplitVerifyEntry {
+                        graph_index: 2,
+                        packed_token_capacity: 16,
+                        binds_packed_grammar_mask: false,
+                    }],
+                },
+                SplitLadder {
+                    is_narrow: true,
+                    batch_capacity: 4,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    proposal_graph: 3,
+                    verifiers: vec![SplitVerifyEntry {
+                        graph_index: 4,
+                        packed_token_capacity: 16,
+                        binds_packed_grammar_mask: true,
+                    }],
+                },
+            ],
+            packed_grammar: Some(PackedGrammarLayout {
+                batch_capacity: 4,
+                width: 8,
+                draft_depth: 7,
+                mask_words: 16,
+            }),
+        };
+        assert!(catalog.packed_grammar_shapes_for_family(false).is_empty());
+        assert_eq!(
+            catalog.packed_grammar_shapes_for_family(true),
+            vec![(4, 7, 8, 16, 8)]
+        );
+        assert_eq!(catalog.max_packed_grammar_width_for_family(false), 0);
+        assert_eq!(catalog.max_packed_grammar_width_for_family(true), 8);
+
+        // Enabling a Wide binding on the same `(4, 7, 8, 16)` tuple registers both independently.
+        catalog.ladders[0].verifiers[0].binds_packed_grammar_mask = true;
+        assert_eq!(
+            catalog.packed_grammar_shapes_for_family(false),
+            vec![(4, 7, 8, 16, 8)]
+        );
+        assert_eq!(
+            catalog.packed_grammar_shapes_for_family(true),
+            vec![(4, 7, 8, 16, 8)]
+        );
     }
 
     #[test]
@@ -7898,9 +8247,11 @@ mod tests {
             };
             let drafts: Vec<Vec<i32>> = (0..batch).map(|_| sample_draft[..d].to_vec()).collect();
             let mut scratch_pool = PackedGrammarScratch::default();
-            let mut scoped_words = vec![0i32; batch * w * layout.mask_words];
+            let mut scratch_scoped = PackedGrammarScratch::default();
 
-            // Warmup + exact parity check against legacy `std::thread::scope` fan-out.
+            // Warmup + exact parity check against like-for-like `std::thread::scope` dispatch
+            // inside the identical `PackedGrammarScratch` pipeline (same slot map, `job_meta`,
+            // `jobs`, `spans`, and `borrow_rows`).
             scratch_pool
                 .build_active(
                     layout,
@@ -7916,53 +8267,24 @@ mod tests {
                 .map(|r| r.mask.to_vec())
                 .collect();
 
-            let workers = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1)
-                .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
-                .min(batch / 2)
-                .max(1);
-            let run_scoped = |grammars: &mut [crate::grammar::RequestGrammar],
-                              words: &mut [i32]|
-             -> Vec<usize> {
-                let row_words = w * layout.mask_words;
-                let mut valid_counts = vec![0usize; batch];
-                let chunk = batch.div_ceil(workers);
-                std::thread::scope(|scope| {
-                    for ((g_slice, w_slice), (v_slice, (a_slice, d_slice))) in grammars
-                        .chunks_mut(chunk)
-                        .zip(words.chunks_mut(chunk * row_words))
-                        .zip(
-                            valid_counts.chunks_mut(chunk).zip(
-                                admissions.chunks(chunk).zip(drafts.chunks(chunk)),
-                            ),
-                        )
-                    {
-                        scope.spawn(move || {
-                            for i in 0..g_slice.len() {
-                                let out = &mut w_slice[i * row_words..(i + 1) * row_words];
-                                v_slice[i] = fill_packed_grammar_active_for_lane(
-                                    layout,
-                                    Some(&mut g_slice[i]),
-                                    a_slice[i].as_ref().and_then(|a| a.grammar.mask()),
-                                    &d_slice[i],
-                                    w,
-                                    out,
-                                )
-                                .unwrap();
-                            }
-                        });
-                    }
-                });
-                valid_counts
-            };
-
-            let scoped_counts = run_scoped(&mut grammars, &mut scoped_words);
-            for (row, &cnt) in scoped_counts.iter().enumerate() {
-                let base = row * w * layout.mask_words;
+            scratch_scoped
+                .build_active_with_scoped_threads(
+                    layout,
+                    &step,
+                    &drafts,
+                    &admissions,
+                    grammars.iter_mut().enumerate().map(|(s, g)| (s, Some(g))),
+                )
+                .unwrap();
+            let scoped_rows = scratch_scoped.borrow_rows();
+            assert_eq!(pool_snapshot.len(), scoped_rows.len());
+            for (row, (pool_row, scoped_row)) in
+                pool_snapshot.iter().zip(&scoped_rows).enumerate()
+            {
+                assert_eq!(scoped_row.row, row);
                 assert_eq!(
-                    pool_snapshot[row].as_slice(),
-                    &scoped_words[base..base + cnt * layout.mask_words],
+                    pool_row.as_slice(),
+                    scoped_row.mask,
                     "pool vs scoped mismatch at [{label}] row={row}"
                 );
             }
@@ -7975,14 +8297,24 @@ mod tests {
                 200usize
             };
 
-            // Interleaved A/B/B/A timing so host scheduling / cgroup bursts affect both arms
-            // symmetrically across every concurrency rung.
+            // Strictly like-for-like interleaved A/B/B/A timing: both arms run identical
+            // `PackedGrammarScratch` bookkeeping and `borrow_rows`, varying only the worker
+            // dispatch backend (`std::thread::scope` vs `rayon::ThreadPool`).
             let half = (iters / 2).max(1);
             let mut scoped_ns = 0u128;
             let mut pool_ns = 0u128;
             for _ in 0..half {
                 let ts = std::time::Instant::now();
-                std::hint::black_box(run_scoped(&mut grammars, &mut scoped_words));
+                scratch_scoped
+                    .build_active_with_scoped_threads(
+                        layout,
+                        &step,
+                        &drafts,
+                        &admissions,
+                        grammars.iter_mut().enumerate().map(|(s, g)| (s, Some(g))),
+                    )
+                    .unwrap();
+                std::hint::black_box(scratch_scoped.borrow_rows().len());
                 scoped_ns += ts.elapsed().as_nanos();
 
                 let tp = std::time::Instant::now();
@@ -8012,7 +8344,16 @@ mod tests {
                 pool_ns += tp2.elapsed().as_nanos();
 
                 let ts2 = std::time::Instant::now();
-                std::hint::black_box(run_scoped(&mut grammars, &mut scoped_words));
+                scratch_scoped
+                    .build_active_with_scoped_threads(
+                        layout,
+                        &step,
+                        &drafts,
+                        &admissions,
+                        grammars.iter_mut().enumerate().map(|(s, g)| (s, Some(g))),
+                    )
+                    .unwrap();
+                std::hint::black_box(scratch_scoped.borrow_rows().len());
                 scoped_ns += ts2.elapsed().as_nanos();
             }
             let total_iters = (half * 2) as f64;
@@ -8020,7 +8361,7 @@ mod tests {
             let pool_us = pool_ns as f64 / (total_iters * 1_000.0);
 
             eprintln!(
-                "Flare PackedGrammar A/B [{label}]: std::thread::scope={scoped_us:.2} us -> rayon::ThreadPool={pool_us:.2} us ({:.2}x, delta={:+.2} us/wave)",
+                "Flare PackedGrammar A/B (like-for-like) [{label}]: std::thread::scope={scoped_us:.2} us -> rayon::ThreadPool={pool_us:.2} us ({:.2}x, delta={:+.2} us/wave)",
                 scoped_us / pool_us.max(0.001),
                 pool_us - scoped_us,
             );
