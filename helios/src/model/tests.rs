@@ -4640,6 +4640,102 @@ fn packed_prefill_and_batch_init_coalesce_contiguous_uploads_and_elide_steady_st
 }
 
 #[test]
+fn upload_batch_splits_under_reporting_iterators_past_coalesce_cap() {
+    use super::inputs::UploadBatch;
+    struct UnderReporting<I>(I);
+    impl<I: Iterator> Iterator for UnderReporting<I> {
+        type Item = I::Item;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.0.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            // Deliberately under-report the upper bound to exercise post-write enforcement.
+            (0, Some(1))
+        }
+    }
+
+    const CAP: usize = 256 * 1024;
+    const PREFIX: usize = 200 * 1024;
+    const SUFFIX: usize = 100 * 1024;
+
+    // 1. `put()` with an under-reporting byte iterator crossing the 256 KiB coalesce cap.
+    let mut batch = UploadBatch::default();
+    batch.put_fill("buf", 0, 0xaa, PREFIX);
+    batch.put("buf", PREFIX, UnderReporting(std::iter::repeat_n(0xbbu8, SUFFIX)));
+    let uploads = batch.uploads();
+    assert_eq!(uploads.len(), 2, "must split coalesced upload past 256 KiB cap");
+    assert_eq!(uploads[0].offset, 0);
+    assert_eq!(uploads[0].bytes.len(), PREFIX);
+    assert!(uploads[0].bytes.iter().all(|&b| b == 0xaa));
+    assert_eq!(uploads[1].offset, PREFIX);
+    assert_eq!(uploads[1].bytes.len(), SUFFIX);
+    assert!(uploads[1].bytes.iter().all(|&b| b == 0xbb));
+    assert!(uploads[0].bytes.len() <= CAP && uploads[1].bytes.len() <= CAP);
+
+    // 2. `i32()` with an under-reporting iterator crossing the 256 KiB cap.
+    batch.clear();
+    batch.put_fill("i32_buf", 0, 0x11, PREFIX);
+    let count_i32 = SUFFIX / size_of::<i32>();
+    batch.i32(
+        "i32_buf",
+        PREFIX,
+        UnderReporting((0..count_i32 as i32).map(|v| v + 7)),
+    );
+    let uploads = batch.uploads();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0].offset, 0);
+    assert_eq!(uploads[0].bytes.len(), PREFIX);
+    assert_eq!(uploads[1].offset, PREFIX);
+    assert_eq!(uploads[1].bytes.len(), SUFFIX);
+    assert_eq!(
+        i32::from_le_bytes(uploads[1].bytes[0..4].try_into().unwrap()),
+        7
+    );
+    assert_eq!(
+        i32::from_le_bytes(uploads[1].bytes[SUFFIX - 4..SUFFIX].try_into().unwrap()),
+        count_i32 as i32 + 6
+    );
+
+    // 3. `i64()` with an under-reporting iterator crossing the 256 KiB cap.
+    batch.clear();
+    batch.put_fill("i64_buf", 0, 0x22, PREFIX);
+    let count_i64 = SUFFIX / size_of::<i64>();
+    batch.i64(
+        "i64_buf",
+        PREFIX,
+        UnderReporting((0..count_i64 as i64).map(|v| v * 3 + 1)),
+    );
+    let uploads = batch.uploads();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0].offset, 0);
+    assert_eq!(uploads[0].bytes.len(), PREFIX);
+    assert_eq!(uploads[1].offset, PREFIX);
+    assert_eq!(uploads[1].bytes.len(), SUFFIX);
+    assert_eq!(
+        i64::from_le_bytes(uploads[1].bytes[0..8].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        i64::from_le_bytes(uploads[1].bytes[SUFFIX - 8..SUFFIX].try_into().unwrap()),
+        (count_i64 as i64 - 1) * 3 + 1
+    );
+
+    // 4. A single write > 256 KiB (starting on a fresh or zero-length prior slot) stays intact
+    //    without leaving an empty 0-byte upload behind.
+    batch.clear();
+    batch.put_bytes("single", 0, &[]);
+    batch.put(
+        "single",
+        0,
+        UnderReporting(std::iter::repeat_n(0xccu8, CAP + 1024)),
+    );
+    let uploads = batch.uploads();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].offset, 0);
+    assert_eq!(uploads[0].bytes.len(), CAP + 1024);
+}
+
+#[test]
 #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
 fn bench_c512_c1024_c2048_decode_packed_prefill_and_init_packing() {
     use crate::scheduler::{ScheduledLane, ScheduledStep};
