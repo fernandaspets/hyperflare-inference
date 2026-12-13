@@ -66,14 +66,17 @@ pub enum PassError {
     Io(String),
 }
 
-fn compute(job: &PassJob, window: &[u8]) -> Result<PassOut, PassError> {
-    let pages = job.pages as usize;
-    let threads = if pages < 2 {
+fn pass_threads(pages: usize, window_len: usize, max_threads: usize) -> usize {
+    if pages < 2 {
         1
     } else {
-        (window.len() / PARALLEL_BYTES_PER_THREAD)
-            .clamp(1, max_pass_threads().min(pages))
-    };
+        (window_len / PARALLEL_BYTES_PER_THREAD).clamp(1, max_threads.min(pages))
+    }
+}
+
+fn compute(job: &PassJob, window: &[u8]) -> Result<PassOut, PassError> {
+    let pages = job.pages as usize;
+    let threads = pass_threads(pages, window.len(), max_pass_threads());
     compute_with_threads(job, window, threads)
 }
 
@@ -138,9 +141,7 @@ fn compute_with_threads(
         let mut whole_pages = vec![0u64; pages];
         let mut slice_pages = vec![0u64; pages * world];
         let hash_page_range = |start_page: usize, whole_out: &mut [u64], slice_out: &mut [u64]| {
-            if world == 0 {
-                return;
-            }
+            // `SliceLayout::new` rejects empty rank lists, so `world >= 1`.
             for (i, (whole_slot, rank_slots)) in whole_out
                 .iter_mut()
                 .zip(slice_out.chunks_exact_mut(world))
@@ -278,9 +279,13 @@ mod tests {
 
     impl Fixture {
         fn new(world: usize, pages: u32, row: bool) -> Self {
+            Self::new_with_staging(world, pages, row, 8 << 20)
+        }
+
+        fn new_with_staging(world: usize, pages: u32, row: bool, staging_bytes: usize) -> Self {
             let regions = Arc::new(LocalRegions::new(
                 Arena::new(1 << 20).unwrap(),
-                Arena::new(8 << 20).unwrap(),
+                Arena::new(staging_bytes).unwrap(),
             ));
             let layout = layout(world);
             let length = layout.window_bytes(pages, row) as usize;
@@ -441,16 +446,43 @@ mod tests {
     }
 
     #[test]
+    fn pass_threads_respects_parallel_byte_threshold_and_bounds() {
+        assert_eq!(pass_threads(0, 16 << 20, 8), 1);
+        assert_eq!(pass_threads(1, 16 << 20, 8), 1);
+        assert_eq!(pass_threads(64, (2 * PARALLEL_BYTES_PER_THREAD) - 1, 8), 1);
+        assert_eq!(pass_threads(64, 2 * PARALLEL_BYTES_PER_THREAD, 8), 2);
+        assert_eq!(pass_threads(64, 4 * PARALLEL_BYTES_PER_THREAD, 8), 4);
+        assert_eq!(pass_threads(3, 16 * PARALLEL_BYTES_PER_THREAD, 8), 3);
+        assert_eq!(pass_threads(64, 16 * PARALLEL_BYTES_PER_THREAD, 4), 4);
+        assert_eq!(pass_threads(64, 16 * PARALLEL_BYTES_PER_THREAD, 1), 1);
+    }
+
+    #[test]
     fn the_parallel_result_equals_the_serial_one() {
-        // Large enough to be split across threads.
-        let f = Fixture::new(2, 64, true);
-        let job = f.job();
-        let out = run(job).unwrap();
+        // Large enough (>= 2 * PARALLEL_BYTES_PER_THREAD = 8 MiB) for `compute()`
+        // to split across worker threads when the host exposes >= 2 CPUs.
+        let pages = 342;
+        let f = Fixture::new_with_staging(2, pages, true, 9 << 20);
         let window = f.window();
-        assert_eq!(out.whole, f.layout.whole_sums(&window, 64, true).unwrap());
+        assert!(
+            window.len() >= 2 * PARALLEL_BYTES_PER_THREAD,
+            "fixture window ({} B) must meet parallel threshold ({} B)",
+            window.len(),
+            2 * PARALLEL_BYTES_PER_THREAD,
+        );
+        assert!(pass_threads(pages as usize, window.len(), 4) >= 2);
+        if max_pass_threads() >= 2 {
+            assert!(pass_threads(pages as usize, window.len(), max_pass_threads()) >= 2);
+        }
+        let job = f.job();
+        let serial = compute_with_threads(&job, &window, 1).unwrap();
+        let out = run(job).unwrap();
+        assert_eq!(out.whole, serial.whole);
+        assert_eq!(out.slices, serial.slices);
+        assert_eq!(out.whole, f.layout.whole_sums(&window, pages, true).unwrap());
         let slices = out.slices;
         for (rank, got) in slices.iter().enumerate() {
-            assert_eq!(*got, f.layout.slice_sums(rank, &window, 64, true).unwrap());
+            assert_eq!(*got, f.layout.slice_sums(rank, &window, pages, true).unwrap());
         }
     }
 
