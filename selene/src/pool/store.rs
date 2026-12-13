@@ -137,6 +137,173 @@ struct Planned {
     local: Option<HostHit>,
     candidate: PoolCandidate,
 }
+
+#[derive(Clone, Debug, Eq)]
+struct SkipKey {
+    source: SourceRef,
+    tier: Tier,
+}
+
+trait SkipKeyRef {
+    fn key_parts(&self) -> (&[u8], u64, Tier);
+}
+
+impl SkipKeyRef for SkipKey {
+    fn key_parts(&self) -> (&[u8], u64, Tier) {
+        let SourceRef {
+            instance,
+            session_incarnation,
+        } = &self.source;
+        (instance.as_slice(), *session_incarnation, self.tier)
+    }
+}
+
+impl SkipKeyRef for (&[u8], u64, Tier) {
+    fn key_parts(&self) -> (&[u8], u64, Tier) {
+        *self
+    }
+}
+
+impl PartialEq for SkipKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl std::hash::Hash for SkipKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn SkipKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn SkipKeyRef + '_ {}
+
+impl std::hash::Hash for dyn SkipKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn SkipKeyRef + 'a> for SkipKey {
+    fn borrow(&self) -> &(dyn SkipKeyRef + 'a) {
+        self
+    }
+}
+
+/// Temporarily excluded `(SourceRef, Tier)` entries supporting zero-allocation
+/// borrowed lookup from `&SourceRef` without cloning `SourceRef::instance`.
+#[derive(Default)]
+struct SkipMap(HashMap<SkipKey, Instant>);
+
+impl SkipMap {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn insert(&mut self, (source, tier): (SourceRef, Tier), until: Instant) -> Option<Instant> {
+        self.0.insert(SkipKey { source, tier }, until)
+    }
+
+    fn get_borrowed(&self, source: &SourceRef, tier: Tier) -> Option<&Instant> {
+        let SourceRef {
+            instance,
+            session_incarnation,
+        } = source;
+        let lookup: (&[u8], u64, Tier) = (instance.as_slice(), *session_incarnation, tier);
+        self.0.get(&lookup as &dyn SkipKeyRef)
+    }
+
+    fn retain<F: FnMut(&SkipKey, &mut Instant) -> bool>(&mut self, f: F) {
+        self.0.retain(f);
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, (source, tier): &(SourceRef, Tier)) -> bool {
+        self.get_borrowed(source, *tier).is_some()
+    }
+}
+
+enum PlanBucket {
+    /// Common case: a single remembered `(resident_tokens, Planned)` for a `PrefixKey`,
+    /// stored inline without a per-key heap `Vec`.
+    One(u64, Planned),
+    /// Multiple distinct `resident_tokens` remembered for the same endpoint `PrefixKey`.
+    Many(Vec<(u64, Planned)>),
+}
+
+impl PlanBucket {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_, _) => 1,
+            Self::Many(entries) => entries.len(),
+        }
+    }
+
+    fn contains(&self, resident: u64) -> bool {
+        match self {
+            Self::One(r, _) => *r == resident,
+            Self::Many(entries) => entries.iter().any(|(r, _)| *r == resident),
+        }
+    }
+
+    /// Insert or replace the plan for `resident`, returning `true` if a new entry was added.
+    fn upsert(&mut self, resident: u64, planned: Planned) -> bool {
+        match self {
+            Self::One(r, existing) if *r == resident => {
+                *existing = planned;
+                false
+            }
+            Self::One(_, _) => {
+                let prev = std::mem::replace(self, Self::Many(Vec::new()));
+                let Self::One(prev_r, prev_planned) = prev else {
+                    unreachable!("matched PlanBucket::One");
+                };
+                *self = Self::Many(vec![(prev_r, prev_planned), (resident, planned)]);
+                true
+            }
+            Self::Many(entries) => {
+                if let Some((_, existing)) = entries.iter_mut().find(|(r, _)| *r == resident) {
+                    *existing = planned;
+                    false
+                } else {
+                    entries.push((resident, planned));
+                    true
+                }
+            }
+        }
+    }
+
+    /// Extract the entry matching `resident` when known to be present, returning `(planned, removed_count)`.
+    fn take_matching(self, resident: u64) -> (Planned, usize) {
+        match self {
+            Self::One(r, planned) => {
+                debug_assert_eq!(r, resident);
+                (planned, 1)
+            }
+            Self::Many(mut entries) => {
+                let removed = entries.len();
+                let idx = entries
+                    .iter()
+                    .position(|(r, _)| *r == resident)
+                    .expect("checked present");
+                (entries.swap_remove(idx).1, removed)
+            }
+        }
+    }
+}
+
 struct Restore {
     tier: Tier,
     ticket: InboundTicket,
@@ -154,11 +321,20 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     page_tokens: u64,
     page_record_bytes: u64,
     row_record_bytes: u64,
-    plans: HashMap<(PrefixKey, u64), Planned>,
+    /// Plans remembered between `lookup_for` and `fetch`, grouped by endpoint `PrefixKey`
+    /// so `fetch` removes all resident-token variants for `hit.key` in O(1) without scanning
+    /// the entire table.
+    plans: HashMap<PrefixKey, PlanBucket>,
+    plan_count: usize,
+    /// Reusable scratch buffer for `plan::plan` inputs in `lookup_for`; cleared immediately
+    /// after planning so no candidate vectors are retained across calls.
+    candidate_scratch: Vec<plan::Candidate>,
     restores: HashMap<PrefixKey, Restore>,
+    /// Reverse index `pool_fetch_id -> PrefixKey` so `pool_finished` resolves in O(1).
+    restore_by_id: HashMap<u64, PrefixKey>,
     rates: Ranking,
     active_rates: Ranking,
-    skip: HashMap<(SourceRef, Tier), Instant>,
+    skip: SkipMap,
     inner_events: Vec<StoreEvent>,
     pool_events: Vec<PoolEvent>,
     /// How the puts started through this store ended, until collected.
@@ -239,10 +415,13 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             page_record_bytes: layout.page_record_bytes,
             row_record_bytes: layout.row_record_bytes,
             plans: HashMap::new(),
+            plan_count: 0,
+            candidate_scratch: Vec::new(),
             restores: HashMap::new(),
+            restore_by_id: HashMap::new(),
             rates,
             active_rates,
-            skip: HashMap::new(),
+            skip: SkipMap::default(),
             inner_events: Vec::new(),
             pool_events: Vec::new(),
             puts: Vec::new(),
@@ -328,7 +507,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
 
     fn usable(&self, now: Instant, candidate: &PoolCandidate) -> bool {
         self.skip
-            .get(&(candidate.source.clone(), candidate.tier))
+            .get_borrowed(&candidate.source, candidate.tier)
             .is_none_or(|until| now >= *until)
     }
 
@@ -453,15 +632,12 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         excluded_wait: Duration,
         events: &mut Vec<StoreEvent>,
     ) {
-        let Some(key) = self
-            .restores
-            .iter()
-            .find(|(_, r)| r.id == Some(id))
-            .map(|(key, _)| *key)
-        else {
+        let Some(key) = self.restore_by_id.remove(&id) else {
             return;
         };
-        let mut restore = self.restores.remove(&key).expect("found");
+        let Some(mut restore) = self.restores.remove(&key) else {
+            return;
+        };
         match result {
             Ok(bytes) => {
                 if !restore.ticket.pages.is_empty() {
@@ -529,16 +705,22 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         let LookupState::Ready(answer) = ticket.state() else {
             return local;
         };
-        let now = Instant::now();
-        let pool: Vec<_> = answer
-            .candidates
-            .iter()
-            .filter(|c| self.usable(now, c))
-            .cloned()
-            .collect();
-        let mut candidates: Vec<_> = pool.iter().map(|c| c.plan.clone()).collect();
-        candidates.extend(local.as_ref().and_then(|hit| self.local_candidate(hit)));
-        let Some(plan) = plan::plan(
+        let now = (!self.skip.is_empty()).then(Instant::now);
+        let mut candidates = std::mem::take(&mut self.candidate_scratch);
+        candidates.clear();
+        let needed = answer.candidates.len() + usize::from(local.is_some());
+        if candidates.capacity() < needed {
+            candidates.reserve(needed - candidates.len());
+        }
+        for c in &answer.candidates {
+            if now.is_none_or(|t| self.usable(t, c)) {
+                candidates.push(c.plan.clone());
+            }
+        }
+        if let Some(local_cand) = local.as_ref().and_then(|hit| self.local_candidate(hit)) {
+            candidates.push(local_cand);
+        }
+        let plan = plan::plan(
             &Request {
                 history,
                 identity: &self.identity,
@@ -547,16 +729,26 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 before,
             },
             &candidates,
-        ) else {
+        );
+        candidates.clear();
+        self.candidate_scratch = candidates;
+        let Some(plan) = plan else {
             return None;
         };
         if plan.part.source == LOCAL {
             return local;
         }
         plan.validate(history, self.page_tokens).ok()?;
-        let candidate = pool
-            .into_iter()
-            .find(|c| c.plan.source == plan.part.source && c.plan.key == plan.endpoint())?;
+        let endpoint = plan.endpoint();
+        let candidate = answer
+            .candidates
+            .iter()
+            .find(|c| {
+                c.plan.source == plan.part.source
+                    && c.plan.key == endpoint
+                    && now.is_none_or(|t| self.usable(t, c))
+            })?
+            .clone();
         let bytes = plan.pages() as u64 * self.page_record_bytes + self.row_record_bytes;
         let estimated_seconds = self.rates.part_seconds(plan.part.level, bytes);
         if self.rates.is_degraded(plan.part.level)
@@ -584,17 +776,26 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 pages: plan.pages(),
             },
         };
-        if self.plans.len() >= PLANS {
+        if self.plan_count >= PLANS {
             self.plans.clear();
+            self.plan_count = 0;
         }
-        self.plans.insert(
-            (hit.key, resident),
-            Planned {
-                plan,
-                local,
-                candidate,
-            },
-        );
+        let planned = Planned {
+            plan,
+            local,
+            candidate,
+        };
+        match self.plans.entry(hit.key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(PlanBucket::One(resident, planned));
+                self.plan_count += 1;
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if slot.get_mut().upsert(resident, planned) {
+                    self.plan_count += 1;
+                }
+            }
+        }
         Some(hit)
     }
 
@@ -604,16 +805,27 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if self.restores.contains_key(&hit.key) {
-            return Err(Error::new("a restore for this prefix key is already in flight"));
+            return Err(Error::new(
+                "a restore for this prefix key is already in flight",
+            ));
         }
-        let Some(planned) = hit
-            .pooled
-            .then(|| self.plans.remove(&(hit.key, hit.resident_tokens)))
-            .flatten()
-        else {
+        let planned = if hit.pooled {
+            match self.plans.entry(hit.key) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if entry.get().contains(hit.resident_tokens) =>
+                {
+                    let (planned, removed) = entry.remove().take_matching(hit.resident_tokens);
+                    self.plan_count -= removed;
+                    Some(planned)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(planned) = planned else {
             return self.fetch_local(hit, ticket);
         };
-        self.plans.retain(|(key, _), _| *key != hit.key);
         if ticket.key != hit.key || ticket.pages.len() != planned.plan.pages() {
             return Err(Error::new("the ticket does not match the planned restore"));
         }
@@ -635,6 +847,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             self.rates.started(level);
             self.active_rates.started(level);
         }
+        self.restore_by_id.insert(id, hit.key);
         self.restores.insert(
             hit.key,
             Restore {
@@ -651,8 +864,10 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
-        let now = Instant::now();
-        self.skip.retain(|_, until| *until > now);
+        if !self.skip.is_empty() {
+            let now = Instant::now();
+            self.skip.retain(|_, until| *until > now);
+        }
         self.sync_pool_spill_policy();
         let mut inner_events = std::mem::take(&mut self.inner_events);
         let inner = self.inner.poll(&mut inner_events);
@@ -699,7 +914,9 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                     excluded_wait,
                 } => self.pool_finished(id, result, excluded_wait, events),
                 PoolEvent::Put { id, outcome } => {
-                    if !self.cascade.ended(&mut self.inner, id, &outcome) || self.collect_cascade_puts {
+                    if !self.cascade.ended(&mut self.inner, id, &outcome)
+                        || self.collect_cascade_puts
+                    {
                         self.puts.push((id, outcome));
                     }
                 }
@@ -737,7 +954,12 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
     }
 
     fn can_fetch(&self, hit: &HostHit) -> bool {
-        if hit.pooled && self.plans.contains_key(&(hit.key, hit.resident_tokens)) {
+        if hit.pooled
+            && self
+                .plans
+                .get(&hit.key)
+                .is_some_and(|bucket| bucket.contains(hit.resident_tokens))
+        {
             true
         } else {
             self.inner.can_fetch(hit)
@@ -833,3 +1055,705 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use crate::{
+        Layout, PageId, Retirement, Retiring, StateSlotId,
+        pool::Answer,
+        testing::{TestHistory, geometry},
+    };
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct BenchLocal;
+
+    impl HostStore for BenchLocal {
+        fn lookup(&mut self, _: &dyn History, _: u64, _: u64) -> Option<HostHit> {
+            None
+        }
+        fn store(&mut self, _: &PublishedCheckpoint) -> Result<StoreOutcome> {
+            Ok(StoreOutcome::Queued)
+        }
+        fn can_fetch(&self, _: &HostHit) -> bool {
+            true
+        }
+        fn fetch(&mut self, _: HostHit, _: InboundTicket) -> Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _: &mut Vec<StoreEvent>) -> Result<()> {
+            Ok(())
+        }
+        fn stats(&self) -> StoreStats {
+            StoreStats::default()
+        }
+        fn evicted(&mut self, _: PrefixKey, _: Option<&PublishedCheckpoint>) {}
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::store::TierStore for BenchLocal {
+        fn begin_pool_drain(&mut self) -> Option<(usize, u64)> {
+            None
+        }
+        fn pending_pool_drain(&self) -> usize {
+            0
+        }
+        fn announce_to(&mut self, _: Announcer) {}
+        fn pin_export(
+            &mut self,
+            _: Tier,
+            _: PrefixKey,
+            _: u64,
+            _: bool,
+        ) -> std::result::Result<Box<dyn HostPin>, ExportRefusal> {
+            Err(ExportRefusal::Busy)
+        }
+        fn set_spill(&mut self, _: bool) {}
+        fn retirement_predecessor(&self, _: PrefixKey, _: bool) -> Option<Retiring> {
+            None
+        }
+        fn take_retiring(&mut self) -> Vec<Retiring> {
+            Vec::new()
+        }
+        fn retired(&mut self, _: PrefixKey, _: Tier, _: Retirement, _: &[Retiring]) {}
+    }
+
+    struct BenchPool {
+        announcer: Announcer,
+        next_id: u64,
+        pending_events: Vec<PoolEvent>,
+    }
+
+    impl BenchPool {
+        fn new() -> Self {
+            let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
+            Self {
+                announcer,
+                next_id: 1,
+                pending_events: Vec::new(),
+            }
+        }
+    }
+
+    impl PoolPort for BenchPool {
+        fn begin_lookup(&self, _: &dyn History, resident: u64) -> LookupTicket {
+            LookupTicket::watched_at(LookupState::Pending, resident, || {})
+        }
+        fn fetch(&mut self, _: PoolFetch) -> Result<u64> {
+            let id = self.next_id;
+            self.next_id += 1;
+            Ok(id)
+        }
+        fn poll(&mut self, events: &mut Vec<PoolEvent>) -> Result<()> {
+            events.append(&mut self.pending_events);
+            Ok(())
+        }
+        fn saved(&self, _: IndexEntry) {}
+        fn evicted(&self, _: PrefixKey, _: Tier, _: Option<IndexEntry>) {}
+        fn evictions_lost(&self) {}
+        fn put(&mut self, _: PutRequest) -> Result<u64> {
+            Ok(1)
+        }
+        fn cancel_put(&mut self, _: u64) {}
+        fn announcer(&self) -> Announcer {
+            self.announcer.clone()
+        }
+        fn host_pinned(&mut self, _: ExportId, _: Box<dyn HostPin>) {}
+        fn export_pinned(&mut self, _: ExportId, _: ExportChain) {}
+        fn export_refused(&mut self, _: ExportId, _: ExportRefusal) {}
+        fn ready(&self) -> bool {
+            true
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingLocal {
+        hit: Option<HostHit>,
+        fetches: Vec<(HostHit, InboundTicket)>,
+        events: Vec<StoreEvent>,
+    }
+
+    impl RecordingLocal {
+        fn new(hit: Option<HostHit>) -> Self {
+            Self {
+                hit,
+                fetches: Vec::new(),
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl HostStore for RecordingLocal {
+        fn lookup(&mut self, _: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
+            self.hit
+                .clone()
+                .filter(|h| h.resident_tokens == resident && h.consumed_tokens < before)
+        }
+        fn store(&mut self, _: &PublishedCheckpoint) -> Result<StoreOutcome> {
+            Ok(StoreOutcome::Queued)
+        }
+        fn can_fetch(&self, _: &HostHit) -> bool {
+            self.hit.is_some()
+        }
+        fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
+            self.fetches.push((hit, ticket));
+            Ok(())
+        }
+        fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+            events.append(&mut self.events);
+            Ok(())
+        }
+        fn stats(&self) -> StoreStats {
+            StoreStats::default()
+        }
+        fn evicted(&mut self, _: PrefixKey, _: Option<&PublishedCheckpoint>) {}
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::store::TierStore for RecordingLocal {
+        fn begin_pool_drain(&mut self) -> Option<(usize, u64)> {
+            None
+        }
+        fn pending_pool_drain(&self) -> usize {
+            0
+        }
+        fn announce_to(&mut self, _: Announcer) {}
+        fn pin_export(
+            &mut self,
+            _: Tier,
+            _: PrefixKey,
+            _: u64,
+            _: bool,
+        ) -> std::result::Result<Box<dyn HostPin>, ExportRefusal> {
+            Err(ExportRefusal::Busy)
+        }
+        fn set_spill(&mut self, _: bool) {}
+        fn retirement_predecessor(&self, _: PrefixKey, _: bool) -> Option<Retiring> {
+            None
+        }
+        fn take_retiring(&mut self) -> Vec<Retiring> {
+            Vec::new()
+        }
+        fn retired(&mut self, _: PrefixKey, _: Tier, _: Retirement, _: &[Retiring]) {}
+    }
+
+    #[test]
+    fn skip_key_borrowed_lookup_and_expiry_parity() {
+        use std::hash::{Hash, Hasher};
+
+        let src_a = SourceRef {
+            instance: b"inst-a".to_vec(),
+            session_incarnation: 10,
+        };
+        let src_b = SourceRef {
+            instance: b"inst-a".to_vec(),
+            session_incarnation: 11,
+        };
+        let owned = SkipKey {
+            source: src_a.clone(),
+            tier: Tier::Dram,
+        };
+        let borrowed: (&[u8], u64, Tier) = (&src_a.instance, src_a.session_incarnation, Tier::Dram);
+
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        owned.hash(&mut h1);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        (&borrowed as &dyn SkipKeyRef).hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+
+        let layout = Layout::new(&[geometry(16, &[("k", 4096)], 4096)]).unwrap();
+        let identity = Identity {
+            model: [7; 32],
+            layout: [1; 16],
+        };
+        let mut store = PooledStore::new(BenchLocal, BenchPool::new(), identity, &layout);
+        let now = Instant::now();
+        store
+            .skip
+            .insert((src_a.clone(), Tier::Dram), now + Duration::from_secs(10));
+        store
+            .skip
+            .insert((src_b.clone(), Tier::Nvme), now - Duration::from_millis(1));
+
+        let mk_cand = |source: SourceRef, tier: Tier| PoolCandidate {
+            plan: plan::Candidate {
+                level: Level::HostDram,
+                source: SourceId(1),
+                key: PrefixKey {
+                    digest: [1; 16],
+                    consumed_tokens: 16,
+                },
+                begin_tokens: 0,
+                skip_pages: 0,
+                nodes: Vec::new(),
+            },
+            source,
+            tier,
+        };
+
+        assert!(!store.usable(now, &mk_cand(src_a.clone(), Tier::Dram)));
+        assert!(store.usable(now, &mk_cand(src_a.clone(), Tier::Nvme)));
+        assert!(store.usable(now, &mk_cand(src_b.clone(), Tier::Dram)));
+        // Expired entry is immediately usable even before poll() prunes it.
+        assert!(store.usable(now, &mk_cand(src_b.clone(), Tier::Nvme)));
+
+        let mut events = Vec::new();
+        store.poll(&mut events).unwrap();
+        assert_eq!(store.skip.len(), 1);
+        assert!(store.skip.contains_key(&(src_a, Tier::Dram)));
+    }
+
+    #[test]
+    fn lookup_for_skips_suppressed_duplicate_source_key_candidate() {
+        const PT: u64 = 16;
+        let layout = Layout::new(&[geometry(PT, &[("k", 4096)], 4096)]).unwrap();
+        let identity = Identity {
+            model: [7; 32],
+            layout: [1; 16],
+        };
+        let mut h = TestHistory::new([7; 32]);
+        h.append(&(0..64u32).collect::<Vec<_>>(), &[]).unwrap();
+        let k1 = h.key_at(64).unwrap();
+        let nodes = vec![plan::ChainNode {
+            key: k1,
+            tail_pages: 4,
+        }];
+        let suppressed_source = SourceRef {
+            instance: b"busy-peer".to_vec(),
+            session_incarnation: 1,
+        };
+        let usable_source = SourceRef {
+            instance: b"healthy-peer".to_vec(),
+            session_incarnation: 2,
+        };
+        let plan_cand = plan::Candidate {
+            level: Level::HostDram,
+            source: SourceId(42),
+            key: k1,
+            begin_tokens: 0,
+            skip_pages: 0,
+            nodes,
+        };
+        let answer = Arc::new(Answer {
+            candidates: vec![
+                PoolCandidate {
+                    plan: plan_cand.clone(),
+                    source: suppressed_source.clone(),
+                    tier: Tier::Dram,
+                },
+                PoolCandidate {
+                    plan: plan_cand,
+                    source: usable_source.clone(),
+                    tier: Tier::Nvme,
+                },
+            ],
+        });
+
+        let mut store = PooledStore::new(BenchLocal, BenchPool::new(), identity, &layout);
+        store.skip.insert(
+            (suppressed_source, Tier::Dram),
+            Instant::now() + Duration::from_secs(30),
+        );
+        let ticket = LookupTicket::watched_at(LookupState::Ready(answer), 0, || {});
+        let hit = store.lookup_for(Some(&ticket), &h, 0, 128).expect("hit");
+        // Must select the second (usable) candidate, not the skipped first one.
+        assert_eq!(hit.tier, Tier::Nvme);
+        assert!(store.candidate_scratch.is_empty());
+    }
+
+    #[test]
+    fn plan_bucket_randomized_differential_parity_vs_flat_map() {
+        // Frozen pre-change flat-map oracle semantics from commit 29073c14:
+        // `plans: HashMap<(PrefixKey, u64), u64>` with `if plans.len() >= PLANS { plans.clear(); }`,
+        // insert `(key, resident) -> tag`, and on fetch:
+        // `let hit = plans.remove(&(key, resident)); if hit.is_some() { plans.retain(|(k, _), _| *k != key); }`.
+        const CAP: usize = 32;
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let mk_key = |k: u64| {
+            let mut digest = [0u8; 16];
+            digest[..8].copy_from_slice(&k.to_le_bytes());
+            PrefixKey {
+                digest,
+                consumed_tokens: (k + 1) * 16,
+            }
+        };
+        let mk_planned = |tag: u64, key: PrefixKey| Planned {
+            plan: Plan {
+                identity: Identity {
+                    model: [7; 32],
+                    layout: [1; 16],
+                },
+                resident: 0,
+                part: plan::Part {
+                    level: Level::HostDram,
+                    source: SourceId(tag),
+                    begin_tokens: 0,
+                    end: key,
+                    first_page: 0,
+                    dest_page: 0,
+                    pages: 1,
+                    row: true,
+                    chain: vec![key],
+                },
+            },
+            local: None,
+            candidate: PoolCandidate {
+                plan: plan::Candidate {
+                    level: Level::HostDram,
+                    source: SourceId(tag),
+                    key,
+                    begin_tokens: 0,
+                    skip_pages: 0,
+                    nodes: Vec::new(),
+                },
+                source: SourceRef {
+                    instance: Vec::new(),
+                    session_incarnation: tag,
+                },
+                tier: Tier::Dram,
+            },
+        };
+
+        let mut rng = SplitMix64(0x5eed_cafe_1234_5678);
+        let mut oracle: HashMap<(PrefixKey, u64), u64> = HashMap::new();
+        let mut buckets: HashMap<PrefixKey, PlanBucket> = HashMap::new();
+        let mut count = 0usize;
+
+        for step in 0..2500u64 {
+            let key = mk_key(rng.next() % 18);
+            let resident = (rng.next() % 4) * 16;
+            let op = rng.next() % 10;
+            if op < 5 {
+                // Insert / overwrite (mirrors lookup_for).
+                if oracle.len() >= CAP {
+                    oracle.clear();
+                }
+                oracle.insert((key, resident), step);
+
+                if count >= CAP {
+                    buckets.clear();
+                    count = 0;
+                }
+                let planned = mk_planned(step, key);
+                match buckets.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(PlanBucket::One(resident, planned));
+                        count += 1;
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if slot.get_mut().upsert(resident, planned) {
+                            count += 1;
+                        }
+                    }
+                }
+            } else if op < 8 {
+                // Fetch (mirrors PooledStore::fetch).
+                let oracle_hit = oracle.remove(&(key, resident));
+                if oracle_hit.is_some() {
+                    oracle.retain(|(k, _), _| *k != key);
+                }
+
+                let bucket_hit = match buckets.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if entry.get().contains(resident) =>
+                    {
+                        let (planned, removed) = entry.remove().take_matching(resident);
+                        count -= removed;
+                        Some(planned.plan.part.source.0)
+                    }
+                    _ => None,
+                };
+                assert_eq!(bucket_hit, oracle_hit, "fetch mismatch at step {step}");
+            } else {
+                // can_fetch query.
+                let expected = oracle.contains_key(&(key, resident));
+                let actual = buckets
+                    .get(&key)
+                    .is_some_and(|bucket| bucket.contains(resident));
+                assert_eq!(actual, expected, "can_fetch mismatch at step {step}");
+            }
+            assert_eq!(count, oracle.len(), "plan_count mismatch at step {step}");
+            let sum: usize = buckets.values().map(PlanBucket::len).sum();
+            assert_eq!(sum, count, "bucket sum invariant violated at step {step}");
+        }
+    }
+
+    #[test]
+    fn restore_by_id_index_out_of_order_unknown_and_local_fallback() {
+        const PT: u64 = 16;
+        let layout = Layout::new(&[geometry(PT, &[("k", 4096)], 4096)]).unwrap();
+        let identity = Identity {
+            model: [7; 32],
+            layout: [1; 16],
+        };
+
+        // Build 8 distinct histories/answers + 1 fallback history with a local hit.
+        let mut histories = Vec::new();
+        let mut answers = Vec::new();
+        for i in 0..8usize {
+            let mut h = TestHistory::new([7; 32]);
+            let base = (i as u32) * 256;
+            h.append(&(0..64u32).map(|t| base + t).collect::<Vec<_>>(), &[])
+                .unwrap();
+            let k = h.key_at(64).unwrap();
+            let ans = Arc::new(Answer {
+                candidates: vec![PoolCandidate {
+                    plan: plan::Candidate {
+                        level: Level::HostDram,
+                        source: SourceId(1),
+                        key: k,
+                        begin_tokens: 0,
+                        skip_pages: 0,
+                        nodes: vec![plan::ChainNode {
+                            key: k,
+                            tail_pages: 4,
+                        }],
+                    },
+                    source: SourceRef {
+                        instance: b"peer-1".to_vec(),
+                        session_incarnation: 1,
+                    },
+                    tier: Tier::Dram,
+                }],
+            });
+            histories.push((h, k));
+            answers.push(ans);
+        }
+
+        // Local hit for index 0 so index 0 can fall back locally when its pool fetch fails.
+        let fallback_key = histories[0].1;
+        let local_hit = HostHit {
+            key: fallback_key,
+            consumed_tokens: 64,
+            resident_tokens: 0,
+            pages: 4,
+            bytes: 4 * layout.page_record_bytes + layout.row_record_bytes,
+            tier: Tier::Nvme,
+            pooled: false,
+            estimated_seconds: 10.0,
+            chain: Match {
+                key: fallback_key,
+                consumed_tokens: 64,
+                resident_tokens: 0,
+                nodes: vec![fallback_key],
+                skip_pages: 0,
+                pages: 4,
+            },
+        };
+        let mut store = PooledStore::new(
+            RecordingLocal::new(Some(local_hit)),
+            BenchPool::new(),
+            identity,
+            &layout,
+        );
+
+        let mut fetch_ids = Vec::new();
+        for i in 0..8usize {
+            let ticket =
+                LookupTicket::watched_at(LookupState::Ready(Arc::clone(&answers[i])), 0, || {});
+            let hit = store
+                .lookup_for(Some(&ticket), &histories[i].0, 0, 128)
+                .expect("pool hit");
+            assert!(hit.pooled);
+            let id = store.pool.next_id;
+            let inbound = InboundTicket {
+                key: hit.key,
+                pages: (0..hit.pages).map(|p| PageId(p as u32)).collect(),
+                slot: StateSlotId(i as u32),
+            };
+            store.fetch(hit, inbound).unwrap();
+            fetch_ids.push(id);
+        }
+        assert_eq!(store.restores.len(), 8);
+        assert_eq!(store.restore_by_id.len(), 8);
+        assert_eq!(store.inbound_in_flight(), 8);
+
+        // Stray unknown ID is ignored safely.
+        store.pool.pending_events.push(PoolEvent::Fetched {
+            id: 999_999,
+            result: Ok(1234),
+            excluded_wait: Duration::ZERO,
+        });
+        // Index 0 fails in pool with no_headroom -> falls back to local fetch.
+        store.pool.pending_events.push(PoolEvent::Fetched {
+            id: fetch_ids[0],
+            result: Err(super::super::shared::FetchFailure {
+                error: Error::new("no headroom"),
+                source: Some((
+                    SourceRef {
+                        instance: b"peer-1".to_vec(),
+                        session_incarnation: 1,
+                    },
+                    Tier::Dram,
+                )),
+                no_headroom: true,
+            }),
+            excluded_wait: Duration::ZERO,
+        });
+        // Complete remaining 7 out of order.
+        for &idx in &[7, 2, 5, 1, 6, 3, 4] {
+            store.pool.pending_events.push(PoolEvent::Fetched {
+                id: fetch_ids[idx],
+                result: Ok(16384),
+                excluded_wait: Duration::ZERO,
+            });
+        }
+        let mut events = Vec::new();
+        store.poll(&mut events).unwrap();
+        assert_eq!(events.len(), 7);
+        assert_eq!(store.inner.fetches.len(), 1);
+        assert_eq!(store.inner.fetches[0].0.key, fallback_key);
+        assert!(store.restore_by_id.is_empty());
+        assert_eq!(store.restores.len(), 1);
+        assert_eq!(store.inbound_in_flight(), 1);
+        assert_eq!(store.skip.len(), 1);
+
+        // A duplicate stale pool completion for fetch_ids[0] does not disturb local fallback.
+        store.pool.pending_events.push(PoolEvent::Fetched {
+            id: fetch_ids[0],
+            result: Ok(16384),
+            excluded_wait: Duration::ZERO,
+        });
+        events.clear();
+        store.poll(&mut events).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(store.restores.len(), 1);
+
+        // Local store finishes fallback -> clears `restores`.
+        store.inner.events.push(StoreEvent::Fetched {
+            key: fallback_key,
+            result: Ok(16384),
+        });
+        store.poll(&mut events).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(store.restores.is_empty());
+        assert!(store.restore_by_id.is_empty());
+        assert_eq!(store.inbound_in_flight(), 0);
+    }
+
+    /// Host-specific, non-gating CPU microbenchmark for `PooledStore` lookup, fetch, poll, and
+    /// completion accounting at `C256` concurrent plans/restores.
+    #[test]
+    #[ignore]
+    fn bench_pooled_store_high_concurrency_ab() {
+        const PT: u64 = 16;
+        const BATCH: usize = 240;
+        const ROUNDS: usize = 60;
+
+        let layout = Layout::new(&[geometry(PT, &[("k", 4096)], 4096)]).unwrap();
+        let identity = Identity {
+            model: [7; 32],
+            layout: [1; 16],
+        };
+        let mut histories = Vec::with_capacity(BATCH);
+        let mut answers = Vec::with_capacity(BATCH);
+        for i in 0..BATCH {
+            let mut h = TestHistory::new([7; 32]);
+            let base = (i as u32) * 512;
+            let toks: Vec<u32> = (0..128).map(|t| base + t).collect();
+            h.append(&toks, &[]).unwrap();
+            let k1 = h.key_at(64).unwrap();
+            let k2 = h.key_at(128).unwrap();
+            let nodes = vec![
+                plan::ChainNode {
+                    key: k1,
+                    tail_pages: 4,
+                },
+                plan::ChainNode {
+                    key: k2,
+                    tail_pages: 4,
+                },
+            ];
+            let mut cands = Vec::with_capacity(8);
+            for s in 0..8usize {
+                let level = if s == 7 {
+                    Level::HostDram
+                } else {
+                    Level::RemoteNvme
+                };
+                let tier = if s == 7 { Tier::Dram } else { Tier::Nvme };
+                cands.push(PoolCandidate {
+                    plan: plan::Candidate {
+                        level,
+                        source: SourceId((s + 1) as u64),
+                        key: k2,
+                        begin_tokens: 0,
+                        skip_pages: 0,
+                        nodes: nodes.clone(),
+                    },
+                    source: SourceRef {
+                        instance: format!("peer-instance-{s:02}-host-cluster").into_bytes(),
+                        session_incarnation: (s + 1) as u64,
+                    },
+                    tier,
+                });
+            }
+            answers.push(Arc::new(Answer { candidates: cands }));
+            histories.push(h);
+        }
+
+        let mut store = PooledStore::new(BenchLocal, BenchPool::new(), identity, &layout);
+        let mut events = Vec::new();
+        let start = Instant::now();
+        let mut crc = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..ROUNDS {
+            let mut hits = Vec::with_capacity(BATCH);
+            for i in 0..BATCH {
+                let ticket =
+                    LookupTicket::watched_at(LookupState::Ready(Arc::clone(&answers[i])), 0, || {});
+                let hit = store
+                    .lookup_for(Some(&ticket), &histories[i], 0, 256)
+                    .expect("pool hit");
+                assert!(store.can_fetch(&hit));
+                crc = crc.wrapping_mul(0x1000_0000_01b3) ^ hit.bytes;
+                crc = crc.wrapping_mul(0x1000_0000_01b3) ^ hit.pages as u64;
+                hits.push(hit);
+            }
+            let first_id = store.pool.next_id;
+            for (i, hit) in hits.into_iter().enumerate() {
+                let pages = (0..hit.pages).map(|p| PageId(p as u32)).collect();
+                let ticket = InboundTicket {
+                    key: hit.key,
+                    pages,
+                    slot: StateSlotId((i % 64) as u32),
+                };
+                store.fetch(hit, ticket).unwrap();
+            }
+            // Idle polls before completions arrive.
+            for _ in 0..8 {
+                events.clear();
+                store.poll(&mut events).unwrap();
+            }
+            // Complete all restores in reverse order (worst case for linear scan).
+            for i in (0..BATCH).rev() {
+                store.pool.pending_events.push(PoolEvent::Fetched {
+                    id: first_id + i as u64,
+                    result: Ok(32768),
+                    excluded_wait: Duration::ZERO,
+                });
+            }
+            events.clear();
+            store.poll(&mut events).unwrap();
+            crc = crc.wrapping_mul(0x1000_0000_01b3) ^ events.len() as u64;
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+        println!("BENCH pooled_store_c240: {elapsed_ms:.3} ms ({ROUNDS} rounds, crc=0x{crc:016x})");
+    }
+}
