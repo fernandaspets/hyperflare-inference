@@ -698,6 +698,7 @@ struct Submission {
     expected_finish_ns: u64,
     estimated_duration_ns: u64,
     participants: Vec<Option<service::ServiceParticipant>>,
+    participants_mask: LaneMask,
     expected_tokens: Vec<f64>,
     origin: PlanOrigin,
     timing: SubmittedTiming,
@@ -868,6 +869,14 @@ pub struct RequestScheduler {
     /// reclaimable unpinned pages but leaves `finish_early` and `preempt_newest` to the
     /// fleet-wide cycle barrier.
     coordinated_preemption: bool,
+    /// Two-slot recycled `Submission` buffer pools (at most two submissions may be in flight).
+    /// Entries returned to these pools are sparse-cleared on active bitmasks so subsequent
+    /// commits avoid per-step heap allocations and full-slot zero fills.
+    submission_participants_pool: Vec<Vec<Option<service::ServiceParticipant>>>,
+    submission_expected_tokens_pool: Vec<Vec<f64>>,
+    /// Slots whose `LiveRequest.accounting.service.pending_delivery` may be `Some`, allowing
+    /// `observe_service` to clear pending deliveries in O(|pending|) instead of scanning all slots.
+    pending_delivery_mask: LaneMask,
 }
 
 /// Deferred growable-decode reservation pressure reported while coordinated cross-rank
@@ -1001,6 +1010,9 @@ impl RequestScheduler {
             pinned_eviction_pressure: false,
             admissions: 0,
             coordinated_preemption: false,
+            submission_participants_pool: Vec::with_capacity(2),
+            submission_expected_tokens_pool: Vec::with_capacity(2),
+            pending_delivery_mask: LaneMask::EMPTY,
         })
     }
 
@@ -3808,7 +3820,9 @@ impl RequestScheduler {
         if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
             return Err("execution plan belongs to another scheduler".into());
         }
-        let mut needed = Vec::with_capacity(plan.step.lanes.len());
+        debug_assert!(plan.step.lanes.len() <= REQUEST_LANES);
+        let mut needed = [(0u16, 0u32); REQUEST_LANES];
+        let mut needed_len = 0usize;
         for (row, (lane, epoch)) in plan.step.lanes.iter().zip(&plan.epochs).enumerate() {
             let request = self.request(lane.request)?;
             if request.epoch != *epoch {
@@ -3826,12 +3840,15 @@ impl RequestScheduler {
                 return Err("scheduled step exceeds the request's reserved page budget".into());
             }
             if pages > 0 {
-                needed.push((row, lane.request, pages));
+                needed[needed_len] = (row as u16, pages as u32);
+                needed_len += 1;
             }
         }
-        for (row, handle, pages) in needed {
+        for &(row_u16, pages_u32) in &needed[..needed_len] {
+            let row = usize::from(row_u16);
+            let handle = plan.step.lanes[row].request;
             let request = self.request_mut(handle)?;
-            for _ in 0..pages {
+            for _ in 0..pages_u32 {
                 let page = request.reserved_pages.pop().unwrap();
                 request.private_pages.push(page);
             }
@@ -4076,9 +4093,10 @@ impl RequestScheduler {
         if step.lanes.len() > step.batch_capacity {
             return Err("scheduled step exceeds batch capacity".into());
         }
-        let mut needed = Vec::with_capacity(step.lanes.len());
+        debug_assert!(step.lanes.len() <= REQUEST_LANES);
+        let mut needed = [(0u32, 0u64); REQUEST_LANES];
         let mut lane_mask = LaneMask::EMPTY;
-        for lane in &step.lanes {
+        for (row, lane) in step.lanes.iter().enumerate() {
             let request = self.request(lane.request)?;
             lane_mask.insert(lane.request.slot as usize);
             let through = lane
@@ -4095,13 +4113,21 @@ impl RequestScheduler {
             let next_consumed_ceiling = lane.start_position
                 .checked_add(step.lane_advance_ceiling(lane) as u64)
                 .ok_or("consumed token overflow")?;
-            needed.push((lane.request, pages, next_consumed_ceiling));
+            needed[row] = (pages as u32, next_consumed_ceiling);
         }
         let expected_lengths = (step.kind == GraphKind::Speculative && self.gpu_prefix_allocation(step.batch_capacity,
             step.draft_tokens, step.token_capacity, step.packed_token_capacity)).then(|| {
             self.estimated_round_lengths(lane_mask, step.batch_capacity, step.draft_tokens, step.token_capacity, step.packed_token_capacity, false)
         });
-        let mut expected_tokens = vec![0.0; self.slots.len()];
+        let mut expected_tokens = self
+            .submission_expected_tokens_pool
+            .pop()
+            .unwrap_or_else(|| vec![0.0; self.slots.len()]);
+        if expected_tokens.len() != self.slots.len() {
+            expected_tokens.clear();
+            expected_tokens.resize(self.slots.len(), 0.0);
+        }
+        debug_assert!(expected_tokens.iter().all(|&v| v == 0.0));
         for (row, lane) in step.lanes.iter().enumerate() {
             let slot = lane.request.slot as usize;
             expected_tokens[slot] = if step.lane_kind(row) == GraphKind::Speculative {
@@ -4109,7 +4135,11 @@ impl RequestScheduler {
             } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
             else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 };
         }
-        let participants = self.service_participants();
+        let mut participants = self
+            .submission_participants_pool
+            .pop()
+            .unwrap_or_else(|| vec![None; self.slots.len()]);
+        let participants_mask = self.service_participants_into(&mut participants);
         let submitted_timing = SubmittedTiming {
             retained_ns: plan.selected_cost.retained_ns,
             observed_at_ns: plan.selected_cost.observed_at_ns,
@@ -4175,13 +4205,17 @@ impl RequestScheduler {
                 rate_cache.invalidate_slot(lane.request.slot as usize);
             }
         }
-        for (handle, pages, next_consumed_ceiling) in needed {
-            let request = self.request_mut(handle)?;
-            request.private_pages.reserve(pages);
-            for _ in 0..pages {
-                request
-                    .private_pages
-                    .push(request.reserved_pages.pop().unwrap());
+        for (row, lane) in step.lanes.iter().enumerate() {
+            let (pages_u32, next_consumed_ceiling) = needed[row];
+            let pages = pages_u32 as usize;
+            let request = self.request_mut(lane.request)?;
+            if pages > 0 {
+                request.private_pages.reserve(pages);
+                for _ in 0..pages {
+                    request
+                        .private_pages
+                        .push(request.reserved_pages.pop().unwrap());
+                }
             }
             request.scheduled_consumed = next_consumed_ceiling;
             if non_terminal_prefill {
@@ -4212,6 +4246,7 @@ impl RequestScheduler {
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
                 participants,
+                participants_mask,
                 expected_tokens,
                 origin,
                 timing: submitted_timing,
@@ -4326,6 +4361,7 @@ impl RequestScheduler {
                 return Err("speculative round completion exceeds its physical row budget".into());
             }
         }
+        let mut total_generated = 0usize;
         for (row, lane) in step.lanes.iter().enumerate() {
             let kind = step.lane_kind(row);
             records[lane.request.slot as usize].validate_vector()?;
@@ -4421,9 +4457,10 @@ impl RequestScheduler {
                     "completion counters, generation or token do not match the live request".into(),
                 );
             }
+            total_generated += emitted as usize;
         }
         self.refresh.validate_completion(step.origin, timing)?;
-        let submission = self.submissions.remove(&fence).unwrap();
+        let mut submission = self.submissions.remove(&fence).unwrap();
         self.refresh.complete(submission.origin, timing);
         self.observe_execution(&submission.step, timing);
         if submission.cold_seed_prefill
@@ -4437,10 +4474,9 @@ impl RequestScheduler {
         let gpu_confidence = self.gpu_confidence();
         let host_population = !gpu_confidence;
         let collect_calibration = confidence.is_some() && gpu_confidence;
-        let mut population = Vec::new();
         let mut calibration = Vec::new();
-        let mut useful_tokens = vec![0u64; self.slots.len()];
-        let mut generated = Vec::new();
+        let mut useful_tokens = [0u64; REQUEST_LANES];
+        let mut generated = Vec::with_capacity(total_generated);
         let mut boundaries = Vec::new();
         let mut captures = Vec::new();
         let mut window_snapshots = Vec::new();
@@ -4516,14 +4552,16 @@ impl RequestScheduler {
                     }
                     Err(_) => continue,
                 };
-            let request = self.request_mut(lane.request).unwrap();
+            let slot_idx = lane.request.slot as usize;
+            let request = self.slots[slot_idx].request.as_mut().unwrap();
+            debug_assert_eq!(request.handle, lane.request);
             request.pending -= 1;
             if matches!(kind, GraphKind::Speculative)
                 && record.status != 3
             {
                 let vector = record.vector.as_ref().unwrap();
                 let offered = vector.offered_drafts as usize;
-                let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
+                let survival = survival.map(|rows| rows[slot_idx].as_slice());
                 request.acceptance.observe(
                     record.generated_tokens as u32,
                     offered,
@@ -4534,7 +4572,10 @@ impl RequestScheduler {
                 // The population and GPU confidence calibration learn from the exact
                 // offered, determined prefix outcomes that update the request's profile.
                 if host_population || collect_calibration {
-                    let mut row_population = Vec::new();
+                    const INLINE_POP_DEPTHS: usize = 16;
+                    let mut row_pop_stack = [(0usize, 0.0f64); INLINE_POP_DEPTHS];
+                    let mut row_pop_len = 0usize;
+                    let mut row_pop_overflow = Vec::new();
                     for (depth, realized) in speculation::observed_prefixes(
                         offered,
                         vector.accepted_drafts as usize,
@@ -4542,14 +4583,28 @@ impl RequestScheduler {
                         survival,
                     ) {
                         if host_population {
-                            row_population.push((depth, realized));
+                            if row_pop_overflow.is_empty() && row_pop_len < INLINE_POP_DEPTHS {
+                                row_pop_stack[row_pop_len] = (depth, realized);
+                                row_pop_len += 1;
+                            } else {
+                                if row_pop_overflow.is_empty() {
+                                    row_pop_overflow
+                                        .extend_from_slice(&row_pop_stack[..row_pop_len]);
+                                }
+                                row_pop_overflow.push((depth, realized));
+                            }
                         }
                         if collect_calibration {
                             calibration.push((row, depth, realized));
                         }
                     }
-                    if !row_population.is_empty() {
-                        population.push(row_population);
+                    if host_population {
+                        if !row_pop_overflow.is_empty() {
+                            self.forecasts.observe_population_row(&row_pop_overflow);
+                        } else if row_pop_len > 0 {
+                            self.forecasts
+                                .observe_population_row(&row_pop_stack[..row_pop_len]);
+                        }
                     }
                 }
             }
@@ -4560,7 +4615,7 @@ impl RequestScheduler {
                 request
                     .accounting
                     .credit(prefill, output, now_ns, preserve_first_output_wait);
-                useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
+                useful_tokens[slot_idx] = prefill + u64::from(output);
             }
             if kind == GraphKind::TerminalPrefill && record.status != 3 {
                 request.deferred_prefill = false;
@@ -4569,16 +4624,41 @@ impl RequestScheduler {
             if record.generated_tokens > request.generated_tokens as i64 {
                 request.accounting.pending_publication_fence = Some(fence);
                 let count = (record.generated_tokens - request.generated_tokens as i64) as usize;
-                for index in 0..count {
-                    let token = record.vector.as_ref().map_or(record.token_id, |v| v.tokens[index]) as u32;
-                    request.history.append(&[token], &[])?;
-                    request.tokens.push(token);
-                    request.generated_tokens += 1;
-                    generated.push(GeneratedToken {
-                        request: lane.request,
-                        token,
-                        finished: finished && index + 1 == count,
-                    });
+                const INLINE_EMIT_TOKENS: usize = 16;
+                if count <= INLINE_EMIT_TOKENS {
+                    let mut batch = [0u32; INLINE_EMIT_TOKENS];
+                    for (index, dst) in batch[..count].iter_mut().enumerate() {
+                        let token = record
+                            .vector
+                            .as_ref()
+                            .map_or(record.token_id, |v| v.tokens[index])
+                            as u32;
+                        *dst = token;
+                        generated.push(GeneratedToken {
+                            request: lane.request,
+                            token,
+                            finished: finished && index + 1 == count,
+                        });
+                    }
+                    request.history.append(&batch[..count], &[])?;
+                    request.tokens.extend_from_slice(&batch[..count]);
+                    request.generated_tokens += count as u32;
+                } else {
+                    for index in 0..count {
+                        let token = record
+                            .vector
+                            .as_ref()
+                            .map_or(record.token_id, |v| v.tokens[index])
+                            as u32;
+                        request.history.append(&[token], &[])?;
+                        request.tokens.push(token);
+                        request.generated_tokens += 1;
+                        generated.push(GeneratedToken {
+                            request: lane.request,
+                            token,
+                            finished: finished && index + 1 == count,
+                        });
+                    }
                 }
             }
             request.phase = if finished {
@@ -4640,16 +4720,46 @@ impl RequestScheduler {
                 request.scheduled_consumed = request.consumed_tokens;
             }
         }
-        for row_population in population {
-            self.forecasts.observe_population_row(&row_population);
-        }
         if let Some(confidence) = confidence {
             self.observe_packed_forecasts(&step, records, confidence, &calibration);
         }
-        for lane in &step.lanes {
-            let pending = self.pending_token_ceiling(lane.request) as u64;
-            if let Ok(request) = self.request_mut(lane.request) {
-                request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
+        if self.submissions.is_empty() {
+            for lane in &step.lanes {
+                if let Ok(request) = self.request_mut(lane.request) {
+                    request.scheduled_consumed = request.consumed_tokens;
+                }
+            }
+        } else {
+            // Accumulate remaining in-flight advance ceilings per slot in O(|remaining lanes|)
+            // instead of scanning every remaining submission per completed lane (O(N^2)).
+            let mut pending_by_slot = [0u64; REQUEST_LANES];
+            for sub in self.submissions.values() {
+                for sub_lane in &sub.lanes {
+                    let slot = sub_lane.request.slot as usize;
+                    if self.slots[slot]
+                        .request
+                        .as_ref()
+                        .is_some_and(|r| r.handle == sub_lane.request)
+                    {
+                        pending_by_slot[slot] = pending_by_slot[slot]
+                            .saturating_add(sub.lane_advance_ceiling(sub_lane) as u64);
+                    }
+                }
+            }
+            for lane in &step.lanes {
+                let slot = lane.request.slot as usize;
+                if self.request(lane.request).is_ok() {
+                    #[cfg(debug_assertions)]
+                    if step.lanes.len() <= 64 {
+                        debug_assert_eq!(
+                            pending_by_slot[slot],
+                            self.pending_token_ceiling(lane.request) as u64
+                        );
+                    }
+                    let request = self.slots[slot].request.as_mut().unwrap();
+                    request.scheduled_consumed =
+                        request.consumed_tokens.saturating_add(pending_by_slot[slot]);
+                }
             }
         }
         self.advance_retirement(fence)?;
@@ -4659,7 +4769,8 @@ impl RequestScheduler {
         for handle in boundaries {
             self.publish_boundary(handle)?;
         }
-        self.credit_checkpoint_decode(&step, &useful_tokens, &generated, timing);
+        let useful_slice = &useful_tokens[..self.slots.len()];
+        self.credit_checkpoint_decode(&step, useful_slice, &generated, timing);
         for (handle, kind, endpoint, resume) in captures {
             if matches!(resume, RequestPhase::Snapshot | RequestPhase::Finishing) {
                 let request = self.request_mut(handle)?;
@@ -4722,7 +4833,27 @@ impl RequestScheduler {
             });
             if let Some(capture) = release { self.release_snapshot(capture.snapshot); }
         }
-        self.observe_service(fence, &submission.participants, &useful_tokens, timing);
+        self.observe_service(
+            fence,
+            &submission.participants,
+            submission.participants_mask,
+            &useful_tokens[..self.slots.len()],
+            timing,
+        );
+        for slot in policy::bits(submission.participants_mask) {
+            submission.participants[slot] = None;
+        }
+        if self.submission_participants_pool.len() < 2 {
+            self.submission_participants_pool
+                .push(submission.participants);
+        }
+        for slot in policy::bits(submission.lane_mask) {
+            submission.expected_tokens[slot] = 0.0;
+        }
+        if self.submission_expected_tokens_pool.len() < 2 {
+            self.submission_expected_tokens_pool
+                .push(submission.expected_tokens);
+        }
         self.refill_reservations()?;
         Ok(generated)
     }
@@ -4853,22 +4984,30 @@ impl RequestScheduler {
         let update = self.cache.advance_completed(fence)?;
         let became_ready = self.apply_completion(update);
         self.completed = fence;
-        let mut waiting = Vec::new();
-        for retired in std::mem::take(&mut self.retired) {
-            if retired.through <= fence {
-                if let Some(slot) = retired.image_slot {
-                    self.free_image_slots.insert(slot);
+        if self.retired.iter().any(|r| r.through <= fence) {
+            let mut retired = std::mem::take(&mut self.retired);
+            let mut write = 0usize;
+            for read in 0..retired.len() {
+                if retired[read].through <= fence {
+                    if let Some(slot) = retired[read].image_slot {
+                        self.free_image_slots.insert(slot);
+                    }
+                    self.free_pages
+                        .extend(std::mem::take(&mut retired[read].pages));
+                    for snapshot in retired[read].snapshots.into_iter().flatten() {
+                        self.release_snapshot(snapshot);
+                    }
+                    self.slots[retired[read].slot].retiring = false;
+                } else {
+                    if write != read {
+                        retired.swap(write, read);
+                    }
+                    write += 1;
                 }
-                self.free_pages.extend(retired.pages);
-                for snapshot in retired.snapshots.into_iter().flatten() {
-                    self.release_snapshot(snapshot);
-                }
-                self.slots[retired.slot].retiring = false;
-            } else {
-                waiting.push(retired);
             }
+            retired.truncate(write);
+            self.retired = retired;
         }
-        self.retired = waiting;
         for id in became_ready {
             let _ = self.rebind_waiting_prefills_to_checkpoint(id)?;
         }
@@ -4973,6 +5112,7 @@ impl RequestScheduler {
             self.cancel(handle)?;
         }
         self.submissions.clear();
+        self.pending_delivery_mask = LaneMask::EMPTY;
         self.refresh.abort();
         self.advance_retirement(self.submitted)
     }
