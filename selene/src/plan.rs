@@ -156,19 +156,39 @@ pub fn plan(request: &Request, candidates: &[Candidate]) -> Option<Plan> {
     } else {
         // Fallback when the top-ranked hint is stale or structurally invalid:
         // rank remaining eligible candidates in strict best-first order and
-        // return the first one that validates.
-        let mut order: Vec<((Reverse<u64>, usize, u64), usize)> =
-            Vec::with_capacity(eligible_count - 1);
-        for (idx, candidate) in candidates.iter().enumerate() {
-            if idx != best_idx && candidate_eligible(request, candidate) {
-                order.push((candidate_rank(candidate), idx));
+        // return the first one that validates. Keep small fanout (<= 16
+        // remaining eligible hints) stack-allocated so stale top hints do not
+        // allocate on typical candidate sets.
+        const SMALL_FALLBACK_CAP: usize = 16;
+        let rem = eligible_count - 1;
+        let winner = if rem <= SMALL_FALLBACK_CAP {
+            let mut order = [((Reverse(0_u64), 0_usize, 0_u64), 0_usize); SMALL_FALLBACK_CAP];
+            let mut len = 0_usize;
+            for (idx, candidate) in candidates.iter().enumerate() {
+                if idx != best_idx && candidate_eligible(request, candidate) {
+                    order[len] = (candidate_rank(candidate), idx);
+                    len += 1;
+                }
             }
-        }
-        order.sort_unstable();
-        let winner = order
-            .into_iter()
-            .find(|&(_, idx)| valid(request, &candidates[idx]))?
-            .1;
+            debug_assert_eq!(len, rem);
+            order[..len].sort_unstable();
+            order[..len]
+                .iter()
+                .find(|&&(_, idx)| valid(request, &candidates[idx]))?
+                .1
+        } else {
+            let mut order: Vec<((Reverse<u64>, usize, u64), usize)> = Vec::with_capacity(rem);
+            for (idx, candidate) in candidates.iter().enumerate() {
+                if idx != best_idx && candidate_eligible(request, candidate) {
+                    order.push((candidate_rank(candidate), idx));
+                }
+            }
+            order.sort_unstable();
+            order
+                .into_iter()
+                .find(|&(_, idx)| valid(request, &candidates[idx]))?
+                .1
+        };
         &candidates[winner]
     };
     Some(Plan {
@@ -217,6 +237,9 @@ fn valid(request: &Request, c: &Candidate) -> bool {
     let Some(first_start) = chain_first_start(pt, c) else {
         return false;
     };
+    // Intentionally uses `checked_add` rather than wrapping addition so a
+    // malformed candidate with `skip_pages` near `usize::MAX` fails closed
+    // even if `first_start.wrapping_add(skip_pages)` would wrap to `begin_tokens / pt`.
     if first_start.checked_add(c.skip_pages) != Some((c.begin_tokens / pt) as usize) {
         return false;
     }
@@ -232,6 +255,11 @@ fn valid(request: &Request, c: &Candidate) -> bool {
 }
 
 /// The part reading `c` from token `begin`, which `c` must cover.
+///
+/// Precondition: `c` was accepted by `valid(request, c)` (so `c.nodes` is
+/// non-empty, strictly ascending in `consumed_tokens`, page-chained with valid
+/// `tail_pages <= end_page`, and starts at `first_start <= c.begin_tokens / pt`)
+/// and `c.begin_tokens <= begin <= c.key.consumed_tokens`.
 fn part(request: &Request, c: &Candidate, begin: u64, dest_page: usize, row: bool) -> Part {
     let pt = request.page_tokens;
     let start = (begin / pt) as usize;
@@ -244,7 +272,21 @@ fn part(request: &Request, c: &Candidate, begin: u64, dest_page: usize, row: boo
         .partition_point(|n| (n.key.consumed_tokens / pt) as usize <= start)
         .min(c.nodes.len() - 1);
     let first_node = &c.nodes[first];
-    let first_start = (first_node.key.consumed_tokens / pt) as usize - first_node.tail_pages;
+    let first_page_end = (first_node.key.consumed_tokens / pt) as usize;
+    debug_assert!(
+        first_node.tail_pages <= first_page_end,
+        "validated candidate tail_pages ({}) exceeds node end page ({first_page_end})",
+        first_node.tail_pages
+    );
+    let first_start = first_page_end - first_node.tail_pages;
+    debug_assert!(
+        first_start <= start,
+        "validated candidate first_start ({first_start}) exceeds start page ({start})"
+    );
+    debug_assert!(
+        start <= end_page,
+        "validated candidate start page ({start}) exceeds end page ({end_page})"
+    );
     Part {
         level: c.level,
         source: c.source,
@@ -575,124 +617,211 @@ mod tests {
             assert_eq!(plan(&tie_req, &pair), legacy_plan(&tie_req, &pair));
         }
 
-        // Also test skip_pages overflow guard safely returns None.
+        // Also test skip_pages overflow guard safely returns None, including the
+        // wrapping-equality case where `first_start > 0` and
+        // `first_start.wrapping_add(skip_pages) == begin_tokens / pt` (which
+        // pre-#395 release builds would have wrapped into a false accept).
         let mut overflow_cand = base_c.clone();
         overflow_cand.skip_pages = usize::MAX;
         assert!(plan(&tie_req, &[overflow_cand]).is_none());
 
-        // 1,500 randomized trials across 0..=40 candidates, including ascending,
-        // descending, shuffled, row-only, non-zero begin_tokens/skip_pages,
-        // duplicate ranks, stale digests, broken chains, and bad Plan::validate cases.
-        for trial in 0..1_500 {
-            let resident = next_u64() % 2048;
-            let before = resident + 1 + (next_u64() % 2048);
-            let req = Request {
+        {
+            let k_start = history.key_at(160).unwrap();
+            let k_end = history.key_at(320).unwrap();
+            // `first_start = 160 / 16 - 5 = 5`; pick `skip_pages` so
+            // `5usize.wrapping_add(skip_pages) == 2 == begin_tokens / 16`,
+            // while `checked_add` must reject fail-closed.
+            let wrapping_skip = usize::MAX - 5 + 1 + 2;
+            debug_assert_eq!(5_usize.wrapping_add(wrapping_skip), 2);
+            let wrapping_cand = Candidate {
+                level: Level::HostDram,
+                source: SourceId(3),
+                key: k_end,
+                begin_tokens: 32,
+                skip_pages: wrapping_skip,
+                nodes: vec![
+                    ChainNode {
+                        key: k_start,
+                        tail_pages: 5,
+                    },
+                    ChainNode {
+                        key: k_end,
+                        tail_pages: 10,
+                    },
+                ],
+            };
+            let wrap_req = Request {
                 history: &history,
                 identity: &identity,
                 page_tokens,
-                resident,
-                before,
+                resident: 32,
+                before: 4000,
             };
-            let count = (next_u64() % 41) as usize;
-            let mut candidates = Vec::with_capacity(count);
-            for _ in 0..count {
-                let level = all_levels[(next_u64() as usize) % all_levels.len()];
-                let source = SourceId(next_u64() % 8);
-                let start_page = (next_u64() % 40) as usize;
-                let node_count = 1 + (next_u64() as usize % 8);
-                let mut cur_tok = (start_page as u64) * page_tokens;
-                let mut prev_page = start_page;
-                let mut nodes = Vec::with_capacity(node_count);
-                for n_idx in 0..node_count {
-                    let delta_tok = if n_idx + 1 == node_count && (next_u64() & 3) == 0 {
-                        // Row-only tail ending within the same page.
-                        1 + (next_u64() % (page_tokens - 1))
-                    } else {
-                        page_tokens + (next_u64() % (page_tokens * 8))
-                    };
-                    cur_tok = (cur_tok + delta_tok).min(4095);
-                    if let Some(last) = nodes.last() {
-                        let last: &ChainNode = last;
-                        if cur_tok <= last.key.consumed_tokens {
-                            break;
-                        }
-                    }
-                    let end_page = (cur_tok / page_tokens) as usize;
-                    let tail_pages = end_page - prev_page;
-                    prev_page = end_page;
-                    nodes.push(ChainNode {
-                        key: history.key_at(cur_tok).unwrap(),
-                        tail_pages,
-                    });
-                }
-                let end_key = nodes.last().unwrap().key;
-                let max_skip_tok = end_key
-                    .consumed_tokens
-                    .saturating_sub((start_page as u64) * page_tokens);
-                let skip_pages = if max_skip_tok >= page_tokens && (next_u64() & 3) == 0 {
-                    ((next_u64() % (max_skip_tok / page_tokens).max(1)) as usize).min(4)
-                } else {
-                    0
+            assert!(
+                plan(&wrap_req, &[wrapping_cand]).is_none(),
+                "wrapping skip_pages near usize::MAX must be rejected fail-closed"
+            );
+        }
+
+        // Explicit coverage of BOTH fallback branches in `plan()`:
+        //   - stack small-buffer fallback (rem <= 16 remaining eligible hints)
+        //   - heap-spill fallback (rem > 16 remaining eligible hints)
+        // with equal-rank tie-breaking across stale top hints and valid lower hints.
+        for stale_count in [5_usize, 24_usize] {
+            let mut cands = Vec::with_capacity(stale_count + 2);
+            for i in 0..stale_count {
+                let end_tok = 400 + (i as u64) * 16;
+                let mut stale = Candidate {
+                    level: Level::HostDram,
+                    source: SourceId(i as u64),
+                    key: history.key_at(end_tok).unwrap(),
+                    begin_tokens: 0,
+                    skip_pages: 0,
+                    nodes: vec![ChainNode {
+                        key: history.key_at(end_tok).unwrap(),
+                        tail_pages: (end_tok / page_tokens) as usize,
+                    }],
                 };
-                let begin_tokens = (start_page as u64 + skip_pages as u64) * page_tokens
-                    + (next_u64() % page_tokens);
-                let mut cand = Candidate {
-                    level,
-                    source,
-                    key: end_key,
-                    begin_tokens: begin_tokens.min(end_key.consumed_tokens),
-                    skip_pages,
-                    nodes,
-                };
-                // Inject controlled faults on ~35% of candidates.
-                match next_u64() % 20 {
-                    0 => cand.key.digest[0] ^= 0x80,
-                    1 => {
-                        let mid = cand.nodes.len() / 2;
-                        cand.nodes[mid].key.digest[1] ^= 0x40;
-                    }
-                    2 => {
-                        let mid = cand.nodes.len() / 2;
-                        cand.nodes[mid].tail_pages += 1;
-                    }
-                    3 => cand.skip_pages += 1,
-                    4 => cand.nodes.clear(),
-                    5 if cand.nodes.len() >= 2 => {
-                        cand.nodes.swap(0, 1);
-                    }
-                    6 => cand.key.consumed_tokens = 4097,
-                    _ => {}
-                }
-                candidates.push(cand);
+                stale.key.digest[0] ^= 0xFF;
+                cands.push(stale);
             }
+            cands.push(alt_same_rank.clone());
+            cands.push(base_c.clone());
+            let got = plan(&tie_req, &cands);
+            let want = legacy_plan(&tie_req, &cands);
+            assert_eq!(
+                got, want,
+                "fallback parity mismatch for stale_count={stale_count}"
+            );
+            assert!(
+                got.is_some(),
+                "expected fallback hit for stale_count={stale_count}"
+            );
+        }
 
-            let got = plan(&req, &candidates);
-            let want = legacy_plan(&req, &candidates);
-            assert_eq!(got, want, "plan mismatch on trial {trial}");
+        // Randomized trials across seven page sizes (`[1, 2, 3, 7, 16, 64, 128]`),
+        // covering 0..=40 candidates, ascending/descending/shuffled/row-only chains,
+        // non-zero begin_tokens/skip_pages, duplicate ranks, stale digests, broken
+        // chains, stack vs heap fallback paths, and bad Plan::validate cases.
+        let page_sizes = [1_u64, 2, 3, 7, 16, 64, 128];
+        for &pt in &page_sizes {
+            let max_pages = (4095 / pt).max(1);
+            for trial in 0..400 {
+                let resident = next_u64() % 2048;
+                let before = resident + 1 + (next_u64() % 2048);
+                let req = Request {
+                    history: &history,
+                    identity: &identity,
+                    page_tokens: pt,
+                    resident,
+                    before,
+                };
+                let count = (next_u64() % 41) as usize;
+                let mut candidates = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let level = all_levels[(next_u64() as usize) % all_levels.len()];
+                    let source = SourceId(next_u64() % 8);
+                    let start_page = (next_u64() % max_pages.min(40).max(1)) as usize;
+                    let node_count = 1 + (next_u64() as usize % 8);
+                    let mut cur_tok = (start_page as u64) * pt;
+                    let mut prev_page = start_page;
+                    let mut nodes = Vec::with_capacity(node_count);
+                    for n_idx in 0..node_count {
+                        let delta_tok =
+                            if pt > 1 && n_idx + 1 == node_count && (next_u64() & 3) == 0 {
+                                // Row-only tail ending within the same page.
+                                1 + (next_u64() % (pt - 1))
+                            } else {
+                                pt + (next_u64() % (pt * 8).max(1))
+                            };
+                        cur_tok = (cur_tok + delta_tok).min(4095);
+                        if let Some(last) = nodes.last() {
+                            let last: &ChainNode = last;
+                            if cur_tok <= last.key.consumed_tokens {
+                                break;
+                            }
+                        }
+                        let end_page = (cur_tok / pt) as usize;
+                        let tail_pages = end_page - prev_page;
+                        prev_page = end_page;
+                        nodes.push(ChainNode {
+                            key: history.key_at(cur_tok).unwrap(),
+                            tail_pages,
+                        });
+                    }
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    let end_key = nodes.last().unwrap().key;
+                    let max_skip_tok = end_key
+                        .consumed_tokens
+                        .saturating_sub((start_page as u64) * pt);
+                    let skip_pages = if max_skip_tok >= pt && (next_u64() & 3) == 0 {
+                        ((next_u64() % (max_skip_tok / pt).max(1)) as usize).min(4)
+                    } else {
+                        0
+                    };
+                    let begin_tokens =
+                        (start_page as u64 + skip_pages as u64) * pt + (next_u64() % pt);
+                    let mut cand = Candidate {
+                        level,
+                        source,
+                        key: end_key,
+                        begin_tokens: begin_tokens.min(end_key.consumed_tokens),
+                        skip_pages,
+                        nodes,
+                    };
+                    // Inject controlled faults on ~40% of candidates.
+                    match next_u64() % 20 {
+                        0 => cand.key.digest[0] ^= 0x80,
+                        1 => {
+                            let mid = cand.nodes.len() / 2;
+                            cand.nodes[mid].key.digest[1] ^= 0x40;
+                        }
+                        2 => {
+                            let mid = cand.nodes.len() / 2;
+                            cand.nodes[mid].tail_pages += 1;
+                        }
+                        3 => cand.skip_pages += 1,
+                        4 => cand.nodes.clear(),
+                        5 if cand.nodes.len() >= 2 => {
+                            cand.nodes.swap(0, 1);
+                        }
+                        6 => cand.key.consumed_tokens = 4097,
+                        7 => cand.begin_tokens = cand.key.consumed_tokens.saturating_add(1),
+                        _ => {}
+                    }
+                    candidates.push(cand);
+                }
 
-            if let Some(mut p) = got {
-                assert_eq!(
-                    p.validate(&history, page_tokens).is_ok(),
-                    legacy_validate(&p, &history, page_tokens)
-                );
-                assert!(p.validate(&history, page_tokens).is_ok());
-                // Mutate one field and confirm validate parity on rejection too.
-                match trial % 5 {
-                    0 => p.part.dest_page = 1,
-                    1 => p.part.row = false,
-                    2 => p.part.pages += 1,
-                    3 => p.part.end.digest[0] ^= 1,
-                    _ => {
-                        if let Some(first) = p.part.chain.first_mut() {
-                            first.digest[2] ^= 1;
+                let got = plan(&req, &candidates);
+                let want = legacy_plan(&req, &candidates);
+                assert_eq!(got, want, "plan mismatch on pt={pt} trial={trial}");
+
+                if let Some(mut p) = got {
+                    assert_eq!(
+                        p.validate(&history, pt).is_ok(),
+                        legacy_validate(&p, &history, pt)
+                    );
+                    assert!(p.validate(&history, pt).is_ok());
+                    // Mutate one field and confirm validate parity on rejection too.
+                    match trial % 5 {
+                        0 => p.part.dest_page = 1,
+                        1 => p.part.row = false,
+                        2 => p.part.pages += 1,
+                        3 => p.part.end.digest[0] ^= 1,
+                        _ => {
+                            if let Some(first) = p.part.chain.first_mut() {
+                                first.digest[2] ^= 1;
+                            }
                         }
                     }
+                    assert_eq!(
+                        p.validate(&history, pt).is_ok(),
+                        legacy_validate(&p, &history, pt),
+                        "validate mismatch on pt={pt} trial={trial}"
+                    );
                 }
-                assert_eq!(
-                    p.validate(&history, page_tokens).is_ok(),
-                    legacy_validate(&p, &history, page_tokens),
-                    "validate mismatch on trial {trial}"
-                );
             }
         }
     }
