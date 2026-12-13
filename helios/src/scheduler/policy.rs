@@ -3963,196 +3963,51 @@ impl RequestScheduler {
         } else {
             GraphKind::Prefill
         };
-        let mut best: Option<(
-            bool,
-            bool,
-            bool,
-            std::cmp::Reverse<u64>,
-            bool,
-            usize,
-            std::cmp::Reverse<u64>,
-            usize,
-        )> = None;
         // When >= 2 eligible single-lane prefills exceed the 8 s starvation threshold
         // (e.g. during a high-concurrency cold storm), interleave SRPT waves with a
         // periodic oldest-aged FIFO rescue wave every `SINGLE_PREFILL_AGED_RESCUE_PERIOD`
         // steps so short completing turns drain promptly without starving long prompts.
         // When 0 or 1 lanes are aged, preserve the exact non-storm selection order.
-        const INLINE_ELIGIBLE_CAP: usize = 512;
+        // Fast path: 0 or 1 eligible slots avoid initializing any inline stack buffer.
         let non_rescue_step = self.submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD != 0;
-        let mut inline_eligible = [(0u32, false); INLINE_ELIGIBLE_CAP];
-        let mut inline_len = 0usize;
-        let mut overflow_eligible: Vec<(usize, bool)> = Vec::new();
+        let mut first_eligible: Option<(usize, bool)> = None;
         let mut aged_count = 0usize;
+        let mut multi_winner: Option<Option<(usize, usize)>> = None;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| {
                 self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
             }) else {
                 continue;
             };
-            let aged = self
-                .now_ns
-                .saturating_sub(r.accounting.last_progress_ns)
+            let aged = self.now_ns.saturating_sub(r.accounting.last_progress_ns)
                 >= SINGLE_PREFILL_STARVATION_AGE_NS;
             if aged {
                 aged_count += 1;
             }
-            if inline_len < INLINE_ELIGIBLE_CAP && slot <= u32::MAX as usize {
-                inline_eligible[inline_len] = (slot as u32, aged);
-                inline_len += 1;
-            } else {
-                overflow_eligible.push((slot, aged));
-            }
-        }
-        if inline_len == 0 && overflow_eligible.is_empty() {
-            return None;
-        }
-        let use_storm_srpt = non_rescue_step && aged_count >= 2;
-        let mut best_srpt: Option<(
-            bool,                   // prefers
-            bool,                   // in_progress
-            bool,                   // completes_prompt
-            std::cmp::Reverse<u64>, // remaining prompt tokens (shortest first)
-            std::cmp::Reverse<u64>, // admission_order (oldest tie-break)
-            usize,                  // work
-            usize,                  // slot
-        )> = None;
-        let is_standalone_full_main = kind == GraphKind::Prefill
-            && !self.terminal_prefill_catalog.is_empty()
-            && !self.is_non_terminal_prefill(kind, capacity);
-        let max_prefill_cap = self.prefill_catalog.last().copied().unwrap_or(0);
-        for (slot, aged) in inline_eligible[..inline_len]
-            .iter()
-            .map(|&(slot, aged)| (slot as usize, aged))
-            .chain(overflow_eligible.iter().copied())
-        {
-            let r = self.slots[slot].request.as_ref().unwrap();
-            let cut = self.checkpoint_cut(r);
-            let work = self.prefill_work_through(r, capacity, cut);
-            if work == 0 {
-                continue;
-            }
-            let Some(through) = r.scheduled_consumed.checked_add(work as u64) else {
-                continue;
-            };
-            if through > self.limits.max_sequence_tokens as u64
-                || self.pages_through(r, through) > r.reserved_pages.len()
-            {
-                continue;
-            }
-            let next_stop = cut
-                .unwrap_or(r.prompt_tokens)
-                .min(r.prefill_limit())
-                .min(r.prompt_tokens) as u64;
-            let completes_stop = through >= next_stop;
-            let completes_prompt = through >= r.prompt_tokens as u64;
-            let terminal_only = self.prefill_requires_terminal_completion(r, cut);
-            let resolved = self.resolve_prefill_kind(r, capacity, work, cut);
-            if kind == GraphKind::Prefill && (terminal_only || resolved != GraphKind::Prefill) {
-                continue;
-            }
-            // Standalone FullMainOnly `Prefill` shapes (for example, `prefill256` with no
-            // `terminal_prefill256` twin) serve stops that fit their capacity instead of
-            // slicing partial slivers off longer prompts covered by larger `EncoderOnly` graphs.
-            if is_standalone_full_main
-                && !completes_stop
-                && max_prefill_cap > capacity
-                && self.prefill_work_through(r, max_prefill_cap, cut) > work
-            {
-                continue;
-            }
-            let prefers = resolved == kind || (kind == GraphKind::TerminalPrefill && terminal_only);
-            // Prefer finishing an already-started multi-chunk prefill over starting an
-            // unstarted request so a shared-prefix leader reaches its checkpoint cut and
-            // unlocks late-prefix rebinding for waiting peers without redundant prefill.
-            let in_progress = r.scheduled_consumed > r.prefix_tokens;
-            if use_storm_srpt {
-                let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
-                let cand = (
-                    prefers,
-                    in_progress,
-                    completes_prompt,
-                    std::cmp::Reverse(remaining),
-                    std::cmp::Reverse(r.admission_order),
-                    work,
-                    slot,
-                );
-                if best_srpt.is_none_or(|b| {
-                    (b.0, b.1, b.2, b.3, b.4, std::cmp::Reverse(b.6))
-                        < (
-                            cand.0,
-                            cand.1,
-                            cand.2,
-                            cand.3,
-                            cand.4,
-                            std::cmp::Reverse(cand.6),
-                        )
-                }) {
-                    best_srpt = Some(cand);
-                }
-                continue;
-            }
-            let age_order = std::cmp::Reverse(if aged { r.admission_order } else { 0 });
-            // Pre-starvation SRPT tie-break strictly for uncached cold prompts with no
-            // uncached interior message boundary ahead of `prefix_tokens`: `Reverse(0)`
-            // keeps cached-prefix turns and shared-preamble pioneers strictly ahead in
-            // baseline slot order while breaking equal-`work` ties among concurrent
-            // unshared cold arrivals by shortest remaining prompt tokens (`Reverse(remaining)`).
-            // `r.message_boundaries` is strictly ascending — enforced at admission
-            // (`helios/src/model/admission.rs:269`) — so `partition_point` locates
-            // the first boundary strictly past `r.prefix_tokens` in O(log B).
-            let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
-            let unshared_cold = !aged
-                && r.prefix_tokens == 0
-                && {
-                    let idx = r
-                        .message_boundaries
-                        .partition_point(|&b| (b as u64) <= r.prefix_tokens);
-                    !r.message_boundaries
-                        .get(idx)
-                        .is_some_and(|&b| b < r.prompt_tokens)
-                };
-            let short_rem_tiebreak = std::cmp::Reverse(if unshared_cold { remaining } else { 0 });
-            if best.is_none_or(
-                |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_short, b_slot)| {
-                    (
-                        prefers,
-                        in_progress,
-                        aged,
-                        age_order,
-                        completes_prompt,
-                        work,
-                        short_rem_tiebreak,
-                        std::cmp::Reverse(slot),
-                    ) > (
-                        b_pref,
-                        b_prog,
-                        b_aged,
-                        b_order,
-                        b_complete,
-                        b_work,
-                        b_short,
-                        std::cmp::Reverse(b_slot),
-                    )
-                },
-            ) {
-                best = Some((
-                    prefers,
-                    in_progress,
-                    aged,
-                    age_order,
-                    completes_prompt,
-                    work,
-                    short_rem_tiebreak,
-                    slot,
+            if let Some(first) = first_eligible {
+                multi_winner = Some(self.collect_single_prefill_multi(
+                    kind,
+                    capacity,
+                    expected_request_kind,
+                    non_rescue_step,
+                    first,
+                    (slot, aged),
+                    aged_count,
+                    slot + 1,
                 ));
+                break;
             }
+            first_eligible = Some((slot, aged));
         }
-        let (work, slot) = if let Some(b) = best_srpt {
-            (b.5, b.6)
-        } else {
-            let (_, _, _, _, _, work, _, slot) = best?;
-            (work, slot)
+        let (work, slot) = match multi_winner {
+            Some(winner) => winner?,
+            None => {
+                let first = first_eligible?;
+                // With only 1 eligible slot, `aged_count <= 1`, so storm SRPT is never active.
+                let mut selector = SinglePrefillSelector::new(self, kind, capacity, false);
+                selector.eval_slot(self, first.0, first.1);
+                selector.finish()?
+            }
         };
         let r = self.slots[slot].request.as_ref().unwrap();
         let step = ScheduledStep {
@@ -4184,6 +4039,417 @@ impl RequestScheduler {
         Some(PrefillProposalPlan(plan))
     }
 
+    /// Tier-1 inline collector for [`Self::plan_single_prefill_for_proposal`] when 2 or more
+    /// eligible slots exist. Stores up to 64 eligible slots in a 512 B stack buffer and only
+    /// enters [`Self::collect_single_prefill_medium`] if a 65th eligible slot is reached,
+    /// preserving strictly ascending `slot` order across all tiers.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_single_prefill_multi(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+        expected_request_kind: GraphKind,
+        non_rescue_step: bool,
+        first: (usize, bool),
+        second: (usize, bool),
+        mut aged_count: usize,
+        next_slot: usize,
+    ) -> Option<(usize, usize)> {
+        const SMALL_INLINE_CAP: usize = 64;
+        if first.0 > u32::MAX as usize || second.0 > u32::MAX as usize {
+            let mut overflow = Vec::with_capacity(self.slots.len().saturating_sub(next_slot) + 2);
+            overflow.push(first);
+            overflow.push(second);
+            for (slot, entry) in self.slots.iter().enumerate().skip(next_slot) {
+                let Some(r) = entry.request.as_ref().filter(|r| {
+                    self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
+                }) else {
+                    continue;
+                };
+                let aged = self.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                    >= SINGLE_PREFILL_STARVATION_AGE_NS;
+                if aged {
+                    aged_count += 1;
+                }
+                overflow.push((slot, aged));
+            }
+            let use_storm_srpt = non_rescue_step && aged_count >= 2;
+            let mut selector = SinglePrefillSelector::new(self, kind, capacity, use_storm_srpt);
+            for (slot, aged) in overflow {
+                selector.eval_slot(self, slot, aged);
+            }
+            return selector.finish();
+        }
+        let mut small = [(0u32, false); SMALL_INLINE_CAP];
+        small[0] = (first.0 as u32, first.1);
+        small[1] = (second.0 as u32, second.1);
+        let mut small_len = 2usize;
+        for (slot, entry) in self.slots.iter().enumerate().skip(next_slot) {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
+            }) else {
+                continue;
+            };
+            let aged = self.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                >= SINGLE_PREFILL_STARVATION_AGE_NS;
+            if aged {
+                aged_count += 1;
+            }
+            if small_len < SMALL_INLINE_CAP && slot <= u32::MAX as usize {
+                small[small_len] = (slot as u32, aged);
+                small_len += 1;
+            } else {
+                return self.collect_single_prefill_medium(
+                    kind,
+                    capacity,
+                    expected_request_kind,
+                    non_rescue_step,
+                    &small[..small_len],
+                    (slot, aged),
+                    aged_count,
+                    slot + 1,
+                );
+            }
+        }
+        let use_storm_srpt = non_rescue_step && aged_count >= 2;
+        let mut selector = SinglePrefillSelector::new(self, kind, capacity, use_storm_srpt);
+        selector.eval_u32_slice(self, &small[..small_len]);
+        selector.finish()
+    }
+
+    /// Tier-2 inline collector for [`Self::plan_single_prefill_for_proposal`] covering eligible
+    /// counts `65..=256` (`64 + 192 = 256` slots, matching C256 per-rank storms with a 1.5 KiB
+    /// buffer) before escalating to [`Self::collect_single_prefill_large`].
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_single_prefill_medium(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+        expected_request_kind: GraphKind,
+        non_rescue_step: bool,
+        prefix: &[(u32, bool)],
+        trigger: (usize, bool),
+        mut aged_count: usize,
+        next_slot: usize,
+    ) -> Option<(usize, usize)> {
+        const MEDIUM_INLINE_CAP: usize = 192;
+        if trigger.0 > u32::MAX as usize {
+            return self.collect_single_prefill_large(
+                kind,
+                capacity,
+                expected_request_kind,
+                non_rescue_step,
+                prefix,
+                &[],
+                trigger,
+                aged_count,
+                next_slot,
+            );
+        }
+        let mut medium = [(0u32, false); MEDIUM_INLINE_CAP];
+        medium[0] = (trigger.0 as u32, trigger.1);
+        let mut medium_len = 1usize;
+        for (slot, entry) in self.slots.iter().enumerate().skip(next_slot) {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
+            }) else {
+                continue;
+            };
+            let aged = self.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                >= SINGLE_PREFILL_STARVATION_AGE_NS;
+            if aged {
+                aged_count += 1;
+            }
+            if medium_len < MEDIUM_INLINE_CAP && slot <= u32::MAX as usize {
+                medium[medium_len] = (slot as u32, aged);
+                medium_len += 1;
+            } else {
+                return self.collect_single_prefill_large(
+                    kind,
+                    capacity,
+                    expected_request_kind,
+                    non_rescue_step,
+                    prefix,
+                    &medium[..medium_len],
+                    (slot, aged),
+                    aged_count,
+                    slot + 1,
+                );
+            }
+        }
+        let use_storm_srpt = non_rescue_step && aged_count >= 2;
+        let mut selector = SinglePrefillSelector::new(self, kind, capacity, use_storm_srpt);
+        selector.eval_u32_slice(self, prefix);
+        selector.eval_u32_slice(self, &medium[..medium_len]);
+        selector.finish()
+    }
+
+    /// Tier-3 inline collector for [`Self::plan_single_prefill_for_proposal`] covering eligible
+    /// counts `257..=512` (`64 + 192 + 256 = 512 = REQUEST_LANES` inline slots) before spilling
+    /// into a heap `Vec`, maintaining strictly ascending `slot` order across all slices.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_single_prefill_large(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+        expected_request_kind: GraphKind,
+        non_rescue_step: bool,
+        prefix_a: &[(u32, bool)],
+        prefix_b: &[(u32, bool)],
+        trigger: (usize, bool),
+        mut aged_count: usize,
+        next_slot: usize,
+    ) -> Option<(usize, usize)> {
+        const LARGE_INLINE_CAP: usize = 256;
+        let mut large = [(0u32, false); LARGE_INLINE_CAP];
+        let mut large_len = 0usize;
+        let mut overflow: Vec<(usize, bool)> = Vec::new();
+        if trigger.0 <= u32::MAX as usize {
+            large[0] = (trigger.0 as u32, trigger.1);
+            large_len = 1;
+        } else {
+            overflow.push(trigger);
+        }
+        for (slot, entry) in self.slots.iter().enumerate().skip(next_slot) {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
+            }) else {
+                continue;
+            };
+            let aged = self.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                >= SINGLE_PREFILL_STARVATION_AGE_NS;
+            if aged {
+                aged_count += 1;
+            }
+            if overflow.is_empty() && large_len < LARGE_INLINE_CAP && slot <= u32::MAX as usize {
+                large[large_len] = (slot as u32, aged);
+                large_len += 1;
+            } else {
+                overflow.push((slot, aged));
+            }
+        }
+        let use_storm_srpt = non_rescue_step && aged_count >= 2;
+        let mut selector = SinglePrefillSelector::new(self, kind, capacity, use_storm_srpt);
+        selector.eval_u32_slice(self, prefix_a);
+        selector.eval_u32_slice(self, prefix_b);
+        selector.eval_u32_slice(self, &large[..large_len]);
+        for (slot, aged) in overflow {
+            selector.eval_slot(self, slot, aged);
+        }
+        selector.finish()
+    }
+}
+
+/// Storm SRPT candidate for [`RequestScheduler::plan_single_prefill_for_proposal`].
+/// The comparison key is
+/// `(prefers, in_progress, completes_prompt, remaining, admission_order, Reverse(slot))`,
+/// so `Reverse(slot)` provides a total, iteration-order-independent tie-breaker preferring
+/// the lowest slot index; `work` is carried only as the winning payload.
+struct SinglePrefillSrptWinner {
+    prefers: bool,
+    in_progress: bool,
+    completes_prompt: bool,
+    remaining: std::cmp::Reverse<u64>,
+    admission_order: std::cmp::Reverse<u64>,
+    work: usize,
+    slot: usize,
+}
+
+/// Accumulates the winning `(work, slot)` pair across one or more eligible `(slot, aged)` slices
+/// for [`RequestScheduler::plan_single_prefill_for_proposal`] without iterator-chaining overhead.
+struct SinglePrefillSelector {
+    kind: GraphKind,
+    capacity: usize,
+    use_storm_srpt: bool,
+    is_standalone_full_main: bool,
+    max_prefill_cap: usize,
+    best: Option<(
+        bool,
+        bool,
+        bool,
+        std::cmp::Reverse<u64>,
+        bool,
+        usize,
+        std::cmp::Reverse<u64>,
+        usize,
+    )>,
+    best_srpt: Option<SinglePrefillSrptWinner>,
+}
+
+impl SinglePrefillSelector {
+    #[inline]
+    fn new(
+        scheduler: &RequestScheduler,
+        kind: GraphKind,
+        capacity: usize,
+        use_storm_srpt: bool,
+    ) -> Self {
+        Self {
+            kind,
+            capacity,
+            use_storm_srpt,
+            is_standalone_full_main: kind == GraphKind::Prefill
+                && !scheduler.terminal_prefill_catalog.is_empty()
+                && !scheduler.is_non_terminal_prefill(kind, capacity),
+            max_prefill_cap: scheduler.prefill_catalog.last().copied().unwrap_or(0),
+            best: None,
+            best_srpt: None,
+        }
+    }
+
+    #[inline]
+    fn eval_u32_slice(&mut self, scheduler: &RequestScheduler, entries: &[(u32, bool)]) {
+        for &(slot, aged) in entries {
+            self.eval_slot(scheduler, slot as usize, aged);
+        }
+    }
+
+    #[inline(always)]
+    fn eval_slot(&mut self, scheduler: &RequestScheduler, slot: usize, aged: bool) {
+        let r = scheduler.slots[slot].request.as_ref().unwrap();
+        let cut = scheduler.checkpoint_cut(r);
+        let work = scheduler.prefill_work_through(r, self.capacity, cut);
+        if work == 0 {
+            return;
+        }
+        let Some(through) = r.scheduled_consumed.checked_add(work as u64) else {
+            return;
+        };
+        if through > scheduler.limits.max_sequence_tokens as u64
+            || scheduler.pages_through(r, through) > r.reserved_pages.len()
+        {
+            return;
+        }
+        let next_stop = cut
+            .unwrap_or(r.prompt_tokens)
+            .min(r.prefill_limit())
+            .min(r.prompt_tokens) as u64;
+        let completes_stop = through >= next_stop;
+        let completes_prompt = through >= r.prompt_tokens as u64;
+        let terminal_only = scheduler.prefill_requires_terminal_completion(r, cut);
+        let resolved = scheduler.resolve_prefill_kind(r, self.capacity, work, cut);
+        if self.kind == GraphKind::Prefill && (terminal_only || resolved != GraphKind::Prefill) {
+            return;
+        }
+        // Standalone FullMainOnly `Prefill` shapes (for example, `prefill256` with no
+        // `terminal_prefill256` twin) serve stops that fit their capacity instead of
+        // slicing partial slivers off longer prompts covered by larger `EncoderOnly` graphs.
+        if self.is_standalone_full_main
+            && !completes_stop
+            && self.max_prefill_cap > self.capacity
+            && scheduler.prefill_work_through(r, self.max_prefill_cap, cut) > work
+        {
+            return;
+        }
+        let prefers =
+            resolved == self.kind || (self.kind == GraphKind::TerminalPrefill && terminal_only);
+        // Prefer finishing an already-started multi-chunk prefill over starting an
+        // unstarted request so a shared-prefix leader reaches its checkpoint cut and
+        // unlocks late-prefix rebinding for waiting peers without redundant prefill.
+        let in_progress = r.scheduled_consumed > r.prefix_tokens;
+        if self.use_storm_srpt {
+            let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+            let cand = SinglePrefillSrptWinner {
+                prefers,
+                in_progress,
+                completes_prompt,
+                remaining: std::cmp::Reverse(remaining),
+                admission_order: std::cmp::Reverse(r.admission_order),
+                work,
+                slot,
+            };
+            if self.best_srpt.as_ref().is_none_or(|b| {
+                (
+                    b.prefers,
+                    b.in_progress,
+                    b.completes_prompt,
+                    b.remaining,
+                    b.admission_order,
+                    std::cmp::Reverse(b.slot),
+                ) < (
+                    cand.prefers,
+                    cand.in_progress,
+                    cand.completes_prompt,
+                    cand.remaining,
+                    cand.admission_order,
+                    std::cmp::Reverse(cand.slot),
+                )
+            }) {
+                self.best_srpt = Some(cand);
+            }
+            return;
+        }
+        let age_order = std::cmp::Reverse(if aged { r.admission_order } else { 0 });
+        // Pre-starvation SRPT tie-break strictly for uncached cold prompts with no
+        // uncached interior message boundary ahead of `prefix_tokens`: `Reverse(0)`
+        // keeps cached-prefix turns and shared-preamble pioneers strictly ahead in
+        // baseline slot order while breaking equal-`work` ties among concurrent
+        // unshared cold arrivals by shortest remaining prompt tokens (`Reverse(remaining)`).
+        // `r.message_boundaries` is strictly ascending — enforced at admission
+        // (`helios/src/model/admission.rs:269`) — so `partition_point` locates
+        // the first boundary strictly past `r.prefix_tokens` in O(log B).
+        let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+        let unshared_cold = !aged && r.prefix_tokens == 0 && {
+            debug_assert!(r.message_boundaries.is_sorted());
+            let idx = r
+                .message_boundaries
+                .partition_point(|&b| (b as u64) <= r.prefix_tokens);
+            !r.message_boundaries
+                .get(idx)
+                .is_some_and(|&b| b < r.prompt_tokens)
+        };
+        let short_rem_tiebreak = std::cmp::Reverse(if unshared_cold { remaining } else { 0 });
+        if self.best.is_none_or(
+            |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_short, b_slot)| {
+                (
+                    prefers,
+                    in_progress,
+                    aged,
+                    age_order,
+                    completes_prompt,
+                    work,
+                    short_rem_tiebreak,
+                    std::cmp::Reverse(slot),
+                ) > (
+                    b_pref,
+                    b_prog,
+                    b_aged,
+                    b_order,
+                    b_complete,
+                    b_work,
+                    b_short,
+                    std::cmp::Reverse(b_slot),
+                )
+            },
+        ) {
+            self.best = Some((
+                prefers,
+                in_progress,
+                aged,
+                age_order,
+                completes_prompt,
+                work,
+                short_rem_tiebreak,
+                slot,
+            ));
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> Option<(usize, usize)> {
+        if let Some(b) = self.best_srpt {
+            Some((b.work, b.slot))
+        } else {
+            let (_, _, _, _, _, work, _, slot) = self.best?;
+            Some((work, slot))
+        }
+    }
+}
+
+impl RequestScheduler {
     /// Plans a multi-lane packed prefill (`Prefill` or `TerminalPrefill` with shared token
     /// rows) matching an explicit prepared graph shape.
     pub fn plan_packed_prefill(
@@ -7015,6 +7281,97 @@ mod policy_fast_path_tests {
         // 5. Empty eligible set returns None cleanly.
         let empty = build_c256_scheduler(64, 0, 0, 0);
         assert_all_shapes(&empty, "zero_prefillers");
+
+        // 6. Tier boundary coverage: 1 (fast path), 2, 64 (Tier-1 max), 65 (Tier-2 entry),
+        //    256 (Tier-2 max), 300 (Tier-3 inline without overflow), and synthetic >512 overflow
+        //    (`560` eligible slots, exercising the heap spill path with a winning candidate placed
+        //    inside the overflow region at slot > 512).
+        for (n_dec, n_pre) in [(64usize, 1usize), (64, 2), (64, 64), (64, 65), (0, 256)] {
+            let mut tiered = build_c256_scheduler(n_dec, n_pre, 0, 0);
+            tiered.submitted.0 = 0;
+            assert_all_shapes(&tiered, &format!("tier_rescue_{n_pre}"));
+            tiered.submitted.0 = 1;
+            assert_all_shapes(&tiered, &format!("tier_srpt_{n_pre}"));
+        }
+
+        let mut tier3 = build_c256_scheduler(0, 256, 0, 0);
+        let extra_t3 = build_c256_scheduler(0, 44, 0, 0);
+        for mut entry in extra_t3.slots {
+            if let Some(req) = entry.request.as_mut() {
+                let new_slot = tier3.slots.len();
+                req.handle.slot = new_slot as u32;
+                req.admission_order += new_slot as u64;
+                tier3.slots.push(entry);
+            }
+        }
+        assert_eq!(tier3.slots.len(), 300);
+        tier3.submitted.0 = 0;
+        assert_all_shapes(&tier3, "tier3_300_rescue");
+        tier3.submitted.0 = 1;
+        assert_all_shapes(&tier3, "tier3_300_srpt");
+
+        let mut overflow = build_c256_scheduler(0, 256, 0, 0);
+        let extra_a = build_c256_scheduler(0, 256, 0, 0);
+        let extra_b = build_c256_scheduler(0, 48, 0, 0);
+        for extra in [extra_a, extra_b] {
+            for mut entry in extra.slots {
+                if let Some(req) = entry.request.as_mut() {
+                    let new_slot = overflow.slots.len();
+                    req.handle.slot = new_slot as u32;
+                    req.admission_order += new_slot as u64;
+                    overflow.slots.push(entry);
+                }
+            }
+        }
+        assert_eq!(overflow.slots.len(), 560);
+        // Place a strictly winning in-progress + aged + shortest-remaining candidate in the
+        // overflow tail (> 512) so both rescue and storm-SRPT select a slot from the
+        // heap-overflow slice.
+        {
+            let tail = overflow.slots[550].request.as_mut().unwrap();
+            tail.prompt_tokens = 384;
+            tail.scheduled_consumed = 256;
+            tail.consumed_tokens = 256;
+            tail.prefix_tokens = 0;
+            tail.message_boundaries = vec![];
+            tail.admission_order = 0;
+            tail.accounting.last_progress_ns = overflow
+                .now_ns
+                .saturating_sub(SINGLE_PREFILL_STARVATION_AGE_NS + 10_000 * MS);
+        }
+        overflow.submitted.0 = 0;
+        assert_all_shapes(&overflow, "overflow_560_rescue");
+        let rescue_win = overflow
+            .plan_single_prefill_for_proposal(GraphKind::TerminalPrefill, 256)
+            .expect("overflow rescue should pick tail slot 550");
+        assert_eq!(rescue_win.0.step.lanes[0].request.slot, 550);
+        overflow.submitted.0 = 1;
+        assert_all_shapes(&overflow, "overflow_560_srpt");
+        let srpt_win = overflow
+            .plan_single_prefill_for_proposal(GraphKind::TerminalPrefill, 256)
+            .expect("overflow SRPT should pick tail slot 550");
+        assert_eq!(srpt_win.0.step.lanes[0].request.slot, 550);
+
+        // 7. Exact storm-SRPT tie-break across Tier-2 vs overflow: duplicate slot 550's key at
+        //    slot 540 (still in overflow) and verify the lowest slot (`540`) wins deterministically.
+        {
+            let earlier = overflow.slots[540].request.as_mut().unwrap();
+            earlier.prompt_tokens = 384;
+            earlier.scheduled_consumed = 256;
+            earlier.consumed_tokens = 256;
+            earlier.prefix_tokens = 0;
+            earlier.message_boundaries = vec![];
+            earlier.admission_order = 0;
+            earlier.accounting.last_progress_ns = overflow
+                .now_ns
+                .saturating_sub(SINGLE_PREFILL_STARVATION_AGE_NS + 10_000 * MS);
+        }
+        overflow.submitted.0 = 1;
+        assert_all_shapes(&overflow, "overflow_560_srpt_tie");
+        let tie_win = overflow
+            .plan_single_prefill_for_proposal(GraphKind::TerminalPrefill, 256)
+            .expect("overflow SRPT tie should pick lower slot 540");
+        assert_eq!(tie_win.0.step.lanes[0].request.slot, 540);
     }
 
     #[test]
@@ -7238,9 +7595,19 @@ mod policy_fast_path_tests {
             );
         }
 
-        // 6. plan_single_prefill_for_proposal across single-prefill shapes at C256 (192 prefillers)
-        {
-            let mut s = build_c256_scheduler(32, 192, 16, 16);
+        // 6. plan_single_prefill_for_proposal across small/medium/storm concurrency at C256
+        for &(label, n_dec, n_pre, iters) in &[
+            (
+                "plan_single_prefill_c256_0pre",
+                256usize,
+                0usize,
+                4_000usize,
+            ),
+            ("plan_single_prefill_c256_1pre", 255, 1, 4_000),
+            ("plan_single_prefill_c256_32pre", 192, 32, 1_000),
+            ("plan_single_prefill_c256_192pre", 32, 192, 400),
+        ] {
+            let mut s = build_c256_scheduler(n_dec, n_pre, 0, 0);
             s.submitted.0 = 0; // exercise non-SRPT boundary tie-break + rescue paths
             let _scope = s.checkpoint_planning_scope();
             let shapes = [
@@ -7251,7 +7618,6 @@ mod policy_fast_path_tests {
                 (GraphKind::TerminalPrefill, 1024),
                 (GraphKind::TerminalPrefill, 4096),
             ];
-            let iters = 400usize;
             let t0 = Instant::now();
             let mut ref_toks = 0usize;
             for _ in 0..iters {
@@ -7275,7 +7641,7 @@ mod policy_fast_path_tests {
             let opt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             assert_eq!(black_box(ref_toks), black_box(opt_toks));
             println!(
-                "| plan_single_prefill_proposal_c256 | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
+                "| {label} | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
                 ref_us / opt_us.max(1e-9)
             );
         }
