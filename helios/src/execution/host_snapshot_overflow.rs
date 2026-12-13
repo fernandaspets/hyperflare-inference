@@ -820,6 +820,89 @@ fn resolve_snapshot_graph_binding(
     })
 }
 
+/// Maximum `host_rows` serviced by the dense generation-stamped `HostSlotIndex`
+/// (covers all production pools up to `MAX_HOST_SNAPSHOT_ROWS_PER_RANK = 16,384`).
+const DENSE_HOST_SLOT_INDEX_LIMIT: usize = 65_536;
+/// Steady-state retained length of `HostSlotIndex` vectors (`4,096` entries = 16 KiB per Vec)
+/// after a sustained streak of small-slot batches.
+const DENSE_HOST_SLOT_RETAIN_CAP: usize = 4_096;
+/// Number of consecutive successful dense batches with `max_slot < DENSE_HOST_SLOT_RETAIN_CAP`
+/// required before shrinking an oversized `HostSlotIndex` back to `DENSE_HOST_SLOT_RETAIN_CAP`.
+/// Rejected batches do not advance the shrink streak.
+const DENSE_HOST_SLOT_SHRINK_STREAK: u32 = 64;
+/// Inline linear dedup threshold below which a scan over `scratch_unique_slots`
+/// stays in L1/registers without touching `HostSlotIndex`.
+const INLINE_DEDUP_LIMIT: usize = 8;
+
+/// Reusable generation-stamped O(1) lookup table mapping `host_slot -> (seen_gen, sorted_idx)`
+/// for `HostSnapshotRewriter::prepare_step`, with bounded hysteresis shrink.
+#[derive(Default)]
+struct HostSlotIndex {
+    epoch: u32,
+    gens: Vec<u32>,
+    sorted_idx: Vec<u32>,
+    small_streak: u32,
+}
+
+impl HostSlotIndex {
+    #[inline]
+    fn next_epoch(&mut self) -> u32 {
+        let next = self.epoch.wrapping_add(1);
+        if next == 0 {
+            self.gens.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch = next;
+        }
+        self.epoch
+    }
+
+    #[inline]
+    fn ensure_gens(&mut self, slot: usize, limit: usize) {
+        if slot >= self.gens.len() {
+            let cap = limit.min(DENSE_HOST_SLOT_INDEX_LIMIT);
+            let grown = (slot + 1)
+                .next_power_of_two()
+                .clamp(cap.min(256), cap)
+                .max(slot + 1);
+            self.gens.resize(grown, 0);
+        }
+    }
+
+    #[inline]
+    fn ensure_sorted_idx(&mut self) {
+        if self.sorted_idx.len() < self.gens.len() {
+            self.sorted_idx.resize(self.gens.len(), 0);
+        }
+    }
+
+    #[inline]
+    fn finish_batch(&mut self, max_slot: usize) {
+        let oversized = self.gens.capacity() > DENSE_HOST_SLOT_RETAIN_CAP
+            || self.sorted_idx.capacity() > DENSE_HOST_SLOT_RETAIN_CAP;
+        if oversized && max_slot < DENSE_HOST_SLOT_RETAIN_CAP {
+            self.small_streak = self.small_streak.saturating_add(1);
+            if self.small_streak >= DENSE_HOST_SLOT_SHRINK_STREAK {
+                if self.gens.len() > DENSE_HOST_SLOT_RETAIN_CAP {
+                    self.gens.truncate(DENSE_HOST_SLOT_RETAIN_CAP);
+                }
+                if self.gens.capacity() > DENSE_HOST_SLOT_RETAIN_CAP {
+                    self.gens.shrink_to(DENSE_HOST_SLOT_RETAIN_CAP);
+                }
+                if self.sorted_idx.len() > DENSE_HOST_SLOT_RETAIN_CAP {
+                    self.sorted_idx.truncate(DENSE_HOST_SLOT_RETAIN_CAP);
+                }
+                if self.sorted_idx.capacity() > DENSE_HOST_SLOT_RETAIN_CAP {
+                    self.sorted_idx.shrink_to(DENSE_HOST_SLOT_RETAIN_CAP);
+                }
+                self.small_streak = 0;
+            }
+        } else {
+            self.small_streak = 0;
+        }
+    }
+}
+
 /// Pure-CPU upload rewriter and DMA planner shared between the CUDA runtime pool and CPU tests.
 pub(crate) struct HostSnapshotRewriter {
     state_pool_address: usize,
@@ -837,10 +920,8 @@ pub(crate) struct HostSnapshotRewriter {
     scratch_unique_slots: Vec<u32>,
     scratch_copies: Vec<RowTransfer>,
     scratch_runs: Vec<RowTransferRun>,
-    /// Pre-validated `(frame_input_offset, encoded_le_bytes)` writes populated
-    /// before Pass 2 mutates `frame_input`, making `prepare_step` strictly atomic
-    /// against any offset or integer-width error.
-    scratch_encoded_writes: Vec<(usize, [u8; 8])>,
+    /// Reusable O(1) generation-stamped host-slot dedup and sorted-index table.
+    slot_index: HostSlotIndex,
 }
 
 impl HostSnapshotRewriter {
@@ -861,7 +942,7 @@ impl HostSnapshotRewriter {
             scratch_unique_slots: Vec::with_capacity(cap),
             scratch_copies: Vec::with_capacity(cap),
             scratch_runs: Vec::with_capacity(cap),
-            scratch_encoded_writes: Vec::with_capacity(cap),
+            slot_index: HostSlotIndex::default(),
         }
     }
 
@@ -967,7 +1048,6 @@ impl HostSnapshotRewriter {
         self.scratch_unique_slots.clear();
         self.scratch_copies.clear();
         self.scratch_runs.clear();
-        self.scratch_encoded_writes.clear();
 
         let direction = match kind {
             GraphKind::Restore => HostTransferDirection::HostToDevice,
@@ -980,46 +1060,121 @@ impl HostSnapshotRewriter {
             }
         };
 
-        // Pass 1: validate every lane's host slot, reject duplicate Snapshot
-        // destinations, deduplicate Restore sources, and enforce transfer-row
-        // capacity BEFORE mutating any staged `frame_input` byte.
-        for lane in 0..live_rows {
-            let offset = binding.state_row_host_offset + lane * state_elem_size;
-            let raw_row = read_int_le(frame_input, offset, binding.state_row_dtype)?;
-            let virtual_row = u32::try_from(raw_row).map_err(|_| {
-                Error::execution(ExecutionError::Upload, "negative state row in snapshot step")
-            })?;
-            let host_slot = virtual_row.checked_sub(self.execution_rows).ok_or_else(|| {
-                Error::execution(
-                    ExecutionError::Upload,
-                    "snapshot/restore state row points into live execution rows",
-                )
-            })?;
-            if host_slot >= self.geometry.host_rows() {
+        if live_rows == 0 {
+            return Ok(PreparedHostTransfer {
+                direction,
+                copies: &self.scratch_copies,
+                runs: &self.scratch_runs,
+            });
+        }
+
+        let state_offset = binding.state_row_host_offset;
+        let state_dtype = binding.state_row_dtype;
+        let host_rows = self.geometry.host_rows();
+        let execution_rows = self.execution_rows;
+
+        // Hoist the full `state_row` frame slice bounds + integer-dtype check once when valid.
+        // If the slice is truncated, overflowing, or an unsupported dtype, validate lane-by-lane
+        // to preserve exact error precedence before failing closed without mutating `frame_input`.
+        let state_end = match state_offset
+            .checked_add(required_state_bytes)
+            .filter(|&end| {
+                end <= frame_input.len() && matches!(state_dtype, Dtype::Int32 | Dtype::Int64)
+            }) {
+            Some(end) => end,
+            None => {
+                for lane in 0..live_rows {
+                    let offset = state_offset.saturating_add(lane * state_elem_size);
+                    let raw_row = read_int_le(frame_input, offset, state_dtype)?;
+                    let host_slot = validate_host_slot(raw_row, execution_rows, host_rows)?;
+                    match direction {
+                        HostTransferDirection::HostToDevice => {
+                            if !self.scratch_unique_slots.contains(&host_slot) {
+                                self.scratch_unique_slots.push(host_slot);
+                            }
+                        }
+                        HostTransferDirection::DeviceToHost => {
+                            if self.scratch_unique_slots.contains(&host_slot) {
+                                return Err(Error::execution(
+                                    ExecutionError::Upload,
+                                    "duplicate destination host snapshot slot in single Snapshot batch",
+                                ));
+                            }
+                            self.scratch_unique_slots.push(host_slot);
+                        }
+                    }
+                }
                 return Err(Error::execution(
                     ExecutionError::Upload,
-                    "snapshot/restore host slot exceeds allocated host overflow pool",
+                    "staged input offset out of bounds",
                 ));
             }
+        };
+
+        // Pass 1: validate every lane's host slot, reject duplicate Snapshot destinations,
+        // deduplicate Restore sources in O(1) via `HostSlotIndex` (inline scan for `<= 8` lanes),
+        // and track whether the unique stream arrived strictly ascending BEFORE mutating any
+        // byte of `frame_input`.
+        let state_bytes: &[u8] = &frame_input[state_offset..state_end];
+        let use_dense_index =
+            live_rows > INLINE_DEDUP_LIMIT && (host_rows as usize) <= DENSE_HOST_SLOT_INDEX_LIMIT;
+        let use_sparse_set = live_rows > INLINE_DEDUP_LIMIT && !use_dense_index;
+        let dense_gen = if use_dense_index {
+            self.slot_index.next_epoch()
+        } else {
+            0
+        };
+        let mut sparse_seen = if use_sparse_set {
+            std::collections::HashSet::with_capacity(live_rows)
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        let mut unique_ascending = true;
+        let mut prev_unique = 0u32;
+        let mut max_seen_slot = 0usize;
+
+        for lane in 0..live_rows {
+            let raw_row = read_checked_int_le(state_bytes, lane, state_dtype);
+            let host_slot = validate_host_slot(raw_row, execution_rows, host_rows)?;
             self.scratch_lane_slots.push(host_slot);
-            match direction {
-                HostTransferDirection::HostToDevice => {
-                    if !self.scratch_unique_slots.contains(&host_slot) {
-                        self.scratch_unique_slots.push(host_slot);
-                    }
+
+            let is_dup = if use_dense_index {
+                let s = host_slot as usize;
+                self.slot_index.ensure_gens(s, host_rows as usize);
+                if s > max_seen_slot {
+                    max_seen_slot = s;
                 }
-                HostTransferDirection::DeviceToHost => {
-                    if self.scratch_unique_slots.contains(&host_slot) {
-                        return Err(Error::execution(
-                            ExecutionError::Upload,
-                            "duplicate destination host snapshot slot in single Snapshot batch",
-                        ));
-                    }
-                    self.scratch_unique_slots.push(host_slot);
+                if self.slot_index.gens[s] == dense_gen {
+                    true
+                } else {
+                    self.slot_index.gens[s] = dense_gen;
+                    false
                 }
+            } else if use_sparse_set {
+                !sparse_seen.insert(host_slot)
+            } else {
+                self.scratch_unique_slots.contains(&host_slot)
+            };
+
+            if is_dup {
+                if direction == HostTransferDirection::DeviceToHost {
+                    return Err(Error::execution(
+                        ExecutionError::Upload,
+                        "duplicate destination host snapshot slot in single Snapshot batch",
+                    ));
+                }
+            } else {
+                if !self.scratch_unique_slots.is_empty() && host_slot <= prev_unique {
+                    unique_ascending = false;
+                }
+                prev_unique = host_slot;
+                self.scratch_unique_slots.push(host_slot);
             }
         }
-        if self.scratch_unique_slots.len() > self.transfer_state_rows.len() {
+
+        let unique_len = self.scratch_unique_slots.len();
+        if unique_len > self.transfer_state_rows.len() {
             return Err(Error::execution(
                 ExecutionError::Capacity,
                 match direction {
@@ -1033,23 +1188,56 @@ impl HostSnapshotRewriter {
             ));
         }
 
+        // Pre-validate `i32` encoding capacity ONCE using the largest carved GPU row in
+        // `self.transfer_state_rows[..unique_len]` (sorted ascending) BEFORE mutating any
+        // byte of `frame_input`, so Pass 2 is strictly atomic and infallible.
+        if state_dtype == Dtype::Int32
+            && i32::try_from(self.transfer_state_rows[unique_len - 1]).is_err()
+        {
+            return Err(Error::execution(
+                ExecutionError::Upload,
+                "physical state row exceeds i32",
+            ));
+        }
+
         // Pair sorted ascending unique `host_slot`s with sorted ascending carved
         // `gpu_state_row`s so sequential host slots coalesce into contiguous
         // multi-row `cuMemcpy{HtoD,DtoH}Async_v2` DMAs even under scrambled lane order.
-        self.scratch_unique_slots.sort_unstable();
-        for (&host_slot, &gpu_state_row) in self
+        if !unique_ascending {
+            self.scratch_unique_slots.sort_unstable();
+        }
+        let ascending_identity = unique_ascending && unique_len == live_rows;
+        let populate_dense_map = use_dense_index && !ascending_identity;
+        if populate_dense_map {
+            self.slot_index.ensure_sorted_idx();
+        }
+        let mut sparse_map = if use_sparse_set && !ascending_identity {
+            std::collections::HashMap::with_capacity(unique_len)
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let chunk_rows = self.geometry.chunk_rows();
+        let mut last_chunk = usize::MAX;
+        for (idx, (&host_slot, &gpu_state_row)) in self
             .scratch_unique_slots
             .iter()
             .zip(self.transfer_state_rows.iter())
+            .enumerate()
         {
+            if populate_dense_map {
+                self.slot_index.sorted_idx[host_slot as usize] = idx as u32;
+            } else if use_sparse_set && !ascending_identity {
+                sparse_map.insert(host_slot, idx);
+            }
             self.scratch_copies.push(RowTransfer {
                 host_slot,
                 gpu_state_row,
             });
-            let slot_chunk = (host_slot as usize) / self.geometry.chunk_rows();
+            let slot_chunk = (host_slot as usize) / chunk_rows;
             match self.scratch_runs.last_mut() {
                 Some(last)
-                    if ((last.host_slot as usize) / self.geometry.chunk_rows()) == slot_chunk
+                    if last_chunk == slot_chunk
                         && last.host_slot.checked_add(last.row_count as u32) == Some(host_slot)
                         && last.gpu_state_row.checked_add(last.row_count as u32)
                             == Some(gpu_state_row) =>
@@ -1057,6 +1245,7 @@ impl HostSnapshotRewriter {
                     last.row_count += 1;
                 }
                 _ => {
+                    last_chunk = slot_chunk;
                     self.scratch_runs.push(RowTransferRun {
                         host_slot,
                         gpu_state_row,
@@ -1066,35 +1255,41 @@ impl HostSnapshotRewriter {
             }
         }
 
-        // Precompute and validate every Pass-2 write (offset bounds and integer
-        // width encoding) BEFORE mutating any staged `frame_input` byte so any
-        // error leaves `frame_input` completely unmodified.
-        for (lane, &host_slot) in self.scratch_lane_slots.iter().enumerate() {
-            let idx = self
-                .scratch_unique_slots
-                .binary_search(&host_slot)
-                .expect("validated host_slot must exist in scratch_unique_slots");
-            let gpu_state_row = self.transfer_state_rows[idx];
-            let offset = binding.state_row_host_offset + lane * state_elem_size;
-            let end = offset.checked_add(state_elem_size).ok_or_else(|| {
-                Error::execution(ExecutionError::Upload, "staged input offset overflow")
-            })?;
-            if end > frame_input.len() {
-                return Err(Error::execution(
-                    ExecutionError::Upload,
-                    "staged input offset out of bounds",
-                ));
+        // Pass 2 (infallible, bounds & i32 range validated above): rewrite staged lane rows
+        // directly into `frame_input[state_offset..state_end]` without intermediate copies.
+        let state_out: &mut [u8] = &mut frame_input[state_offset..state_end];
+        if ascending_identity {
+            for (lane, &gpu_state_row) in self.transfer_state_rows[..live_rows].iter().enumerate() {
+                write_checked_int_le(state_out, lane, state_dtype, gpu_state_row);
             }
-            let (encoded, encoded_len) =
-                encode_int_le(binding.state_row_dtype, i64::from(gpu_state_row))?;
-            debug_assert_eq!(encoded_len, state_elem_size);
-            self.scratch_encoded_writes.push((offset, encoded));
+        } else if populate_dense_map {
+            let sorted_idx = &self.slot_index.sorted_idx;
+            for (lane, &host_slot) in self.scratch_lane_slots.iter().enumerate() {
+                let idx = sorted_idx[host_slot as usize] as usize;
+                let gpu_state_row = self.transfer_state_rows[idx];
+                write_checked_int_le(state_out, lane, state_dtype, gpu_state_row);
+            }
+        } else if use_sparse_set {
+            for (lane, &host_slot) in self.scratch_lane_slots.iter().enumerate() {
+                let idx = sparse_map[&host_slot];
+                let gpu_state_row = self.transfer_state_rows[idx];
+                write_checked_int_le(state_out, lane, state_dtype, gpu_state_row);
+            }
+        } else {
+            for (lane, &host_slot) in self.scratch_lane_slots.iter().enumerate() {
+                let idx = self
+                    .scratch_unique_slots
+                    .binary_search(&host_slot)
+                    .expect("validated host_slot must exist in scratch_unique_slots");
+                let gpu_state_row = self.transfer_state_rows[idx];
+                write_checked_int_le(state_out, lane, state_dtype, gpu_state_row);
+            }
         }
 
-        // Pass 2 (infallible): apply all pre-validated lane rewrites in place.
-        for &(offset, ref encoded) in &self.scratch_encoded_writes {
-            frame_input[offset..offset + state_elem_size]
-                .copy_from_slice(&encoded[..state_elem_size]);
+        // Advance/reset the hysteresis shrink streak only on completed dense batches so
+        // partial `max_seen_slot` values from rejected batches never trigger premature shrink.
+        if use_dense_index {
+            self.slot_index.finish_batch(max_seen_slot);
         }
 
         Ok(PreparedHostTransfer {
@@ -1102,6 +1297,61 @@ impl HostSnapshotRewriter {
             copies: &self.scratch_copies,
             runs: &self.scratch_runs,
         })
+    }
+}
+
+#[inline]
+fn validate_host_slot(raw_row: i64, execution_rows: u32, host_rows: u32) -> Result<u32> {
+    let virtual_row = u32::try_from(raw_row).map_err(|_| {
+        Error::execution(
+            ExecutionError::Upload,
+            "negative state row in snapshot step",
+        )
+    })?;
+    let host_slot = virtual_row.checked_sub(execution_rows).ok_or_else(|| {
+        Error::execution(
+            ExecutionError::Upload,
+            "snapshot/restore state row points into live execution rows",
+        )
+    })?;
+    if host_slot >= host_rows {
+        return Err(Error::execution(
+            ExecutionError::Upload,
+            "snapshot/restore host slot exceeds allocated host overflow pool",
+        ));
+    }
+    Ok(host_slot)
+}
+
+#[inline]
+fn read_checked_int_le(state_bytes: &[u8], lane: usize, dtype: Dtype) -> i64 {
+    match dtype {
+        Dtype::Int32 => {
+            let off = lane * 4;
+            i64::from(i32::from_le_bytes(
+                state_bytes[off..off + 4].try_into().unwrap(),
+            ))
+        }
+        Dtype::Int64 => {
+            let off = lane * 8;
+            i64::from_le_bytes(state_bytes[off..off + 8].try_into().unwrap())
+        }
+        _ => unreachable!("dtype validated before entering checked slice path"),
+    }
+}
+
+#[inline]
+fn write_checked_int_le(state_out: &mut [u8], lane: usize, dtype: Dtype, gpu_state_row: u32) {
+    match dtype {
+        Dtype::Int32 => {
+            let off = lane * 4;
+            state_out[off..off + 4].copy_from_slice(&(gpu_state_row as i32).to_le_bytes());
+        }
+        Dtype::Int64 => {
+            let off = lane * 8;
+            state_out[off..off + 8].copy_from_slice(&i64::from(gpu_state_row).to_le_bytes());
+        }
+        _ => unreachable!("dtype validated before entering checked slice path"),
     }
 }
 
@@ -1497,6 +1747,7 @@ fn read_int_le(bytes: &[u8], offset: usize, dtype: Dtype) -> Result<i64> {
     }
 }
 
+#[cfg(test)]
 fn encode_int_le(dtype: Dtype, value: i64) -> Result<([u8; 8], usize)> {
     let mut out = [0u8; 8];
     match dtype {
@@ -3047,5 +3298,854 @@ Max locked memory         67108864             67108864             bytes
         assert!(!vmm_plan.is_dedicated_unaliased());
         assert_eq!(ensure_overflow_activated(&vmm_plan, false).unwrap(), false);
         assert_eq!(ensure_overflow_activated(&vmm_plan, true).unwrap(), true);
+    }
+
+    /// Verbatim pre-change `prepare_step` oracle for differential parity verification.
+    fn legacy_prepare_step(
+        rewriter: &HostSnapshotRewriter,
+        graph_index: usize,
+        kind: GraphKind,
+        uploads: &[Upload<'_>],
+        frame_input: &mut [u8],
+    ) -> Result<(HostTransferDirection, Vec<RowTransfer>, Vec<RowTransferRun>)> {
+        let binding = rewriter
+            .bindings
+            .get(graph_index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "host snapshot overflow lacks resolved graph binding",
+                )
+            })?;
+        if binding.kind != kind {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "host snapshot overflow graph kind mismatch",
+            ));
+        }
+        let live_elem_size = binding.live_rows_dtype.size();
+        let state_elem_size = binding.state_row_dtype.size();
+        let has_live = uploads.iter().any(|u| {
+            u.buffer == binding.live_rows_buffer && u.offset == 0 && u.bytes.len() == live_elem_size
+        });
+        if !has_live {
+            return Err(Error::execution(
+                ExecutionError::Upload,
+                "host snapshot overflow requires a full scalar live_rows upload",
+            ));
+        }
+        let live_rows_raw = read_int_le(
+            frame_input,
+            binding.live_rows_host_offset,
+            binding.live_rows_dtype,
+        )?;
+        let live_rows = usize::try_from(live_rows_raw).map_err(|_| {
+            Error::execution(
+                ExecutionError::Upload,
+                "negative live_rows in snapshot step",
+            )
+        })?;
+        if live_rows > binding.batch_capacity {
+            return Err(Error::execution(
+                ExecutionError::Upload,
+                "live_rows exceeds graph batch capacity in snapshot step",
+            ));
+        }
+        let required_state_bytes = live_rows
+            .checked_mul(state_elem_size)
+            .ok_or_else(|| Error::execution(ExecutionError::Upload, "state row byte overflow"))?;
+        if live_rows > 0 {
+            let has_state = uploads.iter().any(|u| {
+                u.buffer == binding.state_row_buffer
+                    && u.offset == 0
+                    && u.bytes.len() >= required_state_bytes
+            });
+            if !has_state {
+                return Err(Error::execution(
+                    ExecutionError::Upload,
+                    "host snapshot overflow requires state-row uploads covering all live rows",
+                ));
+            }
+        }
+        let direction = match kind {
+            GraphKind::Restore => HostTransferDirection::HostToDevice,
+            GraphKind::Snapshot => HostTransferDirection::DeviceToHost,
+            _ => {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "host snapshot overflow only handles Snapshot and Restore graphs",
+                ));
+            }
+        };
+        let mut lane_slots = Vec::new();
+        let mut unique_slots = Vec::new();
+        for lane in 0..live_rows {
+            let offset = binding.state_row_host_offset + lane * state_elem_size;
+            let raw_row = read_int_le(frame_input, offset, binding.state_row_dtype)?;
+            let virtual_row = u32::try_from(raw_row).map_err(|_| {
+                Error::execution(
+                    ExecutionError::Upload,
+                    "negative state row in snapshot step",
+                )
+            })?;
+            let host_slot = virtual_row
+                .checked_sub(rewriter.execution_rows)
+                .ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Upload,
+                        "snapshot/restore state row points into live execution rows",
+                    )
+                })?;
+            if host_slot >= rewriter.geometry.host_rows() {
+                return Err(Error::execution(
+                    ExecutionError::Upload,
+                    "snapshot/restore host slot exceeds allocated host overflow pool",
+                ));
+            }
+            lane_slots.push(host_slot);
+            match direction {
+                HostTransferDirection::HostToDevice => {
+                    if !unique_slots.contains(&host_slot) {
+                        unique_slots.push(host_slot);
+                    }
+                }
+                HostTransferDirection::DeviceToHost => {
+                    if unique_slots.contains(&host_slot) {
+                        return Err(Error::execution(
+                            ExecutionError::Upload,
+                            "duplicate destination host snapshot slot in single Snapshot batch",
+                        ));
+                    }
+                    unique_slots.push(host_slot);
+                }
+            }
+        }
+        if unique_slots.len() > rewriter.transfer_state_rows.len() {
+            return Err(Error::execution(
+                ExecutionError::Capacity,
+                match direction {
+                    HostTransferDirection::HostToDevice => {
+                        "restore batch exceeds carved GPU transfer rows"
+                    }
+                    HostTransferDirection::DeviceToHost => {
+                        "snapshot batch exceeds carved GPU transfer rows"
+                    }
+                },
+            ));
+        }
+        unique_slots.sort_unstable();
+        let mut copies = Vec::with_capacity(unique_slots.len());
+        let mut runs: Vec<RowTransferRun> = Vec::new();
+        for (&host_slot, &gpu_state_row) in
+            unique_slots.iter().zip(rewriter.transfer_state_rows.iter())
+        {
+            copies.push(RowTransfer {
+                host_slot,
+                gpu_state_row,
+            });
+            let slot_chunk = (host_slot as usize) / rewriter.geometry.chunk_rows();
+            match runs.last_mut() {
+                Some(last)
+                    if ((last.host_slot as usize) / rewriter.geometry.chunk_rows())
+                        == slot_chunk
+                        && last.host_slot.checked_add(last.row_count as u32) == Some(host_slot)
+                        && last.gpu_state_row.checked_add(last.row_count as u32)
+                            == Some(gpu_state_row) =>
+                {
+                    last.row_count += 1;
+                }
+                _ => runs.push(RowTransferRun {
+                    host_slot,
+                    gpu_state_row,
+                    row_count: 1,
+                }),
+            }
+        }
+        let mut encoded_writes = Vec::with_capacity(lane_slots.len());
+        for (lane, &host_slot) in lane_slots.iter().enumerate() {
+            let idx = unique_slots
+                .binary_search(&host_slot)
+                .expect("validated host_slot must exist");
+            let gpu_state_row = rewriter.transfer_state_rows[idx];
+            let offset = binding.state_row_host_offset + lane * state_elem_size;
+            let end = offset.checked_add(state_elem_size).ok_or_else(|| {
+                Error::execution(ExecutionError::Upload, "staged input offset overflow")
+            })?;
+            if end > frame_input.len() {
+                return Err(Error::execution(
+                    ExecutionError::Upload,
+                    "staged input offset out of bounds",
+                ));
+            }
+            let (encoded, encoded_len) =
+                encode_int_le(binding.state_row_dtype, i64::from(gpu_state_row))?;
+            debug_assert_eq!(encoded_len, state_elem_size);
+            encoded_writes.push((offset, encoded));
+        }
+        for &(offset, ref encoded) in &encoded_writes {
+            frame_input[offset..offset + state_elem_size]
+                .copy_from_slice(&encoded[..state_elem_size]);
+        }
+        Ok((direction, copies, runs))
+    }
+
+    fn synthetic_rewriter(
+        batch_cap: usize,
+        transfer_rows: Vec<u32>,
+        host_rows: u32,
+        chunk_rows: usize,
+        state_dtype: Dtype,
+    ) -> HostSnapshotRewriter {
+        let state_offset = 16usize;
+        let plan = HostSnapshotPlan {
+            state_pool_address: 0x1000_0000,
+            row_bytes: 64,
+            execution_rows: 128,
+            physical_rows: 128 + transfer_rows.len() as u32 + 4,
+            transfer_state_rows: transfer_rows,
+            usable_kv_pages: 4096,
+            target_host_rows: host_rows,
+            dedicated_unaliased: false,
+            max_scheduled_batch: batch_cap,
+            bindings: vec![
+                Some(ResolvedGraphBinding {
+                    kind: GraphKind::Snapshot,
+                    batch_capacity: batch_cap,
+                    state_row_buffer: "dst_rows".to_owned(),
+                    state_row_host_offset: state_offset,
+                    state_row_dtype: state_dtype,
+                    live_rows_buffer: "live_rows".to_owned(),
+                    live_rows_host_offset: 0,
+                    live_rows_dtype: Dtype::Int32,
+                }),
+                Some(ResolvedGraphBinding {
+                    kind: GraphKind::Restore,
+                    batch_capacity: batch_cap,
+                    state_row_buffer: "src_rows".to_owned(),
+                    state_row_host_offset: state_offset,
+                    state_row_dtype: state_dtype,
+                    live_rows_buffer: "live_rows".to_owned(),
+                    live_rows_host_offset: 0,
+                    live_rows_dtype: Dtype::Int32,
+                }),
+            ],
+        };
+        HostSnapshotRewriter::from_plan(&plan, HostChunkGeometry::new(host_rows, chunk_rows))
+    }
+
+    #[test]
+    fn prepare_step_matches_legacy_oracle_across_modes_dtypes_errors_wrap_and_hysteresis() {
+        let mut rng = 0xD15E_A5E5_1234_5678u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        // 1. Randomized parity across Int32/Int64, sub-256 partial pools (64/128/255),
+        //    inline (<=8), dense (<=65536), and sparse (>65536), covering ascending,
+        //    scrambled, deduplicated Restore, duplicate Snapshot error, OOB, negative row,
+        //    live row, capacity overflow, and truncated frame error precedence.
+        for &(host_rows, dtype) in &[
+            (64u32, Dtype::Int64),
+            (128u32, Dtype::Int64),
+            (255u32, Dtype::Int32),
+            (256u32, Dtype::Int32),
+            (16_384u32, Dtype::Int64),
+            ((DENSE_HOST_SLOT_INDEX_LIMIT as u32) + 512, Dtype::Int64),
+        ] {
+            let transfer_rows: Vec<u32> = (0..128u32)
+                .map(|i| 128 + if i >= 64 { i + 3 } else { i })
+                .collect();
+            let mut rewriter = synthetic_rewriter(256, transfer_rows, host_rows, 64, dtype);
+            let elem_sz = dtype.size();
+
+            for case in 0..80usize {
+                let kind = if case % 2 == 0 {
+                    GraphKind::Snapshot
+                } else {
+                    GraphKind::Restore
+                };
+                let gidx = usize::from(kind == GraphKind::Restore);
+                let live_rows = match case % 8 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 8,
+                    3 => 9,
+                    4 => 32,
+                    5 => 96,
+                    6 => 140, // triggers capacity error on unique Snapshot, deduplicated Ok on Restore
+                    _ => (next_u64() as usize) % 128,
+                };
+                let ascending = case % 5 == 0;
+                let inject_err = case % 11 == 0 && live_rows > 0;
+                let truncate_frame = case % 17 == 0 && live_rows > 2;
+
+                let mut raw_slots: Vec<i64> = Vec::with_capacity(live_rows);
+                if ascending {
+                    let base = (next_u64() as u32)
+                        % (host_rows.saturating_sub(live_rows as u32 + 4).max(1));
+                    for l in 0..live_rows {
+                        raw_slots.push(i64::from(128 + base + l as u32));
+                    }
+                } else {
+                    let domain = if kind == GraphKind::Restore && live_rows > 100 {
+                        48u32
+                    } else {
+                        host_rows
+                    };
+                    for _ in 0..live_rows {
+                        raw_slots.push(i64::from(128 + ((next_u64() as u32) % domain)));
+                    }
+                }
+                if inject_err {
+                    let pos = (next_u64() as usize) % live_rows;
+                    raw_slots[pos] = match (case / 11) % 4 {
+                        0 => -1,
+                        1 => 127, // live execution row
+                        2 => i64::from(128 + host_rows),
+                        _ => raw_slots[0], // duplicate for Snapshot
+                    };
+                }
+
+                let live_bytes = (live_rows as i32).to_le_bytes();
+                let mut state_bytes = Vec::with_capacity(live_rows * elem_sz);
+                for &v in &raw_slots {
+                    if dtype == Dtype::Int32 {
+                        state_bytes.extend_from_slice(&(v as i32).to_le_bytes());
+                    } else {
+                        state_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                let frame_len = if truncate_frame {
+                    16 + (live_rows - 1) * elem_sz
+                } else {
+                    16 + live_rows * elem_sz
+                };
+                let mut frame_opt = vec![0x5Au8; frame_len];
+                frame_opt[0..4].copy_from_slice(&live_bytes);
+                let copy_len = state_bytes.len().min(frame_len.saturating_sub(16));
+                frame_opt[16..16 + copy_len].copy_from_slice(&state_bytes[..copy_len]);
+                let mut frame_leg = frame_opt.clone();
+                let orig_frame = frame_opt.clone();
+
+                let buf_name = if kind == GraphKind::Snapshot {
+                    "dst_rows"
+                } else {
+                    "src_rows"
+                };
+                let uploads = [
+                    Upload {
+                        buffer: "live_rows",
+                        offset: 0,
+                        bytes: &live_bytes,
+                    },
+                    Upload {
+                        buffer: buf_name,
+                        offset: 0,
+                        bytes: &state_bytes,
+                    },
+                ];
+
+                let leg = legacy_prepare_step(&rewriter, gidx, kind, &uploads, &mut frame_leg);
+                let opt = rewriter
+                    .prepare_step(gidx, kind, &uploads, &mut frame_opt)
+                    .map(|p| (p.direction, p.copies.to_vec(), p.runs.to_vec()));
+
+                match (opt, leg) {
+                    (Ok(o), Ok(l)) => {
+                        assert_eq!(
+                            o, l,
+                            "output mismatch host_rows={host_rows} dtype={dtype:?} case={case}"
+                        );
+                        assert_eq!(frame_opt, frame_leg, "frame bytes mismatch case={case}");
+                    }
+                    (Err(eo), Err(el)) => {
+                        assert_eq!(
+                            eo.to_string(),
+                            el.to_string(),
+                            "error mismatch host_rows={host_rows} dtype={dtype:?} case={case}"
+                        );
+                        assert_eq!(
+                            frame_opt, orig_frame,
+                            "error mutated frame_input case={case}"
+                        );
+                        assert_eq!(frame_leg, orig_frame);
+                    }
+                    (o, l) => panic!(
+                        "result mismatch host_rows={host_rows} case={case}: opt={o:?} leg={l:?}"
+                    ),
+                }
+            }
+        }
+
+        // 2. Verify atomic `i32` overflow rejection leaves `frame_input` untouched.
+        {
+            let mut rewriter =
+                synthetic_rewriter(16, vec![u32::MAX - 1, u32::MAX], 256, 64, Dtype::Int32);
+            let live_bytes = 2i32.to_le_bytes();
+            let state_bytes: Vec<u8> = [128i32, 129i32]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect();
+            let mut frame = vec![0x33u8; 32];
+            frame[0..4].copy_from_slice(&live_bytes);
+            frame[16..24].copy_from_slice(&state_bytes);
+            let snapshot_before = frame.clone();
+            let uploads = [
+                Upload {
+                    buffer: "live_rows",
+                    offset: 0,
+                    bytes: &live_bytes,
+                },
+                Upload {
+                    buffer: "dst_rows",
+                    offset: 0,
+                    bytes: &state_bytes,
+                },
+            ];
+            let err = rewriter
+                .prepare_step(0, GraphKind::Snapshot, &uploads, &mut frame)
+                .expect_err("gpu_state_row > i32::MAX must fail closed");
+            assert!(err.to_string().contains("exceeds i32"));
+            assert_eq!(frame, snapshot_before);
+        }
+
+        // 3. Exercise `u32::MAX` generation wrap and bounded hysteresis shrink on `HostSlotIndex`.
+        {
+            let transfer_rows: Vec<u32> = (128..192).collect();
+            let mut rewriter = synthetic_rewriter(64, transfer_rows, 16_384, 64, Dtype::Int64);
+            rewriter.slot_index.epoch = u32::MAX;
+
+            let run_batch = |rw: &mut HostSnapshotRewriter, slots: &[u32]| {
+                let live_bytes = (slots.len() as i32).to_le_bytes();
+                let state_bytes: Vec<u8> = slots
+                    .iter()
+                    .flat_map(|&s| i64::from(128 + s).to_le_bytes())
+                    .collect();
+                let mut frame = vec![0u8; 16 + state_bytes.len()];
+                frame[0..4].copy_from_slice(&live_bytes);
+                frame[16..].copy_from_slice(&state_bytes);
+                let uploads = [
+                    Upload {
+                        buffer: "live_rows",
+                        offset: 0,
+                        bytes: &live_bytes,
+                    },
+                    Upload {
+                        buffer: "dst_rows",
+                        offset: 0,
+                        bytes: &state_bytes,
+                    },
+                ];
+                rw.prepare_step(0, GraphKind::Snapshot, &uploads, &mut frame)
+                    .unwrap()
+                    .copies
+                    .len()
+            };
+
+            // Scrambled high-slot spike forces BOTH `gens` and `sorted_idx` to grow past 16,000.
+            let spike_slots: Vec<u32> = (0..16u32).rev().map(|i| 16_000 + i).collect();
+            assert_eq!(run_batch(&mut rewriter, &spike_slots), 16);
+            assert_eq!(rewriter.slot_index.epoch, 1, "epoch must wrap cleanly to 1");
+            assert!(rewriter.slot_index.gens.capacity() >= 16_016);
+            assert!(rewriter.slot_index.sorted_idx.capacity() >= 16_016);
+
+            // Sustained small-slot streak shrinks BOTH vectors back to bounded retention.
+            let small_slots: Vec<u32> = (0..16u32).rev().collect();
+            for _ in 0..(DENSE_HOST_SLOT_SHRINK_STREAK - 1) {
+                assert_eq!(run_batch(&mut rewriter, &small_slots), 16);
+            }
+            // Rejected dense batches (invalid slot or duplicate Snapshot destination) must
+            // neither advance `small_streak` nor trigger shrink early.
+            let streak_before_errors = rewriter.slot_index.small_streak;
+            assert_eq!(streak_before_errors, DENSE_HOST_SLOT_SHRINK_STREAK - 1);
+            for bad_raw in [
+                vec![-1i64; 12],
+                vec![128i64, 129, 130, 131, 132, 133, 134, 135, 136, 128],
+            ] {
+                let live_bytes = (bad_raw.len() as i32).to_le_bytes();
+                let state_bytes: Vec<u8> = bad_raw.iter().flat_map(|&v| v.to_le_bytes()).collect();
+                let mut frame = vec![0u8; 16 + state_bytes.len()];
+                frame[0..4].copy_from_slice(&live_bytes);
+                frame[16..].copy_from_slice(&state_bytes);
+                let uploads = [
+                    Upload {
+                        buffer: "live_rows",
+                        offset: 0,
+                        bytes: &live_bytes,
+                    },
+                    Upload {
+                        buffer: "dst_rows",
+                        offset: 0,
+                        bytes: &state_bytes,
+                    },
+                ];
+                assert!(
+                    rewriter
+                        .prepare_step(0, GraphKind::Snapshot, &uploads, &mut frame)
+                        .is_err()
+                );
+                assert_eq!(rewriter.slot_index.small_streak, streak_before_errors);
+            }
+            assert!(
+                rewriter.slot_index.gens.capacity() >= 16_016,
+                "must stay warm until streak reaches threshold"
+            );
+            assert_eq!(run_batch(&mut rewriter, &small_slots), 16);
+            assert!(
+                rewriter.slot_index.gens.capacity() > 0
+                    && rewriter.slot_index.gens.capacity() <= DENSE_HOST_SLOT_RETAIN_CAP * 2,
+                "gens capacity must shrink into bounded retention range: got {}",
+                rewriter.slot_index.gens.capacity()
+            );
+            assert!(
+                rewriter.slot_index.sorted_idx.capacity() > 0
+                    && rewriter.slot_index.sorted_idx.capacity() <= DENSE_HOST_SLOT_RETAIN_CAP * 2,
+                "sorted_idx capacity must shrink into bounded retention range: got {}",
+                rewriter.slot_index.sorted_idx.capacity()
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_step_sub_256_partial_pool_and_sparse_inline_boundary_match_legacy_oracle() {
+        // 1. Partially allocated sub-256 host pools (`64..=255` rows) with `live_rows > 8`
+        //    must size the dense `HostSlotIndex` to `host_rows` without panicking on `Ord::clamp`,
+        //    matching `legacy_prepare_step` on real `dp_ep_fixture` Snapshot/Restore graphs.
+        let (config, manifest) = dp_ep_fixture(64, 4096, 64, 16, 64, true);
+        let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
+        let snap_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 64)
+            .unwrap();
+        let rest_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Restore && g.batch_capacity == 64)
+            .unwrap();
+        let snap_binding = plan.bindings[snap_idx].as_ref().unwrap();
+        let rest_binding = plan.bindings[rest_idx].as_ref().unwrap();
+        let snap_live_buf = snap_binding.live_rows_buffer.as_str();
+        let snap_state_buf = snap_binding.state_row_buffer.as_str();
+        let rest_live_buf = rest_binding.live_rows_buffer.as_str();
+        let rest_state_buf = rest_binding.state_row_buffer.as_str();
+
+        for &host_rows in &[64u32, 128u32, 255u32] {
+            let mut rewriter = HostSnapshotRewriter::from_plan(
+                &plan,
+                HostChunkGeometry::new(host_rows, HOST_ALLOC_CHUNK_ROWS),
+            );
+            for &live_rows in &[9usize, 16usize, 32usize] {
+                for &(is_restore, scrambled) in
+                    &[(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let (gidx, kind, binding, live_buf, state_buf) = if is_restore {
+                        (
+                            rest_idx,
+                            GraphKind::Restore,
+                            rest_binding,
+                            rest_live_buf,
+                            rest_state_buf,
+                        )
+                    } else {
+                        (
+                            snap_idx,
+                            GraphKind::Snapshot,
+                            snap_binding,
+                            snap_live_buf,
+                            snap_state_buf,
+                        )
+                    };
+                    let slots: Vec<u32> = (0..live_rows)
+                        .map(|lane| {
+                            let s = if is_restore {
+                                // Exercise deduplication on Restore alongside unique Snapshot slots.
+                                ((lane * 5) % (live_rows / 2).max(1)) as u32
+                            } else if scrambled {
+                                (host_rows - 1) - (lane as u32)
+                            } else {
+                                lane as u32
+                            };
+                            assert!(s < host_rows);
+                            plan.execution_rows + s
+                        })
+                        .collect();
+
+                    let live_bytes = (live_rows as i32).to_le_bytes();
+                    let state_bytes: Vec<u8> = slots
+                        .iter()
+                        .flat_map(|&v| match binding.state_row_dtype {
+                            Dtype::Int32 => (v as i32).to_le_bytes().to_vec(),
+                            Dtype::Int64 => i64::from(v).to_le_bytes().to_vec(),
+                            other => panic!("unexpected state_row dtype: {other:?}"),
+                        })
+                        .collect();
+
+                    let mut frame_opt = vec![0x42u8; manifest.input_frame_bytes];
+                    frame_opt[binding.live_rows_host_offset..binding.live_rows_host_offset + 4]
+                        .copy_from_slice(&live_bytes);
+                    frame_opt[binding.state_row_host_offset
+                        ..binding.state_row_host_offset + state_bytes.len()]
+                        .copy_from_slice(&state_bytes);
+                    let mut frame_leg = frame_opt.clone();
+
+                    let uploads = [
+                        Upload {
+                            buffer: live_buf,
+                            offset: 0,
+                            bytes: &live_bytes,
+                        },
+                        Upload {
+                            buffer: state_buf,
+                            offset: 0,
+                            bytes: &state_bytes,
+                        },
+                    ];
+
+                    let leg = legacy_prepare_step(&rewriter, gidx, kind, &uploads, &mut frame_leg)
+                        .expect("legacy oracle must succeed on sub-256 pool");
+                    let opt = rewriter
+                        .prepare_step(gidx, kind, &uploads, &mut frame_opt)
+                        .expect("dense path must succeed on sub-256 pool");
+                    let opt_tuple = (opt.direction, opt.copies.to_vec(), opt.runs.to_vec());
+                    assert_eq!(
+                        opt_tuple, leg,
+                        "sub-256 parity mismatch host_rows={host_rows} live_rows={live_rows} restore={is_restore} scrambled={scrambled}"
+                    );
+                    assert_eq!(frame_opt, frame_leg);
+                    assert_eq!(
+                        rewriter.slot_index.gens.len(),
+                        host_rows as usize,
+                        "dense table must size to sub-256 host_rows without over-allocating"
+                    );
+                }
+            }
+        }
+
+        // 2. Sparse/inline boundary (`host_rows > DENSE_HOST_SLOT_INDEX_LIMIT` with
+        //    `live_rows <= INLINE_DEDUP_LIMIT` vs `live_rows == INLINE_DEDUP_LIMIT + 1`):
+        //    both regimes leave the dense `HostSlotIndex` unallocated and match the legacy oracle.
+        let sparse_host_rows = (DENSE_HOST_SLOT_INDEX_LIMIT as u32) + 512;
+        let transfer_rows: Vec<u32> = (128..160).collect();
+        let mut sparse_rw =
+            synthetic_rewriter(64, transfer_rows, sparse_host_rows, 64, Dtype::Int64);
+        for &live_rows in &[1usize, 4usize, INLINE_DEDUP_LIMIT, INLINE_DEDUP_LIMIT + 1] {
+            for &(kind, gidx, buf_name, dup_last) in &[
+                (GraphKind::Snapshot, 0usize, "dst_rows", false),
+                (GraphKind::Snapshot, 0usize, "dst_rows", true),
+                (GraphKind::Restore, 1usize, "src_rows", true),
+            ] {
+                if dup_last && live_rows < 2 {
+                    continue;
+                }
+                // Place virtual slots strictly above `DENSE_HOST_SLOT_INDEX_LIMIT` in reverse order.
+                let mut raw_slots: Vec<i64> = (0..live_rows)
+                    .map(|l| {
+                        i64::from(128 + (DENSE_HOST_SLOT_INDEX_LIMIT as u32) + 400 - (l as u32) * 3)
+                    })
+                    .collect();
+                if dup_last {
+                    raw_slots[live_rows - 1] = raw_slots[0];
+                }
+                let live_bytes = (live_rows as i32).to_le_bytes();
+                let state_bytes: Vec<u8> =
+                    raw_slots.iter().flat_map(|&v| v.to_le_bytes()).collect();
+                let mut frame_opt = vec![0x77u8; 16 + state_bytes.len()];
+                frame_opt[0..4].copy_from_slice(&live_bytes);
+                frame_opt[16..].copy_from_slice(&state_bytes);
+                let mut frame_leg = frame_opt.clone();
+                let orig_frame = frame_opt.clone();
+                let uploads = [
+                    Upload {
+                        buffer: "live_rows",
+                        offset: 0,
+                        bytes: &live_bytes,
+                    },
+                    Upload {
+                        buffer: buf_name,
+                        offset: 0,
+                        bytes: &state_bytes,
+                    },
+                ];
+
+                let leg = legacy_prepare_step(&sparse_rw, gidx, kind, &uploads, &mut frame_leg);
+                let opt = sparse_rw
+                    .prepare_step(gidx, kind, &uploads, &mut frame_opt)
+                    .map(|p| (p.direction, p.copies.to_vec(), p.runs.to_vec()));
+                match (opt, leg) {
+                    (Ok(o), Ok(l)) => {
+                        assert_eq!(o, l);
+                        assert_eq!(frame_opt, frame_leg);
+                    }
+                    (Err(eo), Err(el)) => {
+                        assert_eq!(eo.to_string(), el.to_string());
+                        assert_eq!(frame_opt, orig_frame);
+                        assert_eq!(frame_leg, orig_frame);
+                    }
+                    (o, l) => {
+                        panic!("sparse/inline mismatch live_rows={live_rows}: {o:?} vs {l:?}")
+                    }
+                }
+                assert!(
+                    sparse_rw.slot_index.gens.is_empty(),
+                    "host_rows > DENSE_HOST_SLOT_INDEX_LIMIT must not allocate dense slot_index"
+                );
+            }
+        }
+    }
+
+    /// CPU release microbenchmark for `HostSnapshotRewriter::prepare_step` across `B = 16..512`.
+    ///
+    /// Single-head invocation:
+    /// ```sh
+    /// cargo test --offline --locked --release --manifest-path helios/Cargo.toml \
+    ///   --features runtime-core,server --lib -- \
+    ///   execution::host_snapshot_overflow::tests::bench_host_snapshot_prepare_step_scaling \
+    ///   --exact --ignored --nocapture --test-threads=1
+    /// ```
+    ///
+    /// Interleaved copied-binary A/B reproduction against `upstream/main`:
+    /// build `--release --lib --no-run` once for base and once for head, copy each compiled
+    /// `helios` lib test binary, and execute 3 interleaved pairs (`B1, O1, O2, B2, B3, O3`) with
+    /// `execution::host_snapshot_overflow::tests::bench_host_snapshot_prepare_step_scaling --exact --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "CPU release microbenchmark for HostSnapshotRewriter::prepare_step across B=16..512"]
+    fn bench_host_snapshot_prepare_step_scaling() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for &(batch, iters) in &[
+            (16usize, 40_000usize),
+            (64, 10_000),
+            (256, 2_500),
+            (512, 1_000),
+        ] {
+            let transfer_rows: Vec<u32> = (128..(128 + batch as u32)).collect();
+            let mut rewriter = synthetic_rewriter(batch, transfer_rows, 16_384, 64, Dtype::Int64);
+
+            // 1. Ascending Snapshot (zero-sort, zero-binary-search fast path)
+            let asc_slots: Vec<i64> = (0..batch).map(|i| 128 + (i as i64) * 2).collect();
+            let asc_state: Vec<u8> = asc_slots.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let live_bytes = (batch as i32).to_le_bytes();
+            let mut asc_template = vec![0u8; 16 + asc_state.len()];
+            asc_template[0..4].copy_from_slice(&live_bytes);
+            asc_template[16..].copy_from_slice(&asc_state);
+            let snap_uploads = [
+                Upload {
+                    buffer: "live_rows",
+                    offset: 0,
+                    bytes: &live_bytes,
+                },
+                Upload {
+                    buffer: "dst_rows",
+                    offset: 0,
+                    bytes: &asc_state,
+                },
+            ];
+            let mut frame = asc_template.clone();
+            let mut chk_asc = 0u64;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                frame.copy_from_slice(&asc_template);
+                let xfer = rewriter
+                    .prepare_step(0, GraphKind::Snapshot, black_box(&snap_uploads), &mut frame)
+                    .unwrap();
+                chk_asc = chk_asc
+                    .wrapping_mul(31)
+                    .wrapping_add(
+                        xfer.copies.len() as u64 ^ (xfer.runs.len() as u64).rotate_left(16),
+                    )
+                    .wrapping_add(u64::from_le_bytes(frame[16..24].try_into().unwrap()));
+            }
+            let snap_asc_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // 2. Scrambled Snapshot (worst-case O(B^2) dedup + O(B log B) binary_search in base)
+            let mut rng = 0xCAFE_1234_5678_9ABCu64 ^ (batch as u64);
+            let mut scr_slots: Vec<i64> = (0..batch).map(|i| 128 + (i as i64) * 3 + 7).collect();
+            for i in (1..scr_slots.len()).rev() {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = ((rng >> 33) as usize) % (i + 1);
+                scr_slots.swap(i, j);
+            }
+            let scr_state: Vec<u8> = scr_slots.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut scr_template = vec![0u8; 16 + scr_state.len()];
+            scr_template[0..4].copy_from_slice(&live_bytes);
+            scr_template[16..].copy_from_slice(&scr_state);
+            let scr_uploads = [
+                Upload {
+                    buffer: "live_rows",
+                    offset: 0,
+                    bytes: &live_bytes,
+                },
+                Upload {
+                    buffer: "dst_rows",
+                    offset: 0,
+                    bytes: &scr_state,
+                },
+            ];
+            let mut chk_scr = 0u64;
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                frame.copy_from_slice(&scr_template);
+                let xfer = rewriter
+                    .prepare_step(0, GraphKind::Snapshot, black_box(&scr_uploads), &mut frame)
+                    .unwrap();
+                chk_scr = chk_scr
+                    .wrapping_mul(31)
+                    .wrapping_add(
+                        xfer.copies.len() as u64 ^ (xfer.runs.len() as u64).rotate_left(16),
+                    )
+                    .wrapping_add(u64::from_le_bytes(frame[16..24].try_into().unwrap()));
+            }
+            let snap_scr_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // 3. Deduplicated Restore (25% unique shared-prefix parents across scrambled lanes)
+            let uniq = (batch / 4).max(1);
+            let rest_slots: Vec<i64> = (0..batch)
+                .map(|i| 128 + (((i * 7 + 3) % uniq) as i64) * 5)
+                .collect();
+            let rest_state: Vec<u8> = rest_slots.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut rest_template = vec![0u8; 16 + rest_state.len()];
+            rest_template[0..4].copy_from_slice(&live_bytes);
+            rest_template[16..].copy_from_slice(&rest_state);
+            let rest_uploads = [
+                Upload {
+                    buffer: "live_rows",
+                    offset: 0,
+                    bytes: &live_bytes,
+                },
+                Upload {
+                    buffer: "src_rows",
+                    offset: 0,
+                    bytes: &rest_state,
+                },
+            ];
+            let mut chk_rest = 0u64;
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                frame.copy_from_slice(&rest_template);
+                let xfer = rewriter
+                    .prepare_step(1, GraphKind::Restore, black_box(&rest_uploads), &mut frame)
+                    .unwrap();
+                chk_rest = chk_rest
+                    .wrapping_mul(31)
+                    .wrapping_add(
+                        xfer.copies.len() as u64 ^ (xfer.runs.len() as u64).rotate_left(16),
+                    )
+                    .wrapping_add(u64::from_le_bytes(frame[16..24].try_into().unwrap()));
+            }
+            let rest_dedup_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            println!(
+                "BENCH_HOST_SNAPSHOT_B{batch} snap_asc_us={snap_asc_us:.3} \
+                 snap_scr_us={snap_scr_us:.3} rest_dedup_us={rest_dedup_us:.3} \
+                 chk=({chk_asc:#x},{chk_scr:#x},{chk_rest:#x})"
+            );
+        }
     }
 }
