@@ -7,7 +7,10 @@
 //! Expected useful value per time over prepared physical execution shapes.
 
 use super::{
-    utility::{LaneValue, ServicePrice, ValueRate, best_cohort, best_two_stage_cohort},
+    utility::{
+        LaneValue, ServicePrice, TwoStageScratch, ValueRate, best_cohort,
+        best_two_stage_cohort_with_scratch,
+    },
     *,
 };
 
@@ -92,12 +95,61 @@ pub(super) struct PackedCohort {
 }
 
 impl PackedCohort {
+    #[cfg(test)]
     pub(super) fn selected(&self) -> usize {
         self.mask.count_ones() as usize
     }
 
     pub(super) fn promoted_count(&self) -> usize {
         self.promoted_mask.count_ones() as usize
+    }
+}
+
+/// Reusable scratch buffers shared across packed-prefill catalog shapes within
+/// one `packed_prefill_candidates` or `continuation_candidate` pass.
+///
+/// `order_by_value` and `order_by_density` cache the two sorted permutations of
+/// `0..offers.len()` for the current `(kind, lane_limit, non_terminal)` key so
+/// sibling `(batch, packed)` shapes sharing the same `offers` slice iterate in
+/// exact sorted order with an O(1) pairability filter and zero re-sorting.
+#[derive(Default)]
+struct PackedPrefillScratch {
+    offers: Vec<(usize, usize, f64, bool)>,
+    order_by_value: Vec<usize>,
+    order_by_density: Vec<usize>,
+    cand_pairs: Vec<(usize, usize)>,
+    best_pairs: Vec<(usize, usize)>,
+}
+
+impl PackedPrefillScratch {
+    /// Sort `0..self.offers.len()` once for both greedy passes (by value and by
+    /// value density). Sibling shapes with the same `(kind, lane_limit, non_terminal)`
+    /// reuse both permutations while filtering unpairable indices in O(1).
+    fn prepare_orders(&mut self) {
+        let offers = &self.offers;
+        self.order_by_value.clear();
+        self.order_by_density.clear();
+        if offers.len() < 2 {
+            return;
+        }
+        self.order_by_value.extend(0..offers.len());
+        self.order_by_value.sort_unstable_by(|&a, &b| {
+            let (sa, wa, va, _) = offers[a];
+            let (sb, wb, vb, _) = offers[b];
+            vb.total_cmp(&va)
+                .then_with(|| wa.cmp(&wb))
+                .then_with(|| sa.cmp(&sb))
+        });
+        self.order_by_density.extend_from_slice(&self.order_by_value);
+        self.order_by_density.sort_unstable_by(|&a, &b| {
+            let (sa, wa, va, _) = offers[a];
+            let (sb, wb, vb, _) = offers[b];
+            (vb / wb as f64)
+                .total_cmp(&(va / wa as f64))
+                .then_with(|| vb.total_cmp(&va))
+                .then_with(|| wa.cmp(&wb))
+                .then_with(|| sa.cmp(&sb))
+        });
     }
 }
 
@@ -262,18 +314,47 @@ impl Candidate {
 impl RequestScheduler {
     #[cfg(test)]
     pub(super) fn dominates_padding(&self, smaller: Candidate, larger: Candidate) -> bool {
-        self.dominates_padding_with(&smaller, &larger,
-            || self.candidate_round_lengths(&smaller), || self.candidate_round_lengths(&larger))
+        let short_cell = std::cell::OnceCell::new();
+        let long_cell = std::cell::OnceCell::new();
+        self.dominates_padding_with(
+            &smaller,
+            &larger,
+            || {
+                smaller.host_lengths.as_deref().unwrap_or_else(|| {
+                    short_cell
+                        .get_or_init(|| self.candidate_round_lengths(&smaller))
+                        .as_slice()
+                })
+            },
+            || {
+                larger.host_lengths.as_deref().unwrap_or_else(|| {
+                    long_cell
+                        .get_or_init(|| self.candidate_round_lengths(&larger))
+                        .as_slice()
+                })
+            },
+        )
     }
 
     fn candidate_round_lengths(&self, candidate: &Candidate) -> Vec<usize> {
-        candidate.host_lengths.clone().unwrap_or_else(||
-            self.round_lengths(candidate.mask, candidate.batch, candidate.draft_tokens,
-                candidate.capacity, candidate.packed_token_capacity))
+        candidate.host_lengths.clone().unwrap_or_else(|| {
+            self.round_lengths(
+                candidate.mask,
+                candidate.batch,
+                candidate.draft_tokens,
+                candidate.capacity,
+                candidate.packed_token_capacity,
+            )
+        })
     }
 
-    fn dominates_padding_with(&self, smaller: &Candidate, larger: &Candidate,
-        short: impl FnOnce() -> Vec<usize>, long: impl FnOnce() -> Vec<usize>) -> bool {
+    fn dominates_padding_with<'a>(
+        &self,
+        smaller: &Candidate,
+        larger: &Candidate,
+        short: impl FnOnce() -> &'a [usize],
+        long: impl FnOnce() -> &'a [usize],
+    ) -> bool {
         let rows = |candidate: &Candidate| {
             if candidate.packed_token_capacity != 0 {
                 candidate.packed_token_capacity
@@ -283,27 +364,48 @@ impl RequestScheduler {
                 candidate.batch * candidate.capacity
             }
         };
-        let physical = |candidate: &Candidate| [candidate.batch, candidate.capacity,
-            candidate.prefill_capacity, rows(candidate), candidate.draft_tokens];
+        let physical = |candidate: &Candidate| {
+            [
+                candidate.batch,
+                candidate.capacity,
+                candidate.prefill_capacity,
+                rows(candidate),
+                candidate.draft_tokens,
+            ]
+        };
         let left = physical(smaller);
         let right = physical(larger);
-        if smaller.kind != larger.kind || smaller.mask != larger.mask
+        if smaller.kind != larger.kind
+            || smaller.mask != larger.mask
             || smaller.prefill_slot != larger.prefill_slot
-            || left == right || left.iter().zip(right).any(|(a, b)| *a > b) {
+            || left == right
+            || left.iter().zip(right).any(|(a, b)| *a > b)
+        {
             return false;
         }
         if smaller.kind == GraphKind::Speculative {
             let short = short();
             let long = long();
-            let gpu = self.gpu_prefix_allocation(smaller.batch, smaller.draft_tokens, smaller.capacity,
-                smaller.packed_token_capacity);
-            if gpu && smaller.packed_token_capacity != larger.packed_token_capacity
-                && short.iter().sum::<usize>() > smaller.packed_token_capacity { return false; }
+            let gpu = self.gpu_prefix_allocation(
+                smaller.batch,
+                smaller.draft_tokens,
+                smaller.capacity,
+                smaller.packed_token_capacity,
+            );
+            if gpu
+                && smaller.packed_token_capacity != larger.packed_token_capacity
+                && short.iter().sum::<usize>() > smaller.packed_token_capacity
+            {
+                return false;
+            }
             return short == long;
         }
         if smaller.kind.is_prefill() {
             return smaller.work == larger.work
-                && match (smaller.host_lengths.as_deref(), larger.host_lengths.as_deref()) {
+                && match (
+                    smaller.host_lengths.as_deref(),
+                    larger.host_lengths.as_deref(),
+                ) {
                     (None, None) => true,
                     (Some(left), Some(right)) => {
                         bits(smaller.mask).all(|slot| left[slot] == right[slot])
@@ -311,7 +413,9 @@ impl RequestScheduler {
                     _ => false,
                 };
         }
-        if smaller.capacity == larger.capacity && smaller.prefill_capacity == larger.prefill_capacity {
+        if smaller.capacity == larger.capacity
+            && smaller.prefill_capacity == larger.prefill_capacity
+        {
             return true;
         }
         bits(smaller.mask).all(|slot| {
@@ -321,8 +425,14 @@ impl RequestScheduler {
                     == self.prefill_work(request, larger.prefill_capacity)
             } else {
                 let kind = if smaller.kind == GraphKind::Mixed {
-                    if self.speculative_widths.is_empty() { GraphKind::Decode } else { GraphKind::Speculative }
-                } else { smaller.kind };
+                    if self.speculative_widths.is_empty() {
+                        GraphKind::Decode
+                    } else {
+                        GraphKind::Speculative
+                    }
+                } else {
+                    smaller.kind
+                };
                 self.lane_tokens(request, kind, smaller.capacity)
                     == self.lane_tokens(request, kind, larger.capacity)
             }
@@ -330,9 +440,12 @@ impl RequestScheduler {
     }
 
     pub(super) fn prune_padding(&self, candidates: &mut [Candidate]) -> usize {
+        if candidates.len() <= 1 {
+            return candidates.len();
+        }
         // Only candidates with the same kind, cohort, and prefill row can dominate one
         // another. Domination does not depend on candidate order, and each candidate's
-        // round lengths are estimated at most once.
+        // round lengths are estimated at most once and borrowed without cloning.
         let dominated = {
             let candidates = &*candidates;
             let group = |index: &usize| {
@@ -343,12 +456,29 @@ impl RequestScheduler {
             order.sort_unstable_by_key(group);
             let lengths: Vec<std::cell::OnceCell<Vec<usize>>> =
                 candidates.iter().map(|_| Default::default()).collect();
-            let length = |index: usize| lengths[index].get_or_init(|| self.candidate_round_lengths(&candidates[index])).clone();
+            let length = |index: usize| -> &[usize] {
+                if let Some(host) = candidates[index].host_lengths.as_deref() {
+                    host
+                } else {
+                    lengths[index]
+                        .get_or_init(|| self.candidate_round_lengths(&candidates[index]))
+                        .as_slice()
+                }
+            };
             let mut dominated = vec![false; candidates.len()];
             for peers in order.chunk_by(|a, b| group(a) == group(b)) {
+                if peers.len() <= 1 {
+                    continue;
+                }
                 for &index in peers {
-                    dominated[index] = peers.iter().any(|&other| self.dominates_padding_with(
-                        &candidates[other], &candidates[index], || length(other), || length(index)));
+                    dominated[index] = peers.iter().any(|&other| {
+                        self.dominates_padding_with(
+                            &candidates[other],
+                            &candidates[index],
+                            || length(other),
+                            || length(index),
+                        )
+                    });
                 }
             }
             dominated
@@ -745,11 +875,9 @@ impl RequestScheduler {
         if self.policy.coalescing_horizon_tokens <= 0.0 {
             return bonus_log;
         }
-        let mut decoder_slots = vec![0usize; lanes];
-        let mut decoder_rems = vec![0usize; lanes];
-        let mut decoder_count = 0usize;
-        let mut prefillers = vec![(0usize, 0usize, 0usize); lanes];
-        let mut prefiller_count = 0usize;
+        let mut decoder_slots = Vec::new();
+        let mut decoder_rems = Vec::new();
+        let mut prefillers = Vec::new();
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
                 .request
@@ -766,9 +894,8 @@ impl RequestScheduler {
                     let rem = ((r.max_new_tokens - r.generated_tokens) as usize)
                         .min(self.limits.max_sequence_tokens.saturating_sub(r.scheduled_consumed as usize));
                     if rem > 0 {
-                        decoder_slots[decoder_count] = slot;
-                        decoder_rems[decoder_count] = rem;
-                        decoder_count += 1;
+                        decoder_slots.push(slot);
+                        decoder_rems.push(rem);
                     }
                 }
             } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
@@ -777,11 +904,12 @@ impl RequestScheduler {
                     .min(self.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
                     .saturating_sub(1);
                 if post_prefill > 0 {
-                    prefillers[prefiller_count] = (slot, initial_prefill, post_prefill);
-                    prefiller_count += 1;
+                    prefillers.push((slot, initial_prefill, post_prefill));
                 }
             }
         }
+        let decoder_count = decoder_slots.len();
+        let prefiller_count = prefillers.len();
         if decoder_count == 0 || prefiller_count == 0 {
             return bonus_log;
         }
@@ -789,10 +917,10 @@ impl RequestScheduler {
         let mut mean_curve = Vec::new();
         if !self.speculative_widths.is_empty() && max_drafts > 0 {
             mean_curve.resize(max_drafts, 0.0f64);
-            for &slot in &decoder_slots[..decoder_count] {
+            for &slot in &decoder_slots {
                 let r = self.slots[slot].request.as_ref().unwrap();
-                let curve = self.powered_curve(r, false);
-                for (dst, src) in mean_curve.iter_mut().zip(curve.iter()) {
+                let curve = self.powered_curve_stack(r, false);
+                for (dst, src) in mean_curve.iter_mut().zip(curve.as_slice().iter()) {
                     *dst += *src;
                 }
             }
@@ -817,49 +945,90 @@ impl RequestScheduler {
         fn mean_capped(rems: &[usize], cap: f64) -> f64 {
             rems.iter().map(|&rem| (rem as f64).min(cap)).sum::<f64>() / rems.len() as f64
         }
+        // Pre-filter eligible shapes once and compute exact `max_batch`. Once
+        // `n_streams >= max_batch`, every shape's `served = n_streams.min(batch)`
+        // saturates, so `best_decode_rate(decoder_count + added)` stays constant
+        // while `(decoder_count + added) / added` strictly decreases.
+        let mut decode_shapes: Vec<(usize, f64)> = Vec::new();
+        let mut packed_shapes: Vec<(usize, f64, usize, f64, f64)> = Vec::new();
+        let mut fixed_spec_shapes: Vec<(usize, f64, f64)> = Vec::new();
+        let mut max_batch = 0usize;
+        if self.speculative_widths.is_empty() {
+            for &batch in self.costs.batches(GraphKind::Decode) {
+                if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
+                    max_batch = max_batch.max(batch);
+                    decode_shapes.push((batch, ns as f64 / 1e6));
+                }
+            }
+        } else {
+            let mut saw_packed = false;
+            for shape in self.costs.packed_round_shapes() {
+                saw_packed = true;
+                if shape.nanos == 0
+                    || shape.batch > self.limits.request_slots
+                    || !self.speculative_widths_for(shape.batch).contains(&shape.width)
+                {
+                    continue;
+                }
+                max_batch = max_batch.max(shape.batch);
+                let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
+                let max_mean_out = mean_capped(&decoder_rems, expected_at(max_per_lane));
+                packed_shapes.push((
+                    shape.batch,
+                    max_per_lane,
+                    shape.tokens,
+                    max_mean_out,
+                    shape.nanos as f64 / 1e6,
+                ));
+            }
+            if !saw_packed {
+                for &(batch, ref widths) in &self.speculative_catalog {
+                    for &width in widths {
+                        if let Some(ns) = self
+                            .costs
+                            .duration(GraphKind::Speculative, batch, width)
+                            .filter(|&n| n > 0)
+                        {
+                            max_batch = max_batch.max(batch);
+                            let mean_out = mean_capped(&decoder_rems, expected_at(width as f64));
+                            fixed_spec_shapes.push((batch, mean_out, ns as f64 / 1e6));
+                        }
+                    }
+                }
+            }
+        }
+        if decoder_count >= max_batch {
+            // Every valid shape already saturates at `decoder_count`, so
+            // `best_decode_rate(decoder_count + added) == base_rate` for all `added >= 1`.
+            return bonus_log;
+        }
         let best_decode_rate = |n_streams: usize| -> f64 {
             let mut best = 0.0f64;
             if self.speculative_widths.is_empty() {
-                for &batch in self.costs.batches(GraphKind::Decode) {
-                    if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
-                        let served = n_streams.min(batch) as f64;
-                        let ms = ns as f64 / 1e6;
-                        best = best.max(served / ms);
-                    }
+                for &(batch, ms) in &decode_shapes {
+                    let served = n_streams.min(batch) as f64;
+                    best = best.max(served / ms);
                 }
-            } else {
-                let mut saw_packed = false;
-                for shape in self.costs.packed_round_shapes() {
-                    saw_packed = true;
-                    if shape.nanos == 0
-                        || shape.batch > self.limits.request_slots
-                        || !self.speculative_widths_for(shape.batch).contains(&shape.width)
-                    {
-                        continue;
-                    }
-                    let served = n_streams.min(shape.batch);
-                    let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
-                    let packed_per_lane = if shape.tokens > 0 {
-                        shape.tokens as f64 / served as f64
+            } else if !packed_shapes.is_empty() {
+                for &(batch, max_per_lane, tokens, max_mean_out, ms) in &packed_shapes {
+                    let served = n_streams.min(batch);
+                    let mean_out = if tokens > 0 {
+                        let packed_per_lane = tokens as f64 / served as f64;
+                        let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
+                        if eff_width == max_per_lane {
+                            max_mean_out
+                        } else {
+                            mean_capped(&decoder_rems, expected_at(eff_width))
+                        }
                     } else {
-                        max_per_lane
+                        max_mean_out
                     };
-                    let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
-                    let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(eff_width));
-                    let ms = shape.nanos as f64 / 1e6;
                     best = best.max(served as f64 * mean_out / ms);
                 }
-                if !saw_packed {
-                    for &(batch, ref widths) in &self.speculative_catalog {
-                        for &width in widths {
-                            if let Some(ns) = self.costs.duration(GraphKind::Speculative, batch, width).filter(|&n| n > 0) {
-                                let served = n_streams.min(batch);
-                                let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(width as f64));
-                                let ms = ns as f64 / 1e6;
-                                best = best.max(served as f64 * mean_out / ms);
-                            }
-                        }
-                    }
+            } else {
+                for &(batch, mean_out, ms) in &fixed_spec_shapes {
+                    let served = n_streams.min(batch);
+                    best = best.max(served as f64 * mean_out / ms);
                 }
             }
             best
@@ -868,8 +1037,9 @@ impl RequestScheduler {
         if base_rate <= 0.0 {
             return bonus_log;
         }
+        let max_added = prefiller_count.min(max_batch - decoder_count);
         let mut best_surplus_per_horizon = 0.0f64;
-        for added in 1..=prefiller_count {
+        for added in 1..=max_added {
             let next_rate = best_decode_rate(decoder_count + added);
             if next_rate > base_rate {
                 let total = (decoder_count + added) as f64;
@@ -884,9 +1054,18 @@ impl RequestScheduler {
         if best_surplus_per_horizon <= 0.0 {
             return bonus_log;
         }
-        for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
+        let mut last_horizon: Option<(u64, f64)> = None;
+        for &(slot, initial_prefill, post_prefill) in &prefillers {
             let ph = self.policy.coalescing_horizon_tokens.min(post_prefill as f64);
-            let horizon = mean_capped(&decoder_rems[..decoder_count], ph);
+            let ph_bits = ph.to_bits();
+            let horizon = match last_horizon {
+                Some((prev_bits, prev_val)) if prev_bits == ph_bits => prev_val,
+                _ => {
+                    let computed = mean_capped(&decoder_rems, ph);
+                    last_horizon = Some((ph_bits, computed));
+                    computed
+                }
+            };
             // Amortize the unlocked coalescing surplus uniformly across the prefiller's
             // uncached prompt tokens so total credit sums to 1x regardless of chunking
             // and chunk sizing stays smooth under active decode waiting age.
@@ -901,27 +1080,25 @@ impl RequestScheduler {
     pub(super) fn lane_values(&self, window_ns: u64) -> (Vec<LaneValue>, f64, f64) {
         let lanes = self.slots.len();
         let mut values = vec![LaneValue::default(); lanes];
-        let count = self
-            .slots
-            .iter()
-            .filter_map(|s| s.request.as_ref())
-            .filter(|r| self.request_kind(r).is_some())
-            .count()
-            .max(1);
         let mut token_log = vec![f64::NEG_INFINITY; lanes];
-        let mut delivery_log = token_log.clone();
+        let mut delivery_log = vec![f64::NEG_INFINITY; lanes];
         let coalesce_log = self.coalescing_prefill_log_bonus();
-        let rates: Vec<_> = (0..lanes)
-            .map(|slot| {
-                self.slots
-                    .get(slot)
-                    .and_then(|s| s.request.as_ref())
-                    .filter(|r| self.request_kind(r).is_some())
-                    .map(|r| self.service_rates(r))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let delivery_rates: Vec<_> = rates.iter().map(|&(_, d)| d).collect();
+        let mut rates = vec![(None, None); lanes];
+        let mut delivery_rates = vec![None; lanes];
+        let mut active_slots = Vec::new();
+        for (slot, entry) in self.slots.iter().enumerate() {
+            if let Some(r) = entry
+                .request
+                .as_ref()
+                .filter(|r| self.request_kind(r).is_some())
+            {
+                let (t, d) = self.service_rates(r);
+                rates[slot] = (t, d);
+                delivery_rates[slot] = d;
+                active_slots.push(slot);
+            }
+        }
+        let count = active_slots.len().max(1);
         let (references, incumbent_decode_batch_ms) =
             self.delivery_references_and_decode_batch(&delivery_rates);
         let mut scale = 0.0f64
@@ -929,14 +1106,8 @@ impl RequestScheduler {
             .max(self.policy.decode_age_price.ln())
             .max(self.policy.terminal_value.ln())
             .max(self.policy.terminal_age_price.ln());
-        for (slot, entry) in self.slots.iter().enumerate() {
-            let Some(r) = entry
-                .request
-                .as_ref()
-                .filter(|r| self.request_kind(r).is_some())
-            else {
-                continue;
-            };
+        for &slot in &active_slots {
+            let r = self.slots[slot].request.as_ref().unwrap();
             let (tokens, deliveries) = rates[slot];
             if terminal_cleanup(r) {
                 values[slot].terminal = self.policy.terminal_value;
@@ -1010,14 +1181,27 @@ impl RequestScheduler {
                 .max(coalesce_log[slot]);
         }
         let unit = (-scale).exp();
+        let output_unit = self.policy.output_token_value * unit;
         let scaled_decode_age_price = self.policy.decode_age_price * unit;
         let mut age_price = 0.0;
         for (slot, value) in values.iter_mut().enumerate() {
-            value.prefill_token =
-                unit + (token_log[slot] - scale).exp() + (coalesce_log[slot] - scale).exp();
-            value.output_token =
-                self.policy.output_token_value * unit + (token_log[slot] - scale).exp();
-            value.delivery = (delivery_log[slot] - scale).exp();
+            let token_exp = if token_log[slot] == f64::NEG_INFINITY {
+                0.0
+            } else {
+                (token_log[slot] - scale).exp()
+            };
+            let coalesce_exp = if coalesce_log[slot] == f64::NEG_INFINITY {
+                0.0
+            } else {
+                (coalesce_log[slot] - scale).exp()
+            };
+            value.prefill_token = unit + token_exp + coalesce_exp;
+            value.output_token = output_unit + token_exp;
+            value.delivery = if delivery_log[slot] == f64::NEG_INFINITY {
+                0.0
+            } else {
+                (delivery_log[slot] - scale).exp()
+            };
             value.terminal *= unit;
             value.age_price *= unit;
             if value.first_output_value > 0.0 {
@@ -1250,19 +1434,62 @@ impl RequestScheduler {
         let mut prefill_plans = vec![PrefillSlotPlan::default(); lanes];
         let mut min_solo_ordinary_seed: Option<usize> = None;
         let mask: LaneMask = first_offers.iter().map(|&(slot, _)| slot).collect();
-        let fill = |selected: LaneMask| {
-            let count = selected.count_ones() as usize;
-            if count == capacity {
-                return selected;
+        // Pre-classify occupied slots once across all following graph shapes and
+        // packed-prefill catalog entries (all inputs here are immutable).
+        let mut finishing_slots = Vec::new();
+        let mut promoted_prefill_slots: Vec<(usize, GraphKind)> = Vec::new();
+        let mut active_slots: Vec<(usize, Option<GraphKind>, Option<GraphKind>)> = Vec::new();
+        let mut decode_active_slots: Vec<(usize, bool)> = Vec::new();
+        let mut packed_text_slots: Vec<(usize, bool)> = Vec::new();
+        let decode_kind = if self.speculative_widths.is_empty() {
+            GraphKind::Decode
+        } else {
+            GraphKind::Speculative
+        };
+        let has_packed_prefill = !self.packed_prefill_catalog.is_empty();
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(request) = entry.request.as_ref() else {
+                continue;
+            };
+            let offered = mask.contains(slot);
+            if offered && terminal_cleanup(request) {
+                finishing_slots.push(slot);
+                continue;
             }
-            let mut remaining = Vec::with_capacity(first_offers.len());
-            for &offer in first_offers {
-                if !selected.contains(offer.0) {
-                    remaining.push(offer);
+            let promoted_kind = offered
+                .then(|| self.following_kind(request, kind))
+                .flatten();
+            let ready_kind = self
+                .eligible(request)
+                .then(|| self.request_kind(request))
+                .flatten();
+            if let Some(pk) = promoted_kind
+                && pk.is_prefill()
+            {
+                promoted_prefill_slots.push((slot, pk));
+            }
+            if promoted_kind.is_some() || ready_kind.is_some() {
+                active_slots.push((slot, promoted_kind, ready_kind));
+                if promoted_kind == Some(decode_kind) {
+                    decode_active_slots.push((slot, true));
+                } else if ready_kind == Some(decode_kind) {
+                    decode_active_slots.push((slot, false));
                 }
             }
-            selected | best_cohort(&remaining, capacity - count)
-        };
+            if has_packed_prefill && Self::is_text_only_prefill_request(request) {
+                let promoted = promoted_kind == Some(GraphKind::Prefill);
+                let ready = !offered && ready_kind == Some(GraphKind::Prefill);
+                if promoted || ready {
+                    packed_text_slots.push((slot, promoted));
+                }
+            }
+        }
+        let mut finishing_buf: Vec<(usize, f64)> = Vec::new();
+        let mut preparing: Vec<(usize, f64)> = Vec::new();
+        let mut ready_buf: Vec<(usize, f64)> = Vec::new();
+        let mut finishing_stage: Vec<(usize, f64)> = Vec::new();
+        let mut prompt_offers: Vec<(usize, usize, u64, bool)> = Vec::new();
+        let mut two_stage = TwoStageScratch::default();
         let mut best: Option<(LaneMask, ValueRate)> = None;
         let mut consider = |following: GraphKind, batch, width, prefill| {
             if following.is_prefill() {
@@ -1271,14 +1498,7 @@ impl RequestScheduler {
                 };
                 let first_ms = duration_ns as f64 / 1e6;
                 let mut last_interp: Option<(usize, u64, Option<u64>)> = None;
-                for slot in bits(mask) {
-                    let request = self.slots[slot].request.as_ref().unwrap();
-                    if terminal_cleanup(request) {
-                        continue;
-                    }
-                    let Some(promoted_kind) = self.following_kind(request, kind) else {
-                        continue;
-                    };
+                for &(slot, promoted_kind) in &promoted_prefill_slots {
                     let matches_kind = if following == GraphKind::TerminalPrefill {
                         promoted_kind == GraphKind::Prefill
                     } else {
@@ -1287,16 +1507,29 @@ impl RequestScheduler {
                     if !matches_kind {
                         continue;
                     }
-                    let (cut, terminal_only) = self.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
-                    if following == GraphKind::Prefill && terminal_only { continue; }
+                    let request = self.slots[slot].request.as_ref().unwrap();
+                    let (cut, terminal_only) =
+                        self.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
+                    if following == GraphKind::Prefill && terminal_only {
+                        continue;
+                    }
                     let work = self.prefill_work_through(request, width, cut);
-                    if work == 0 || (matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                        && self.resolve_prefill_kind(request, width, work, cut) != following)
+                    if work == 0
+                        || (matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && self.resolve_prefill_kind(request, width, work, cut) != following)
                     {
                         continue;
                     }
                     let Some((ns, cold_seed)) = self.prefill_candidate_ns(
-                        &mut prefill_plans[slot], request, following, width, work, age_price, predictor, discovery, &mut last_interp,
+                        &mut prefill_plans[slot],
+                        request,
+                        following,
+                        width,
+                        work,
+                        age_price,
+                        predictor,
+                        discovery,
+                        &mut last_interp,
                     ) else {
                         continue;
                     };
@@ -1315,18 +1548,19 @@ impl RequestScheduler {
                     let mut value =
                         self.prefill_lane_value(request, following, work, values[slot]);
                     let mut selected = LaneMask::bit(slot);
-                    self.fill_finishing_lanes(
-                        mask,
+                    Self::fill_finishing_lanes_from_slots(
+                        &finishing_slots,
                         &mut selected,
                         &mut value,
                         capacity.saturating_sub(1),
                         first_ms,
                         total_ms,
                         values,
+                        &mut finishing_buf,
                     );
                     let rate = ValueRate::new(horizon, value, age_price);
                     if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                        best = Some((fill(selected), rate));
+                        best = Some((selected, rate));
                     }
                 }
                 return;
@@ -1349,28 +1583,15 @@ impl RequestScheduler {
                 } else {
                     GraphKind::Speculative
                 };
-                let mut prompt_offers = vec![(0usize, 0usize, 0u64, false); lanes];
-                let mut prompt_count = 0usize;
-                for (slot, entry) in self.slots.iter().enumerate() {
-                    let Some(request) = entry.request.as_ref() else {
-                        continue;
-                    };
-                    let offered = mask.contains(slot);
-                    if offered && terminal_cleanup(request) {
+                prompt_offers.clear();
+                for &(slot, promoted_kind, ready_kind) in &active_slots {
+                    let request = self.slots[slot].request.as_ref().unwrap();
+                    if request.deferred_prefill {
                         continue;
                     }
-                    let promoted_kind = offered
-                        .then(|| self.following_kind(request, kind))
-                        .flatten();
-                    let ready_kind = self
-                        .eligible(request)
-                        .then(|| self.request_kind(request))
-                        .flatten();
-                    let promoted = if promoted_kind == Some(GraphKind::Prefill)
-                        && !request.deferred_prefill
-                    {
+                    let promoted = if promoted_kind == Some(GraphKind::Prefill) {
                         true
-                    } else if ready_kind == Some(GraphKind::Prefill) && !request.deferred_prefill {
+                    } else if ready_kind == Some(GraphKind::Prefill) {
                         false
                     } else {
                         continue;
@@ -1380,9 +1601,7 @@ impl RequestScheduler {
                     if work == 0 {
                         continue;
                     }
-                    prompt_offers[prompt_count] =
-                        (slot, work, request.scheduled_consumed, promoted);
-                    prompt_count += 1;
+                    prompt_offers.push((slot, work, request.scheduled_consumed, promoted));
                 }
                 let mut eval_mixed = |ns: u64, prompt: Option<(usize, usize, bool)>| {
                     let horizon = if ns == 0 || duration_ns == 0 {
@@ -1392,34 +1611,14 @@ impl RequestScheduler {
                     };
                     let total_ms = horizon as f64 / 1e6;
                     let preceding = if horizon == 0 { 0 } else { duration_ns };
-                    let mut preparing = vec![(0usize, 0.0); lanes];
-                    let mut ready = vec![(0usize, 0.0); lanes];
-                    let mut finishing = vec![(0usize, 0.0); lanes];
-                    let (mut p, mut r, mut f) = (0, 0, 0);
-                    for (slot, entry) in self.slots.iter().enumerate() {
-                        let Some(request) = entry.request.as_ref() else {
-                            continue;
-                        };
-                        let offered = mask.contains(slot);
-                        if offered && terminal_cleanup(request) {
-                            finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
-                            f += 1;
-                            continue;
-                        }
-                        let promoted_kind = offered
-                            .then(|| self.following_kind(request, kind))
-                            .flatten();
-                        let ready_kind = self
-                            .eligible(request)
-                            .then(|| self.request_kind(request))
-                            .flatten();
-                        let promoted = if promoted_kind == Some(decode) {
-                            true
-                        } else if ready_kind == Some(decode) {
-                            false
-                        } else {
-                            continue;
-                        };
+                    preparing.clear();
+                    ready_buf.clear();
+                    finishing_stage.clear();
+                    for &slot in &finishing_slots {
+                        finishing_stage.push((slot, values[slot].finish(first_ms, total_ms)));
+                    }
+                    for &(slot, promoted) in &decode_active_slots {
+                        let request = self.slots[slot].request.as_ref().unwrap();
                         let offer = (
                             slot,
                             self.cached_lane_value_within(
@@ -1433,24 +1632,21 @@ impl RequestScheduler {
                             ),
                         );
                         if promoted {
-                            preparing[p] = offer;
-                            p += 1;
+                            preparing.push(offer);
                         } else {
-                            ready[r] = offer;
-                            r += 1;
+                            ready_buf.push(offer);
                         }
                     }
                     let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, pr)| pr));
-                    let Some((mut selected, _, mut value)) =
-                        best_two_stage_cohort(
-                            &preparing[..p],
-                            &ready[..r],
-                            &finishing[..f],
-                            capacity - preparing_prompt,
-                            batch - usize::from(prompt.is_some()),
-                            1 - preparing_prompt,
-                        )
-                    else {
+                    let Some((mut selected, _, mut value)) = best_two_stage_cohort_with_scratch(
+                        &preparing,
+                        &ready_buf,
+                        &finishing_stage,
+                        capacity - preparing_prompt,
+                        batch - usize::from(prompt.is_some()),
+                        1 - preparing_prompt,
+                        &mut two_stage,
+                    ) else {
                         return;
                     };
                     if let Some((slot, work, promoted)) = prompt {
@@ -1470,11 +1666,11 @@ impl RequestScheduler {
                     }
                     let rate = ValueRate::new(horizon, value, age_price);
                     if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                        best = Some((fill(selected), rate));
+                        best = Some((selected, rate));
                     }
                 };
                 eval_mixed(pred.predict(0, 0), None);
-                for &(slot, work, start_pos, promoted) in &prompt_offers[..prompt_count] {
+                for &(slot, work, start_pos, promoted) in &prompt_offers {
                     eval_mixed(pred.predict(work, start_pos), Some((slot, work, promoted)));
                 }
                 return;
@@ -1497,98 +1693,107 @@ impl RequestScheduler {
             };
             let total_ms = horizon as f64 / 1e6;
             let first_ms = duration_ns as f64 / 1e6;
-            let mut preparing = vec![(0, 0.0); lanes];
-            let mut ready = vec![(0, 0.0); lanes];
-            let mut finishing = vec![(0, 0.0); lanes];
+            preparing.clear();
+            ready_buf.clear();
+            finishing_stage.clear();
             let mut prompts: [Option<(usize, f64)>; 2] = [None, None];
-            let (mut p, mut r, mut f) = (0, 0, 0);
             let mixed = following == GraphKind::Mixed;
             let decode = if self.speculative_widths.is_empty() {
                 GraphKind::Decode
             } else {
                 GraphKind::Speculative
             };
-            for (slot, entry) in self.slots.iter().enumerate() {
-                let Some(request) = entry.request.as_ref() else {
-                    continue;
-                };
-                let offered = mask.contains(slot);
-                if offered && terminal_cleanup(request) {
-                    finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
-                    f += 1;
-                    continue;
-                }
-                let promoted_kind = offered
-                    .then(|| self.following_kind(request, kind))
-                    .flatten();
-                let ready_kind = self
-                    .eligible(request)
-                    .then(|| self.request_kind(request))
-                    .flatten();
-                let accepts = |k: GraphKind| {
-                    if mixed {
-                        (k == GraphKind::Prefill && !request.deferred_prefill) || k == decode
+            for &slot in &finishing_slots {
+                finishing_stage.push((slot, values[slot].finish(first_ms, total_ms)));
+            }
+            let preceding = if horizon == 0 { 0 } else { duration_ns };
+            if !mixed && following == decode {
+                for &(slot, promoted) in &decode_active_slots {
+                    let request = self.slots[slot].request.as_ref().unwrap();
+                    let offer = (
+                        slot,
+                        self.cached_lane_value_within(
+                            request,
+                            following,
+                            width,
+                            preceding,
+                            horizon,
+                            values[slot],
+                            curves,
+                        ),
+                    );
+                    if promoted {
+                        preparing.push(offer);
                     } else {
-                        k == following
+                        ready_buf.push(offer);
                     }
-                };
-                let (role, promoted) = if let Some(k) = promoted_kind.filter(|k| accepts(*k)) {
-                    (k, true)
-                } else if let Some(k) = ready_kind.filter(|k| accepts(*k)) {
-                    (k, false)
-                } else {
-                    continue;
-                };
-                let extent = if mixed && role == GraphKind::Prefill {
-                    prefill
-                } else {
-                    width
-                };
-                if role.is_prefill() {
-                    let cut = self.estimated_checkpoint_cut(request);
-                    if self.prefill_work_through(request, extent, cut) == 0 {
+                }
+            } else {
+                for &(slot, promoted_kind, ready_kind) in &active_slots {
+                    let request = self.slots[slot].request.as_ref().unwrap();
+                    let accepts = |k: GraphKind| {
+                        if mixed {
+                            (k == GraphKind::Prefill && !request.deferred_prefill) || k == decode
+                        } else {
+                            k == following
+                        }
+                    };
+                    let (role, promoted) = if let Some(k) = promoted_kind.filter(|k| accepts(*k)) {
+                        (k, true)
+                    } else if let Some(k) = ready_kind.filter(|k| accepts(*k)) {
+                        (k, false)
+                    } else {
+                        continue;
+                    };
+                    let extent = if mixed && role == GraphKind::Prefill {
+                        prefill
+                    } else {
+                        width
+                    };
+                    if role.is_prefill() {
+                        let cut = self.estimated_checkpoint_cut(request);
+                        if self.prefill_work_through(request, extent, cut) == 0 {
+                            continue;
+                        }
+                    }
+                    let offer = (
+                        slot,
+                        self.cached_lane_value_within(
+                            request,
+                            role,
+                            extent,
+                            preceding,
+                            horizon,
+                            values[slot],
+                            curves,
+                        ),
+                    );
+                    if mixed && role == GraphKind::Prefill {
+                        let best = &mut prompts[usize::from(promoted)];
+                        if best.is_none_or(|(_, value)| offer.1 > value) {
+                            *best = Some(offer);
+                        }
                         continue;
                     }
-                }
-                let preceding = if horizon == 0 { 0 } else { duration_ns };
-                let offer = (
-                    slot,
-                    self.cached_lane_value_within(
-                        request,
-                        role,
-                        extent,
-                        preceding,
-                        horizon,
-                        values[slot],
-                        curves,
-                    ),
-                );
-                if mixed && role == GraphKind::Prefill {
-                    let best = &mut prompts[usize::from(promoted)];
-                    if best.is_none_or(|(_, value)| offer.1 > value) {
-                        *best = Some(offer);
+                    if promoted {
+                        preparing.push(offer);
+                    } else {
+                        ready_buf.push(offer);
                     }
-                    continue;
-                }
-                if promoted {
-                    preparing[p] = offer;
-                    p += 1;
-                } else {
-                    ready[r] = offer;
-                    r += 1;
                 }
             }
             for prompt in std::iter::once(None).chain(prompts.into_iter().enumerate().filter_map(
                 |(promoted, offer)| offer.map(|(slot, value)| Some((slot, value, promoted == 1))),
             )) {
                 let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, promoted)| promoted));
-                let Some((mut selected, _, mut value)) = best_two_stage_cohort(
-                    &preparing[..p],
-                    &ready[..r],
-                    &finishing[..f],
+                let Some((mut selected, _, mut value)) = best_two_stage_cohort_with_scratch(
+                    &preparing,
+                    &ready_buf,
+                    &finishing_stage,
                     capacity - preparing_prompt,
                     batch - usize::from(prompt.is_some()),
                     1 - preparing_prompt,
+                    &mut two_stage,
                 ) else {
                     continue;
                 };
@@ -1600,7 +1805,7 @@ impl RequestScheduler {
                 }
                 let rate = ValueRate::new(horizon, value, age_price);
                 if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                    best = Some((fill(selected), rate));
+                    best = Some((selected, rate));
                 }
             }
         };
@@ -1635,124 +1840,152 @@ impl RequestScheduler {
             && discovery.has_measured_decode
             && !discovery.has_measured_ordinary_prefill;
         let mut smallest_packed_seed: Option<(usize, usize, usize, u8, PackedCohort)> = None;
-        for &(following, batch, width, packed) in &self.packed_prefill_catalog {
-            let Some(raw_ns) = self.costs.packed_prefill_duration(following, batch, width, packed) else {
-                continue;
-            };
-            if raw_ns == 0 && cold_seed_packed {
-                if discovery.yield_backed_off_cold_seed && discovery.ordinary_cold_seed_backed_off {
+        if packed_text_slots.len() >= 2 {
+            let mut packed_scratch = PackedPrefillScratch::default();
+            let mut last_offer_key: Option<(GraphKind, usize, bool)> = None;
+            for &(following, batch, width, packed) in &self.packed_prefill_catalog {
+                let Some(raw_ns) = self.costs.packed_prefill_duration(following, batch, width, packed) else {
+                    continue;
+                };
+                if raw_ns == 0 && cold_seed_packed {
+                    if discovery.yield_backed_off_cold_seed && discovery.ordinary_cold_seed_backed_off {
+                        continue;
+                    }
+                    if !discovery.ordinary_cold_seed_exhausted
+                        && min_solo_ordinary_seed.is_some_and(|solo| packed >= solo)
+                    {
+                        continue;
+                    }
+                }
+                let non_terminal = self.is_non_terminal_prefill_step(following, batch, width, packed);
+                let lane_limit = self.packed_prefill_query_limit(following, batch, width, packed);
+                let offer_key = (following, lane_limit, non_terminal);
+                if last_offer_key != Some(offer_key) {
+                    self.fill_packed_prefill_offers_from_slots(
+                        &packed_text_slots,
+                        following,
+                        lane_limit,
+                        non_terminal,
+                        values,
+                        age_price,
+                        &mut prefill_plans,
+                        &mut packed_scratch.offers,
+                    );
+                    packed_scratch.prepare_orders();
+                    last_offer_key = Some(offer_key);
+                }
+                let Some(choice) = Self::select_packed_prefill_cohort_with_orders(
+                    &packed_scratch.offers,
+                    &packed_scratch.order_by_value,
+                    &packed_scratch.order_by_density,
+                    self.slots.len(),
+                    batch,
+                    packed,
+                    Some(capacity),
+                    false,
+                    &mut packed_scratch.cand_pairs,
+                    &mut packed_scratch.best_pairs,
+                ) else {
+                    continue;
+                };
+                if raw_ns == 0 && cold_seed_packed && !discovery.ordinary_cold_seed_exhausted {
+                    let shape_key = (packed, batch, width, following as u8);
+                    if smallest_packed_seed
+                        .as_ref()
+                        .is_none_or(|&(p, b, w, k, _)| shape_key < (p, b, w, k))
+                    {
+                        smallest_packed_seed = Some((packed, batch, width, following as u8, choice));
+                    }
                     continue;
                 }
-                if !discovery.ordinary_cold_seed_exhausted
-                    && min_solo_ordinary_seed.is_some_and(|solo| packed >= solo)
-                {
-                    continue;
+                let ns = if raw_ns > 0 {
+                    raw_ns
+                } else if age_price > 0.0 {
+                    let max_pos = bits(choice.mask)
+                        .map(|s| self.slots[s].request.as_ref().unwrap().scheduled_consumed)
+                        .max()
+                        .unwrap_or(0);
+                    self.costs
+                        .interpolated_packed_prefill_duration(following, packed, max_pos)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let horizon = if ns == 0 || duration_ns == 0 {
+                    0
+                } else {
+                    ns.saturating_add(duration_ns)
+                };
+                let total_ms = horizon as f64 / 1e6;
+                let first_ms = duration_ns as f64 / 1e6;
+                let mut selected = choice.promoted_mask;
+                let mut value = choice.total_value;
+                Self::fill_finishing_lanes_from_slots(
+                    &finishing_slots,
+                    &mut selected,
+                    &mut value,
+                    capacity.saturating_sub(choice.promoted_count()),
+                    first_ms,
+                    total_ms,
+                    values,
+                    &mut finishing_buf,
+                );
+                let rate = ValueRate::new(horizon, value, age_price);
+                if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                    best = Some((selected, rate));
                 }
-            }
-            let non_terminal = self.is_non_terminal_prefill_step(following, batch, width, packed);
-            let lane_limit = self.packed_prefill_query_limit(following, batch, width, packed);
-            let (offers, n) = self.packed_prefill_offers(
-                following,
-                lane_limit,
-                non_terminal,
-                values,
-                age_price,
-                &mut prefill_plans,
-                Some((mask, kind)),
-            );
-            let Some(choice) = Self::select_packed_prefill_cohort(
-                &offers[..n],
-                self.slots.len(),
-                batch,
-                packed,
-                Some(capacity),
-            ) else {
-                continue;
-            };
-            if raw_ns == 0 && cold_seed_packed && !discovery.ordinary_cold_seed_exhausted {
-                let shape_key = (packed, batch, width, following as u8);
-                if smallest_packed_seed
-                    .as_ref()
-                    .is_none_or(|&(p, b, w, k, _)| shape_key < (p, b, w, k))
-                {
-                    smallest_packed_seed = Some((packed, batch, width, following as u8, choice));
-                }
-                continue;
-            }
-            let ns = if raw_ns > 0 {
-                raw_ns
-            } else if age_price > 0.0 {
-                let max_pos = bits(choice.mask)
-                    .map(|s| self.slots[s].request.as_ref().unwrap().scheduled_consumed)
-                    .max()
-                    .unwrap_or(0);
-                self.costs
-                    .interpolated_packed_prefill_duration(following, packed, max_pos)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let horizon = if ns == 0 || duration_ns == 0 {
-                0
-            } else {
-                ns.saturating_add(duration_ns)
-            };
-            let total_ms = horizon as f64 / 1e6;
-            let first_ms = duration_ns as f64 / 1e6;
-            let mut selected = choice.promoted_mask;
-            let mut value = choice.total_value;
-            self.fill_finishing_lanes(
-                mask,
-                &mut selected,
-                &mut value,
-                capacity.saturating_sub(choice.promoted_count()),
-                first_ms,
-                total_ms,
-                values,
-            );
-            let rate = ValueRate::new(horizon, value, age_price);
-            if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                best = Some((fill(selected), rate));
             }
         }
         if let Some((_, _, _, _, choice)) = smallest_packed_seed {
             let first_ms = duration_ns as f64 / 1e6;
             let mut selected = choice.promoted_mask;
             let mut value = choice.total_value;
-            self.fill_finishing_lanes(
-                mask,
+            Self::fill_finishing_lanes_from_slots(
+                &finishing_slots,
                 &mut selected,
                 &mut value,
                 capacity.saturating_sub(choice.promoted_count()),
                 first_ms,
                 0.0,
                 values,
+                &mut finishing_buf,
             );
             let rate = ValueRate::new(0, value, age_price);
             if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                best = Some((fill(selected), rate));
+                best = Some((selected, rate));
             }
         }
-        let mut terminal = Vec::new();
-        for slot in
-            bits(mask).filter(|s| terminal_cleanup(self.slots[*s].request.as_ref().unwrap()))
-        {
+        if !finishing_slots.is_empty() {
+            finishing_buf.clear();
             let ms = duration_ns as f64 / 1e6;
-            terminal.push((slot, values[slot].finish(ms, ms)));
-        }
-        if !terminal.is_empty() {
-            let selected = best_cohort(&terminal, capacity);
-            let immediate = terminal
+            for &slot in &finishing_slots {
+                finishing_buf.push((slot, values[slot].finish(ms, ms)));
+            }
+            let selected = best_cohort(&finishing_buf, capacity);
+            let immediate = finishing_buf
                 .iter()
                 .filter(|(s, _)| selected.contains(*s))
                 .map(|(_, v)| v)
                 .sum();
             let rate = ValueRate::new(duration_ns, immediate, age_price);
             if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                best = Some((fill(selected), rate));
+                best = Some((selected, rate));
             }
         }
-        best
+        best.map(|(selected, rate)| {
+            let count = selected.count_ones() as usize;
+            if count == capacity {
+                (selected, rate)
+            } else {
+                let mut remaining = Vec::with_capacity(first_offers.len());
+                for &offer in first_offers {
+                    if !selected.contains(offer.0) {
+                        remaining.push(offer);
+                    }
+                }
+                (selected | best_cohort(&remaining, capacity - count), rate)
+            }
+        })
     }
 
     fn lane_tokens(&self, r: &LiveRequest, kind: GraphKind, capacity: usize) -> usize {
@@ -1948,12 +2181,43 @@ impl RequestScheduler {
     /// work fits within `packed`. When `promoted_limit` is `Some(cap)`, at least one promoted lane
     /// (and at most `cap` promoted lanes) is reserved before ready lanes can fill the remaining
     /// slots, matching two-stage continuation semantics.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn select_packed_prefill_cohort(
         offers: &[(usize, usize, f64, bool)],
         slot_len: usize,
         batch: usize,
         packed: usize,
         promoted_limit: Option<usize>,
+    ) -> Option<PackedCohort> {
+        let mut scratch = PackedPrefillScratch::default();
+        scratch.offers.extend_from_slice(offers);
+        scratch.prepare_orders();
+        Self::select_packed_prefill_cohort_with_orders(
+            &scratch.offers,
+            &scratch.order_by_value,
+            &scratch.order_by_density,
+            slot_len,
+            batch,
+            packed,
+            promoted_limit,
+            true,
+            &mut scratch.cand_pairs,
+            &mut scratch.best_pairs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_packed_prefill_cohort_with_orders(
+        offers: &[(usize, usize, f64, bool)],
+        order_by_value: &[usize],
+        order_by_density: &[usize],
+        slot_len: usize,
+        batch: usize,
+        packed: usize,
+        promoted_limit: Option<usize>,
+        materialize_lengths: bool,
+        cand_pairs: &mut Vec<(usize, usize)>,
+        best_pairs: &mut Vec<(usize, usize)>,
     ) -> Option<PackedCohort> {
         let count = offers.len();
         if count < 2 || batch < 2 || promoted_limit == Some(0) {
@@ -1976,8 +2240,8 @@ impl RequestScheduler {
                 min_ready_work = work;
             }
         }
-        let mut base = Vec::with_capacity(offers.len());
-        for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
+        let is_pairable = |i: usize| -> bool {
+            let (_, work, _, promoted) = offers[i];
             let min_partner = if promoted && promoted_limit == Some(1) {
                 min_ready_work
             } else if i == min1.1 {
@@ -1985,32 +2249,20 @@ impl RequestScheduler {
             } else {
                 min1.0
             };
-            if min_partner < usize::MAX && work.saturating_add(min_partner) <= packed {
-                base.push(i);
-            }
-        }
-        if base.len() < 2 {
+            min_partner < usize::MAX && work.saturating_add(min_partner) <= packed
+        };
+        if min2_work == usize::MAX || min1.0.saturating_add(min2_work) > packed {
             return None;
         }
         debug_assert!(offers.iter().all(|&(slot, ..)| slot < slot_len));
-        let mut best: Option<PackedCohort> = None;
-        for by_density in [false, true] {
-            let mut order = base.clone();
-            order.sort_unstable_by(|&a, &b| {
-                let (sa, wa, va, _) = offers[a];
-                let (sb, wb, vb, _) = offers[b];
-                let primary = if by_density {
-                    (vb / wb as f64)
-                        .total_cmp(&(va / wa as f64))
-                        .then_with(|| vb.total_cmp(&va))
-                } else {
-                    vb.total_cmp(&va)
-                };
-                primary.then_with(|| wa.cmp(&wb)).then_with(|| sa.cmp(&sb))
-            });
+        debug_assert_eq!(order_by_value.len(), count);
+        debug_assert_eq!(order_by_density.len(), count);
+        let mut best: Option<(LaneMask, LaneMask, usize, f64)> = None;
+        best_pairs.clear();
+        for order in [order_by_value, order_by_density] {
             let mut mask = LaneMask::EMPTY;
             let mut promoted_mask = LaneMask::EMPTY;
-            let mut lengths = vec![0usize; slot_len];
+            cand_pairs.clear();
             let mut total_work = 0usize;
             let mut total_value = 0.0f64;
 
@@ -2018,11 +2270,13 @@ impl RequestScheduler {
             // cannot crowd out all promoted lanes and spuriously reject a valid cohort.
             let mut seeded: Option<usize> = None;
             if promoted_limit.is_some() {
-                if let Some(&idx) = order.iter().find(|&&i| offers[i].3) {
+                if let Some(&idx) = order.iter().find(|&&i| offers[i].3 && is_pairable(i)) {
                     let (slot, work, val, _) = offers[idx];
                     mask.insert(slot);
                     promoted_mask.insert(slot);
-                    lengths[slot] = work;
+                    if materialize_lengths {
+                        cand_pairs.push((slot, work));
+                    }
                     total_work = work;
                     total_value = val;
                     seeded = Some(idx);
@@ -2030,11 +2284,11 @@ impl RequestScheduler {
                     return None;
                 }
             }
-            for &idx in &order {
+            for &idx in order {
                 if mask.count_ones() as usize == batch {
                     break;
                 }
-                if seeded == Some(idx) {
+                if seeded == Some(idx) || !is_pairable(idx) {
                     continue;
                 }
                 let (slot, work, val, promoted) = offers[idx];
@@ -2047,7 +2301,9 @@ impl RequestScheduler {
                     continue;
                 }
                 mask.insert(slot);
-                lengths[slot] = work;
+                if materialize_lengths {
+                    cand_pairs.push((slot, work));
+                }
                 total_work += work;
                 total_value += val;
                 if promoted {
@@ -2057,54 +2313,64 @@ impl RequestScheduler {
             if mask.count_ones() < 2 {
                 continue;
             }
-            let candidate = PackedCohort {
+            let selected_count = mask.count_ones() as usize;
+            let better = best.is_none_or(|(prev_mask, _, prev_work, prev_val)| {
+                total_value
+                    .total_cmp(&prev_val)
+                    .then_with(|| selected_count.cmp(&(prev_mask.count_ones() as usize)))
+                    .then_with(|| total_work.cmp(&prev_work))
+                    .then_with(|| prev_mask.cmp(&mask))
+                    .is_gt()
+            });
+            if better {
+                best = Some((mask, promoted_mask, total_work, total_value));
+                if materialize_lengths {
+                    std::mem::swap(best_pairs, cand_pairs);
+                }
+            }
+        }
+        best.map(|(mask, promoted_mask, total_work, total_value)| {
+            let lengths = if materialize_lengths {
+                let mut v = vec![0usize; slot_len];
+                for &(slot, work) in best_pairs.iter() {
+                    v[slot] = work;
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            PackedCohort {
                 mask,
                 promoted_mask,
                 lengths,
                 total_work,
                 total_value,
-            };
-            let better = best.as_ref().is_none_or(|prev| {
-                candidate
-                    .total_value
-                    .total_cmp(&prev.total_value)
-                    .then_with(|| candidate.selected().cmp(&prev.selected()))
-                    .then_with(|| candidate.total_work.cmp(&prev.total_work))
-                    .then_with(|| prev.mask.cmp(&candidate.mask))
-                    .is_gt()
-            });
-            if better {
-                best = Some(candidate);
             }
-        }
-        best
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fill_finishing_lanes(
-        &self,
-        mask: LaneMask,
+    fn fill_finishing_lanes_from_slots(
+        finishing_slots: &[usize],
         selected: &mut LaneMask,
         value: &mut f64,
         remaining_capacity: usize,
         first_ms: f64,
         total_ms: f64,
         values: &[LaneValue],
+        finishing: &mut Vec<(usize, f64)>,
     ) {
-        if remaining_capacity == 0 {
+        if remaining_capacity == 0 || finishing_slots.is_empty() {
             return;
         }
-        let mut finishing = Vec::new();
-        for (other_slot, other_entry) in self.slots.iter().enumerate() {
-            if !mask.contains(other_slot) || selected.contains(other_slot) {
-                continue;
-            }
-            if other_entry.request.as_ref().is_some_and(terminal_cleanup) {
+        finishing.clear();
+        for &other_slot in finishing_slots {
+            if !selected.contains(other_slot) {
                 finishing.push((other_slot, values[other_slot].finish(first_ms, total_ms)));
             }
         }
         if !finishing.is_empty() {
-            let extra = best_cohort(&finishing, remaining_capacity);
+            let extra = best_cohort(finishing, remaining_capacity);
             *selected |= extra;
             *value += finishing
                 .iter()
@@ -2114,48 +2380,21 @@ impl RequestScheduler {
         }
     }
 
-    fn packed_prefill_offers(
+    #[allow(clippy::too_many_arguments)]
+    fn fill_packed_prefill_offers_from_slots(
         &self,
+        eligible_slots: &[(usize, bool)],
         kind: GraphKind,
         width: usize,
         non_terminal: bool,
         values: &[LaneValue],
         age_price: f64,
         prefill_plans: &mut [PrefillSlotPlan],
-        continuation: Option<(LaneMask, GraphKind)>,
-    ) -> (Vec<(usize, usize, f64, bool)>, usize) {
-        let mut offers = vec![(0usize, 0usize, 0.0f64, false); self.slots.len()];
-        let mut count = 0usize;
-        for (slot, entry) in self.slots.iter().enumerate() {
-            let Some(request) = entry.request.as_ref() else {
-                continue;
-            };
-            if !Self::is_text_only_prefill_request(request) {
-                continue;
-            }
-            let promoted = match continuation {
-                Some((mask, current_kind)) => {
-                    let offered = mask.contains(slot);
-                    let promoted = offered
-                        && !terminal_cleanup(request)
-                        && self.following_kind(request, current_kind) == Some(GraphKind::Prefill);
-                    let ready = !offered
-                        && self.eligible(request)
-                        && self.request_kind(request) == Some(GraphKind::Prefill);
-                    if !promoted && !ready {
-                        continue;
-                    }
-                    promoted
-                }
-                None => {
-                    if !self.eligible(request)
-                        || self.request_kind(request) != Some(GraphKind::Prefill)
-                    {
-                        continue;
-                    }
-                    false
-                }
-            };
+        offers: &mut Vec<(usize, usize, f64, bool)>,
+    ) {
+        offers.clear();
+        for &(slot, promoted) in eligible_slots {
+            let request = self.slots[slot].request.as_ref().unwrap();
             let (cut, terminal_only) =
                 self.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
             let work = self.prefill_work_through(request, width, cut);
@@ -2172,10 +2411,8 @@ impl RequestScheduler {
                 continue;
             }
             let val = self.prefill_lane_value(request, kind, work, values[slot]);
-            offers[count] = (slot, work, val, promoted);
-            count += 1;
+            offers.push((slot, work, val, promoted));
         }
-        (offers, count)
     }
 
     fn packed_prefill_lane_compatible(
@@ -2219,10 +2456,30 @@ impl RequestScheduler {
         min_solo_ordinary_seed: Option<usize>,
         prefill_plans: &mut [PrefillSlotPlan],
     ) {
+        if self.packed_prefill_catalog.is_empty() {
+            return;
+        }
+        let mut eligible_slots: Vec<(usize, bool)> = Vec::new();
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(request) = entry.request.as_ref() else {
+                continue;
+            };
+            if Self::is_text_only_prefill_request(request)
+                && self.eligible(request)
+                && self.request_kind(request) == Some(GraphKind::Prefill)
+            {
+                eligible_slots.push((slot, false));
+            }
+        }
+        if eligible_slots.len() < 2 {
+            return;
+        }
         let cold_seed_mode = age_price > 0.0
             && discovery.has_measured_decode
             && !discovery.has_measured_ordinary_prefill;
         let mut smallest_cold_seed: Option<(usize, usize, usize, u8, Candidate)> = None;
+        let mut scratch = PackedPrefillScratch::default();
+        let mut last_offer_key: Option<(GraphKind, usize, bool)> = None;
         for &(kind, batch, width, packed) in &self.packed_prefill_catalog {
             let Some(raw_duration_ns) = self.costs.packed_prefill_duration(kind, batch, width, packed)
             else {
@@ -2240,21 +2497,32 @@ impl RequestScheduler {
             }
             let non_terminal = self.is_non_terminal_prefill_step(kind, batch, width, packed);
             let lane_limit = self.packed_prefill_query_limit(kind, batch, width, packed);
-            let (offers, count) = self.packed_prefill_offers(
-                kind,
-                lane_limit,
-                non_terminal,
-                values,
-                age_price,
-                prefill_plans,
-                None,
-            );
-            let Some(choice) = Self::select_packed_prefill_cohort(
-                &offers[..count],
+            let offer_key = (kind, lane_limit, non_terminal);
+            if last_offer_key != Some(offer_key) {
+                self.fill_packed_prefill_offers_from_slots(
+                    &eligible_slots,
+                    kind,
+                    lane_limit,
+                    non_terminal,
+                    values,
+                    age_price,
+                    prefill_plans,
+                    &mut scratch.offers,
+                );
+                scratch.prepare_orders();
+                last_offer_key = Some(offer_key);
+            }
+            let Some(choice) = Self::select_packed_prefill_cohort_with_orders(
+                &scratch.offers,
+                &scratch.order_by_value,
+                &scratch.order_by_density,
                 self.slots.len(),
                 batch,
                 packed,
                 None,
+                true,
+                &mut scratch.cand_pairs,
+                &mut scratch.best_pairs,
             ) else {
                 continue;
             };
@@ -2619,12 +2887,35 @@ impl RequestScheduler {
         optimistic: bool,
         curves: &mut CurveCache,
     ) {
-        let lanes = self.slots.len();
+        if self.mixed_catalog.is_empty() {
+            return;
+        }
         let decode = if self.speculative_widths.is_empty() {
             GraphKind::Decode
         } else {
             GraphKind::Speculative
         };
+        let mut decoder_slots = Vec::new();
+        let mut eligible_prefill_slots = Vec::new();
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
+                continue;
+            };
+            match self.request_kind(r) {
+                Some(GraphKind::Prefill) if !r.deferred_prefill => {
+                    eligible_prefill_slots.push(slot);
+                }
+                Some(kind) if kind == decode => {
+                    decoder_slots.push(slot);
+                }
+                _ => {}
+            }
+        }
+        if decoder_slots.is_empty() && eligible_prefill_slots.is_empty() {
+            return;
+        }
+        let mut prefill_slots = Vec::with_capacity(eligible_prefill_slots.len());
+        let mut decoders = Vec::with_capacity(decoder_slots.len());
         for &(batch, width, prefill) in &self.mixed_catalog {
             let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
                 continue;
@@ -2632,46 +2923,31 @@ impl RequestScheduler {
             let decode_ns = predictor.map_or(0, |p| p.predict(0, 0));
             let prefill_unmeasured = predictor.is_none_or(|p| !p.has_positive_fill());
             let variable_cost = predictor.is_some_and(|p| !p.is_constant());
-            let mut decoder_slots = vec![0usize; lanes];
-            let mut decoder_count = 0usize;
-            let mut prefill_slots = vec![(0usize, 0usize, 0u64); lanes];
-            let mut prefill_count = 0usize;
-            for (slot, entry) in self.slots.iter().enumerate() {
-                let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
+            prefill_slots.clear();
+            for &slot in &eligible_prefill_slots {
+                let r = self.slots[slot].request.as_ref().unwrap();
+                let work = self.prefill_work(r, prefill);
+                if work == 0 {
                     continue;
-                };
-                match self.request_kind(r) {
-                    Some(GraphKind::Prefill) if !r.deferred_prefill => {
-                        let work = self.prefill_work(r, prefill);
-                        if work == 0 {
-                            continue;
-                        }
-                        if prefill_unmeasured
-                            && self.mixed_catalog.iter().any(|&(b, w, smaller)| {
-                                b == batch
-                                    && w == width
-                                    && smaller < prefill
-                                    && self.prefill_work(r, smaller) == work
-                            })
-                        {
-                            continue;
-                        }
-                        prefill_slots[prefill_count] = (slot, work, r.scheduled_consumed);
-                        prefill_count += 1;
-                    }
-                    Some(kind) if kind == decode => {
-                        decoder_slots[decoder_count] = slot;
-                        decoder_count += 1;
-                    }
-                    _ => {}
                 }
+                if prefill_unmeasured
+                    && self.mixed_catalog.iter().any(|&(b, w, smaller)| {
+                        b == batch
+                            && w == width
+                            && smaller < prefill
+                            && self.prefill_work(r, smaller) == work
+                    })
+                {
+                    continue;
+                }
+                prefill_slots.push((slot, work, r.scheduled_consumed));
             }
             let mut score_decoders = |duration_ns: u64, limit: usize| -> (LaneMask, f64) {
-                if decoder_count == 0 || limit == 0 {
+                if decoder_slots.is_empty() || limit == 0 {
                     return (LaneMask::EMPTY, 0.0);
                 }
-                let mut decoders = vec![(0usize, 0.0); decoder_count];
-                for (idx, &slot) in decoder_slots[..decoder_count].iter().enumerate() {
+                decoders.clear();
+                for &slot in &decoder_slots {
                     let r = self.slots[slot].request.as_ref().unwrap();
                     let val = if optimistic {
                         let tokens = self.speculative_tokens(r, width);
@@ -2682,7 +2958,7 @@ impl RequestScheduler {
                     } else {
                         self.cached_lane_value(r, decode, width, duration_ns, values[slot], curves)
                     };
-                    decoders[idx] = (slot, val);
+                    decoders.push((slot, val));
                 }
                 let mask = best_cohort(&decoders, limit);
                 let expected = decoders
@@ -2718,13 +2994,13 @@ impl RequestScheduler {
                     });
                 }
             }
-            if prefill_count == 0 {
+            if prefill_slots.is_empty() {
                 continue;
             }
             let best_prompt = if variable_cost {
                 let pred = predictor.unwrap();
                 let mut best: Option<(usize, LaneMask, u64, ValueRate)> = None;
-                for &(slot, work, start_pos) in &prefill_slots[..prefill_count] {
+                for &(slot, work, start_pos) in &prefill_slots {
                     let slot_ns = pred.predict(work, start_pos);
                     let r = self.slots[slot].request.as_ref().unwrap();
                     let prompt_value = self.prefill_lane_value(
@@ -2750,7 +3026,7 @@ impl RequestScheduler {
                 best
             } else {
                 let mut best_value: Option<(usize, f64)> = None;
-                for &(slot, work, _) in &prefill_slots[..prefill_count] {
+                for &(slot, work, _) in &prefill_slots {
                     let r = self.slots[slot].request.as_ref().unwrap();
                     let value = self.prefill_lane_value(
                         r,
@@ -3696,26 +3972,30 @@ impl RequestScheduler {
             std::cmp::Reverse<u64>,
             usize,
         )> = None;
-        let aged_count = self
-            .slots
-            .iter()
-            .filter_map(|e| e.request.as_ref())
-            .filter(|r| {
-                self.eligible(r)
-                    && self.request_kind(r) == Some(expected_request_kind)
-                    && self
-                        .now_ns
-                        .saturating_sub(r.accounting.last_progress_ns)
-                        >= SINGLE_PREFILL_STARVATION_AGE_NS
-            })
-            .count();
         // When >= 2 eligible single-lane prefills exceed the 8 s starvation threshold
         // (e.g. during a high-concurrency cold storm), interleave SRPT waves with a
         // periodic oldest-aged FIFO rescue wave every `SINGLE_PREFILL_AGED_RESCUE_PERIOD`
         // steps so short completing turns drain promptly without starving long prompts.
         // When 0 or 1 lanes are aged, preserve the exact non-storm selection order.
-        let use_storm_srpt =
-            aged_count >= 2 && self.submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD != 0;
+        let non_rescue_step = self.submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD != 0;
+        let mut eligible_slots: Vec<(usize, bool)> = Vec::new();
+        let mut aged_count = 0usize;
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
+            }) else {
+                continue;
+            };
+            let aged = self
+                .now_ns
+                .saturating_sub(r.accounting.last_progress_ns)
+                >= SINGLE_PREFILL_STARVATION_AGE_NS;
+            if aged {
+                aged_count += 1;
+            }
+            eligible_slots.push((slot, aged));
+        }
+        let use_storm_srpt = non_rescue_step && aged_count >= 2;
         let mut best_srpt: Option<(
             bool,                   // prefers
             bool,                   // in_progress
@@ -3729,12 +4009,8 @@ impl RequestScheduler {
             && !self.terminal_prefill_catalog.is_empty()
             && !self.is_non_terminal_prefill(kind, capacity);
         let max_prefill_cap = self.prefill_catalog.last().copied().unwrap_or(0);
-        for (slot, entry) in self.slots.iter().enumerate() {
-            let Some(r) = entry.request.as_ref().filter(|r| {
-                self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
-            }) else {
-                continue;
-            };
+        for (slot, aged) in eligible_slots {
+            let r = self.slots[slot].request.as_ref().unwrap();
             let cut = self.checkpoint_cut(r);
             let work = self.prefill_work_through(r, capacity, cut);
             if work == 0 {
@@ -3800,10 +4076,6 @@ impl RequestScheduler {
                 }
                 continue;
             }
-            let aged = self
-                .now_ns
-                .saturating_sub(r.accounting.last_progress_ns)
-                >= SINGLE_PREFILL_STARVATION_AGE_NS;
             let age_order = std::cmp::Reverse(if aged { r.admission_order } else { 0 });
             // Pre-starvation SRPT tie-break strictly for uncached cold prompts with no
             // uncached interior message boundary ahead of `prefix_tokens`: `Reverse(0)`
@@ -3811,11 +4083,17 @@ impl RequestScheduler {
             // baseline slot order while breaking equal-`work` ties among concurrent
             // unshared cold arrivals by shortest remaining prompt tokens (`Reverse(remaining)`).
             let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
-            let has_uncached_boundary = r
-                .message_boundaries
-                .iter()
-                .any(|&b| (b as u64) > r.prefix_tokens && b < r.prompt_tokens);
-            let unshared_cold = !aged && r.prefix_tokens == 0 && !has_uncached_boundary;
+            let unshared_cold = !aged
+                && r.prefix_tokens == 0
+                && {
+                    debug_assert!(r.message_boundaries.windows(2).all(|w| w[0] <= w[1]));
+                    let idx = r
+                        .message_boundaries
+                        .partition_point(|&b| (b as u64) <= r.prefix_tokens);
+                    !r.message_boundaries
+                        .get(idx)
+                        .is_some_and(|&b| b < r.prompt_tokens)
+                };
             let short_rem_tiebreak = std::cmp::Reverse(if unshared_cold { remaining } else { 0 });
             if best.is_none_or(
                 |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_short, b_slot)| {
@@ -3970,6 +4248,8 @@ impl RequestScheduler {
             && token_capacity < packed_token_capacity;
         let max_chunk = self.limits.prefill_chunk_size;
         let mut candidates: Vec<(bool, bool, bool, bool, u64, u64, usize, usize)> = Vec::new();
+        let mut has_in_progress = false;
+        let mut has_aged = false;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| {
                 self.eligible(r)
@@ -4037,6 +4317,8 @@ impl RequestScheduler {
             let in_progress = r.scheduled_consumed > r.prefix_tokens;
             let aged = self.now_ns.saturating_sub(r.accounting.last_progress_ns)
                 >= PACKED_PREFILL_STARVATION_AGE_NS;
+            has_in_progress |= in_progress;
+            has_aged |= aged;
             let remaining_prompt = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
             candidates.push((
                 prefers,
@@ -4162,6 +4444,9 @@ impl RequestScheduler {
         };
 
         let mut scheduled_aged = false;
+        let mut in_prog_aged: Vec<(u64, u64, usize, usize)> = Vec::new();
+        let mut aged_unstarted: Vec<(u64, usize, usize)> = Vec::new();
+        let mut partials_buf: Vec<(usize, u64, u64, usize)> = Vec::new();
         for want_prefers in [true, false] {
             if lanes.len() >= batch_capacity || remaining == 0 {
                 break;
@@ -4172,94 +4457,105 @@ impl RequestScheduler {
             // 1. Finish already-started multi-chunk prefills first (aged oldest first, then
             //    lanes completing within `lane_limit.min(remaining)`, then remaining partials
             //    by ascending `work.min(remaining)` and shortest `remaining_prompt`).
-            let mut in_prog_aged: Vec<(u64, u64, usize, usize)> = candidates
-                .iter()
-                .filter(|&&(prefers, in_progress, _, aged, ..)| {
-                    prefers == want_prefers && in_progress && aged
-                })
-                .map(|&(_, _, _, _, order, rem_p, work, slot)| (order, rem_p, work, slot))
-                .collect();
-            in_prog_aged.sort_unstable();
-            for (_, _, _, slot) in in_prog_aged {
-                if lanes.len() >= batch_capacity || remaining == 0 {
-                    break;
+            if has_in_progress {
+                if has_aged {
+                    in_prog_aged.clear();
+                    in_prog_aged.extend(
+                        candidates
+                            .iter()
+                            .filter(|&&(prefers, in_progress, _, aged, ..)| {
+                                prefers == want_prefers && in_progress && aged
+                            })
+                            .map(|&(_, _, _, _, order, rem_p, work, slot)| {
+                                (order, rem_p, work, slot)
+                            }),
+                    );
+                    in_prog_aged.sort_unstable();
+                    for &(_, _, _, slot) in &in_prog_aged {
+                        if lanes.len() >= batch_capacity || remaining == 0 {
+                            break;
+                        }
+                        if try_admit(
+                            slot,
+                            &mut lanes,
+                            &mut epochs,
+                            &mut remaining,
+                            &mut pending_cut_keys,
+                        ) {
+                            scheduled_aged = true;
+                        }
+                    }
                 }
-                if try_admit(
-                    slot,
-                    &mut lanes,
-                    &mut epochs,
-                    &mut remaining,
-                    &mut pending_cut_keys,
-                ) {
-                    scheduled_aged = true;
-                }
-            }
 
-            let mut in_prog_pending: Vec<(bool, u64, u64, usize, usize)> = candidates
-                .iter()
-                .filter(|&&(prefers, in_progress, _, aged, ..)| {
-                    prefers == want_prefers && in_progress && !aged
-                })
-                .map(|&(_, _, comp, _, order, rem_p, work, slot)| (comp, order, rem_p, work, slot))
-                .collect();
-            let mut in_prog_admitted = vec![false; in_prog_pending.len()];
-            // 1a. Already-started lanes that genuinely complete within `lane_limit.min(remaining)`.
-            for (idx, &(comp, _, _, work, slot)) in in_prog_pending.iter().enumerate() {
-                if lanes.len() >= batch_capacity || remaining == 0 {
-                    break;
-                }
-                if comp
-                    && work <= remaining
-                    && try_admit(
-                        slot,
-                        &mut lanes,
-                        &mut epochs,
-                        &mut remaining,
-                        &mut pending_cut_keys,
-                    )
-                {
-                    in_prog_admitted[idx] = true;
-                }
-            }
-            // 1b. Remaining already-started lanes (none of which complete under `remaining`),
-            //     ranked by actual work under `lane_limit.min(remaining)` then `remaining_prompt`.
-            if lanes.len() < batch_capacity && remaining > 0 {
-                let mut rest: Vec<(usize, u64, u64, usize)> = in_prog_pending
-                    .drain(..)
-                    .enumerate()
-                    .filter(|&(idx, _)| !in_prog_admitted[idx])
-                    .map(|(_, (_, order, rem_p, work, slot))| (work, rem_p, order, slot))
-                    .collect();
-                rest.sort_by_key(|&(work, rem_p, order, slot)| {
-                    (work.min(remaining), rem_p, order, slot)
-                });
-                for (_, _, _, slot) in rest {
+                let mut in_prog_admitted = LaneMask::EMPTY;
+                // 1a. Already-started lanes that genuinely complete within `lane_limit.min(remaining)`.
+                for &(prefers, in_progress, comp, aged, _, _, work, slot) in &candidates {
                     if lanes.len() >= batch_capacity || remaining == 0 {
                         break;
                     }
-                    try_admit(
+                    if prefers != want_prefers || !in_progress || aged || !comp || work > remaining {
+                        continue;
+                    }
+                    if try_admit(
                         slot,
                         &mut lanes,
                         &mut epochs,
                         &mut remaining,
                         &mut pending_cut_keys,
+                    ) {
+                        in_prog_admitted.insert(slot);
+                    }
+                }
+                // 1b. Remaining already-started lanes (none of which complete under `remaining`),
+                //     ranked by actual work under `lane_limit.min(remaining)` then `remaining_prompt`.
+                if lanes.len() < batch_capacity && remaining > 0 {
+                    partials_buf.clear();
+                    partials_buf.extend(
+                        candidates
+                            .iter()
+                            .filter(|&&(prefers, in_progress, _, aged, _, _, _, slot)| {
+                                prefers == want_prefers
+                                    && in_progress
+                                    && !aged
+                                    && !in_prog_admitted.contains(slot)
+                            })
+                            .map(|&(_, _, _, _, order, rem_p, work, slot)| {
+                                (work, rem_p, order, slot)
+                            }),
                     );
+                    partials_buf.sort_by_key(|&(work, rem_p, order, slot)| {
+                        (work.min(remaining), rem_p, order, slot)
+                    });
+                    for &(_, _, _, slot) in &partials_buf {
+                        if lanes.len() >= batch_capacity || remaining == 0 {
+                            break;
+                        }
+                        try_admit(
+                            slot,
+                            &mut lanes,
+                            &mut epochs,
+                            &mut remaining,
+                            &mut pending_cut_keys,
+                        );
+                    }
                 }
             }
 
             // 2. Reserve at most ONE oldest admissible aged unstarted lane per wave for
             //    strict starvation freedom without collapsing the rest of the wave to FIFO.
             let mut reserved_aged_slot: Option<usize> = None;
-            if !scheduled_aged && lanes.len() < batch_capacity && remaining > 0 {
-                let mut aged_unstarted: Vec<(u64, usize, usize)> = candidates
-                    .iter()
-                    .filter(|&&(prefers, in_progress, _, aged, ..)| {
-                        prefers == want_prefers && !in_progress && aged
-                    })
-                    .map(|&(_, _, _, _, order, _, work, slot)| (order, work, slot))
-                    .collect();
+            if has_aged && !scheduled_aged && lanes.len() < batch_capacity && remaining > 0 {
+                aged_unstarted.clear();
+                aged_unstarted.extend(
+                    candidates
+                        .iter()
+                        .filter(|&&(prefers, in_progress, _, aged, ..)| {
+                            prefers == want_prefers && !in_progress && aged
+                        })
+                        .map(|&(_, _, _, _, order, _, work, slot)| (order, work, slot)),
+                );
                 aged_unstarted.sort_unstable();
-                for (_, _, slot) in aged_unstarted {
+                for &(_, _, slot) in &aged_unstarted {
                     if try_admit(
                         slot,
                         &mut lanes,
@@ -4278,7 +4574,7 @@ impl RequestScheduler {
             //    relative to the live `lane_limit.min(remaining)` budget:
             //    3a. Lanes that genuinely complete within `remaining` (already sorted by
             //        ascending `max_work`, then `remaining_prompt`).
-            let mut admitted_unstarted: Vec<usize> = Vec::new();
+            let mut admitted_unstarted = LaneMask::EMPTY;
             for &(prefers, in_progress, comp, _, _, _, work, slot) in &candidates {
                 if lanes.len() >= batch_capacity || remaining == 0 {
                     break;
@@ -4298,27 +4594,31 @@ impl RequestScheduler {
                     &mut remaining,
                     &mut pending_cut_keys,
                 ) {
-                    admitted_unstarted.push(slot);
+                    admitted_unstarted.insert(slot);
                 }
             }
             //    3b. Remaining unstarted lanes (including formerly-completing lanes whose
             //        `max_work > remaining`, now non-completing under `remaining`), ranked by
             //        effective work `work.min(remaining)`, then shortest `remaining_prompt`.
             if lanes.len() < batch_capacity && remaining > 0 {
-                let mut partials: Vec<(usize, u64, u64, usize)> = candidates
-                    .iter()
-                    .filter(|&&(prefers, in_progress, _, _, _, _, _, slot)| {
-                        prefers == want_prefers
-                            && !in_progress
-                            && reserved_aged_slot != Some(slot)
-                            && !admitted_unstarted.contains(&slot)
-                    })
-                    .map(|&(_, _, _, _, order, rem_p, work, slot)| (work, rem_p, order, slot))
-                    .collect();
-                partials.sort_by_key(|&(work, rem_p, order, slot)| {
+                partials_buf.clear();
+                partials_buf.extend(
+                    candidates
+                        .iter()
+                        .filter(|&&(prefers, in_progress, _, _, _, _, _, slot)| {
+                            prefers == want_prefers
+                                && !in_progress
+                                && reserved_aged_slot != Some(slot)
+                                && !admitted_unstarted.contains(slot)
+                        })
+                        .map(|&(_, _, _, _, order, rem_p, work, slot)| {
+                            (work, rem_p, order, slot)
+                        }),
+                );
+                partials_buf.sort_by_key(|&(work, rem_p, order, slot)| {
                     (work.min(remaining), rem_p, order, slot)
                 });
-                for (_, _, _, slot) in partials {
+                for &(_, _, _, slot) in &partials_buf {
                     if lanes.len() >= batch_capacity || remaining == 0 {
                         break;
                     }
@@ -4645,4 +4945,1941 @@ pub(super) fn bits(mask: LaneMask) -> impl Iterator<Item = usize> {
 
 pub(super) fn scratch() -> std::cell::RefCell<Vec<Candidate>> {
     std::cell::RefCell::new(Vec::new())
+}
+
+#[cfg(test)]
+mod policy_fast_path_tests {
+    use super::super::utility::best_two_stage_cohort;
+    use super::*;
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    const MS: u64 = 1_000_000;
+
+    fn build_c256_scheduler(
+        n_decoders: usize,
+        n_prefillers: usize,
+        n_init: usize,
+        n_snapshot_finish: usize,
+    ) -> RequestScheduler {
+        let total = n_decoders + n_prefillers + n_init + n_snapshot_finish;
+        assert!(total <= 256);
+        let limits = SchedulerLimits {
+            max_active: 256,
+            request_slots: 256,
+            max_sequence_tokens: 16_384,
+            prefill_chunk_size: 4_096,
+            pages: 65_536,
+            snapshots: 512,
+        };
+        let caps = SchedulerCapabilities {
+            completion_token_capacity: 8,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        };
+        let mut graphs = super::super::tests::duration_graphs(256);
+        let packed_shapes = [
+            (GraphKind::Prefill, 4, 256, 512),
+            (GraphKind::Prefill, 8, 256, 1024),
+            (GraphKind::Prefill, 16, 256, 2048),
+            (GraphKind::Prefill, 32, 256, 4096),
+            (GraphKind::Prefill, 8, 512, 1024),
+            (GraphKind::Prefill, 16, 512, 2048),
+            (GraphKind::TerminalPrefill, 4, 256, 512),
+            (GraphKind::TerminalPrefill, 8, 256, 1024),
+            (GraphKind::TerminalPrefill, 16, 256, 2048),
+            (GraphKind::TerminalPrefill, 32, 256, 4096),
+            (GraphKind::TerminalPrefill, 8, 512, 1024),
+            (GraphKind::TerminalPrefill, 16, 512, 2048),
+        ];
+        for &(kind, batch, width, packed) in &packed_shapes {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-b{batch}-w{width}-p{packed}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                prefill_capacity: 0,
+                packed_token_capacity: packed,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: (packed as u64 / 128) * 3 * MS + batch as u64 * 200_000,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        // Add a few realistic Mixed shapes.
+        let mixed_shapes = [(16, 4, 256), (32, 4, 256), (64, 4, 512)];
+        for &(batch, width, prefill) in &mixed_shapes {
+            graphs.push(GraphDescriptor {
+                name: format!("mixed-b{batch}-w{width}-p{prefill}"),
+                kind: GraphKind::Mixed,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                prefill_capacity: prefill,
+                packed_token_capacity: 0,
+                draft_tokens: width - 1,
+                confidence_width: 0,
+                estimated_duration_ns: 35 * MS + batch as u64 * 400_000,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        for g in &mut graphs {
+            if g.estimated_duration_ns == 0 {
+                g.estimated_duration_ns = match g.kind {
+                    GraphKind::Speculative => {
+                        20 * MS + g.batch_capacity as u64 * 500_000 + g.token_capacity as u64 * MS
+                    }
+                    GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                        (g.token_capacity as u64 / 128).max(1) * 4 * MS
+                    }
+                    _ => 2 * MS + g.batch_capacity as u64 * 100_000,
+                };
+            }
+        }
+        for &cap in &[256usize, 512, 1024, 2048, 4096] {
+            graphs.push(GraphDescriptor {
+                name: format!("TerminalPrefill-1-{cap}"),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: (cap as u64 / 128).max(1) * 4 * MS,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        let mut s = RequestScheduler::new([3; 32], limits, caps).unwrap();
+        s.prefill_graphs(&[128, 256, 512, 1024, 2048, 4096])
+            .unwrap();
+        s.terminal_prefill_graphs(&[256, 512, 1024, 2048, 4096])
+            .unwrap();
+        s.packed_prefill_graphs(&packed_shapes).unwrap();
+        s.measured_graph_durations(&graphs).unwrap();
+        s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+        s.now_ns = 30_000_000_000;
+
+        let mut next_tok = 1u32;
+        let mut admit_req = |s: &mut RequestScheduler,
+                             prompt_len: usize,
+                             max_new: u32,
+                             bounds: Vec<usize>|
+         -> RequestHandle {
+            let mut sp = super::super::tests::spec(prompt_len, max_new);
+            sp.prompt = (0..prompt_len)
+                .map(|j| next_tok.wrapping_add(j as u32))
+                .collect();
+            next_tok = next_tok.wrapping_add(100_000);
+            sp.message_boundaries = bounds;
+            s.admit(sp).unwrap()
+        };
+
+        for i in 0..n_decoders {
+            let h = admit_req(&mut s, 512, 128 + (i % 64) as u32, vec![256, 512]);
+            let r = s.slots[h.slot as usize].request.as_mut().unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 512;
+            r.scheduled_consumed = 512;
+            r.generated_tokens = 8 + (i % 32) as u32;
+            r.accounting.arrival_ns = 10_000_000_000 + (i as u64) * 50 * MS;
+            r.accounting.last_progress_ns = 29_500_000_000;
+            r.accounting.last_output_ns = Some(29_500_000_000);
+        }
+        let mut next_page_id = 0u32;
+        for i in 0..n_prefillers {
+            let prompt_len = match i % 5 {
+                0 => 192,
+                1 => 384,
+                2 => 768,
+                3 => 1_536,
+                _ => 6_144,
+            };
+            let bounds = if i % 3 == 0 {
+                vec![]
+            } else {
+                (128..prompt_len).step_by(256).collect()
+            };
+            let h = admit_req(&mut s, prompt_len, 256, bounds);
+            let r = s.slots[h.slot as usize].request.as_mut().unwrap();
+            r.phase = RequestPhase::Prefill;
+            let pages_needed = prompt_len.div_ceil(128) + 2;
+            r.reserved_pages = (0..pages_needed)
+                .map(|_| {
+                    let id = crate::cache::PageId(next_page_id);
+                    next_page_id += 1;
+                    id
+                })
+                .collect();
+            if i % 7 == 0 && prompt_len >= 768 {
+                // Already-started multi-chunk prefill.
+                r.prefix_tokens = 0;
+                r.consumed_tokens = 256;
+                r.scheduled_consumed = 256;
+            } else {
+                r.prefix_tokens = 0;
+                r.consumed_tokens = 0;
+                r.scheduled_consumed = 0;
+            }
+            r.accounting.arrival_ns = 5_000_000_000 + (i as u64) * 20 * MS;
+            // Mark ~1/6 of prefillers aged beyond starvation threshold.
+            r.accounting.last_progress_ns = if i % 6 == 0 {
+                18_000_000_000 + (i as u64) * 10 * MS
+            } else {
+                29_500_000_000
+            };
+        }
+        for i in 0..n_init {
+            let prompt_len = 256 + (i % 4) * 256;
+            let h = admit_req(&mut s, prompt_len, 128, vec![128, prompt_len]);
+            let r = s.slots[h.slot as usize].request.as_mut().unwrap();
+            r.phase = RequestPhase::Initialize;
+            r.consumed_tokens = 0;
+            r.scheduled_consumed = 0;
+            r.accounting.arrival_ns = 25_000_000_000 + (i as u64) * MS;
+            r.accounting.last_progress_ns = 25_000_000_000;
+        }
+        for i in 0..n_snapshot_finish {
+            let h = admit_req(&mut s, 384, 64, vec![256, 384]);
+            let r = s.slots[h.slot as usize].request.as_mut().unwrap();
+            r.phase = RequestPhase::Snapshot;
+            r.consumed_tokens = 384;
+            r.scheduled_consumed = 384;
+            r.generated_tokens = 64;
+            r.accounting.terminal_since_ns = Some(28_000_000_000 + (i as u64) * MS);
+            r.accounting.last_progress_ns = 28_000_000_000;
+        }
+        s
+    }
+
+    /// Verbatim pre-optimization `coalescing_prefill_log_bonus` oracle.
+    fn reference_coalescing_prefill_log_bonus(s: &RequestScheduler) -> Vec<f64> {
+        let lanes = s.slots.len();
+        let mut bonus_log = vec![f64::NEG_INFINITY; lanes];
+        if s.policy.coalescing_horizon_tokens <= 0.0 {
+            return bonus_log;
+        }
+        let mut decoder_slots = vec![0usize; lanes];
+        let mut decoder_rems = vec![0usize; lanes];
+        let mut decoder_count = 0usize;
+        let mut prefillers = vec![(0usize, 0usize, 0usize); lanes];
+        let mut prefiller_count = 0usize;
+        for (slot, entry) in s.slots.iter().enumerate() {
+            let Some(r) = entry
+                .request
+                .as_ref()
+                .filter(|r| !terminal_cleanup(r) && s.request_kind(r).is_some())
+            else {
+                continue;
+            };
+            if r.consumed_tokens >= r.prompt_tokens as u64 {
+                if r.generated_tokens > 0
+                    && r.generated_tokens < r.max_new_tokens
+                    && r.scheduled_consumed < s.limits.max_sequence_tokens as u64
+                {
+                    let rem = ((r.max_new_tokens - r.generated_tokens) as usize).min(
+                        s.limits
+                            .max_sequence_tokens
+                            .saturating_sub(r.scheduled_consumed as usize),
+                    );
+                    if rem > 0 {
+                        decoder_slots[decoder_count] = slot;
+                        decoder_rems[decoder_count] = rem;
+                        decoder_count += 1;
+                    }
+                }
+            } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
+                let initial_prefill = r.initial_prefill_tokens();
+                let post_prefill = (r.max_new_tokens as usize)
+                    .min(s.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
+                    .saturating_sub(1);
+                if post_prefill > 0 {
+                    prefillers[prefiller_count] = (slot, initial_prefill, post_prefill);
+                    prefiller_count += 1;
+                }
+            }
+        }
+        if decoder_count == 0 || prefiller_count == 0 {
+            return bonus_log;
+        }
+        let max_drafts = s.capabilities.completion_token_capacity.saturating_sub(1);
+        let mut mean_curve = Vec::new();
+        if !s.speculative_widths.is_empty() && max_drafts > 0 {
+            mean_curve.resize(max_drafts, 0.0f64);
+            for &slot in &decoder_slots[..decoder_count] {
+                let r = s.slots[slot].request.as_ref().unwrap();
+                let curve = s.powered_curve(r, false);
+                for (dst, src) in mean_curve.iter_mut().zip(curve.iter()) {
+                    *dst += *src;
+                }
+            }
+            let inv = 1.0 / decoder_count as f64;
+            for value in &mut mean_curve {
+                *value *= inv;
+            }
+        }
+        let expected_at = |eff_width: f64| -> f64 {
+            if eff_width <= 1.0 || mean_curve.is_empty() {
+                return 1.0;
+            }
+            let drafts = eff_width - 1.0;
+            let full = (drafts.floor() as usize).min(mean_curve.len());
+            let frac = (drafts - full as f64).clamp(0.0, 1.0);
+            let mut sum = 1.0 + mean_curve[..full].iter().sum::<f64>();
+            if full < mean_curve.len() {
+                sum += frac * mean_curve[full];
+            }
+            sum
+        };
+        fn mean_capped(rems: &[usize], cap: f64) -> f64 {
+            rems.iter().map(|&rem| (rem as f64).min(cap)).sum::<f64>() / rems.len() as f64
+        }
+        let best_decode_rate = |n_streams: usize| -> f64 {
+            let mut best = 0.0f64;
+            if s.speculative_widths.is_empty() {
+                for &batch in s.costs.batches(GraphKind::Decode) {
+                    if let Some(ns) = s.costs.duration(GraphKind::Decode, batch, 1).filter(|&n| n > 0) {
+                        let served = n_streams.min(batch) as f64;
+                        let ms = ns as f64 / 1e6;
+                        best = best.max(served / ms);
+                    }
+                }
+            } else {
+                let mut saw_packed = false;
+                for shape in s.costs.packed_round_shapes() {
+                    saw_packed = true;
+                    if shape.nanos == 0
+                        || shape.batch > s.limits.request_slots
+                        || !s.speculative_widths_for(shape.batch).contains(&shape.width)
+                    {
+                        continue;
+                    }
+                    let served = n_streams.min(shape.batch);
+                    let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
+                    let packed_per_lane = if shape.tokens > 0 {
+                        shape.tokens as f64 / served as f64
+                    } else {
+                        max_per_lane
+                    };
+                    let eff_width = max_per_lane.min(packed_per_lane).max(1.0);
+                    let mean_out = mean_capped(&decoder_rems[..decoder_count], expected_at(eff_width));
+                    let ms = shape.nanos as f64 / 1e6;
+                    best = best.max(served as f64 * mean_out / ms);
+                }
+                if !saw_packed {
+                    for &(batch, ref widths) in &s.speculative_catalog {
+                        for &width in widths {
+                            if let Some(ns) = s
+                                .costs
+                                .duration(GraphKind::Speculative, batch, width)
+                                .filter(|&n| n > 0)
+                            {
+                                let served = n_streams.min(batch);
+                                let mean_out =
+                                    mean_capped(&decoder_rems[..decoder_count], expected_at(width as f64));
+                                let ms = ns as f64 / 1e6;
+                                best = best.max(served as f64 * mean_out / ms);
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        };
+        let base_rate = best_decode_rate(decoder_count);
+        if base_rate <= 0.0 {
+            return bonus_log;
+        }
+        let mut best_surplus_per_horizon = 0.0f64;
+        for added in 1..=prefiller_count {
+            let next_rate = best_decode_rate(decoder_count + added);
+            if next_rate > base_rate {
+                let total = (decoder_count + added) as f64;
+                let multiplier = (total / added as f64) * (1.0 - base_rate / next_rate);
+                best_surplus_per_horizon =
+                    best_surplus_per_horizon.max(s.policy.output_token_value * multiplier);
+            }
+        }
+        if best_surplus_per_horizon <= 0.0 {
+            return bonus_log;
+        }
+        for &(slot, initial_prefill, post_prefill) in &prefillers[..prefiller_count] {
+            let ph = s.policy.coalescing_horizon_tokens.min(post_prefill as f64);
+            let horizon = mean_capped(&decoder_rems[..decoder_count], ph);
+            let per_token = (best_surplus_per_horizon * horizon) / initial_prefill as f64;
+            if per_token.is_finite() && per_token > 0.0 {
+                bonus_log[slot] = per_token.ln();
+            }
+        }
+        bonus_log
+    }
+
+    /// Verbatim pre-optimization `lane_values` oracle.
+    fn reference_lane_values(s: &RequestScheduler, window_ns: u64) -> (Vec<LaneValue>, f64, f64) {
+        let lanes = s.slots.len();
+        let mut values = vec![LaneValue::default(); lanes];
+        let count = s
+            .slots
+            .iter()
+            .filter_map(|s| s.request.as_ref())
+            .filter(|r| s.request_kind(r).is_some())
+            .count()
+            .max(1);
+        let mut token_log = vec![f64::NEG_INFINITY; lanes];
+        let mut delivery_log = token_log.clone();
+        let coalesce_log = reference_coalescing_prefill_log_bonus(s);
+        let rates: Vec<_> = (0..lanes)
+            .map(|slot| {
+                s.slots
+                    .get(slot)
+                    .and_then(|e| e.request.as_ref())
+                    .filter(|r| s.request_kind(r).is_some())
+                    .map(|r| s.service_rates(r))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let delivery_rates: Vec<_> = rates.iter().map(|&(_, d)| d).collect();
+        let (references, incumbent_decode_batch_ms) =
+            s.delivery_references_and_decode_batch(&delivery_rates);
+        let mut scale = 0.0f64
+            .max(s.policy.output_token_value.ln())
+            .max(s.policy.decode_age_price.ln())
+            .max(s.policy.terminal_value.ln())
+            .max(s.policy.terminal_age_price.ln());
+        for (slot, entry) in s.slots.iter().enumerate() {
+            let Some(r) = entry
+                .request
+                .as_ref()
+                .filter(|r| s.request_kind(r).is_some())
+            else {
+                continue;
+            };
+            let (tokens, deliveries) = rates[slot];
+            if terminal_cleanup(r) {
+                values[slot].terminal = s.policy.terminal_value;
+                values[slot].age_ms = s.now_ns.saturating_add(window_ns).saturating_sub(
+                    r.accounting
+                        .terminal_since_ns
+                        .expect("terminal retirement has a start time"),
+                ) as f64
+                    / 1e6;
+                if let Some(reference) = references[slot] {
+                    values[slot].reference_delivery_ms = reference.excluded_wait_ms;
+                    values[slot].age_price = s.policy.terminal_age_price;
+                }
+                continue;
+            }
+            let service = s.projected_service(r);
+            if let Some(rate) = tokens {
+                let mut price = service
+                    .tokens
+                    .unwrap_or_else(|| ServicePrice::initial(rate / count as f64));
+                if let Some(previous) = service.prefill_rate {
+                    if r.consumed_tokens < r.prompt_tokens as u64 {
+                        price.rebase(previous, rate);
+                    } else {
+                        price.rebase_upward(previous, rate);
+                    }
+                }
+                token_log[slot] = price.log_price(s.policy.token_fairness);
+            }
+            if let Some(reference) = references[slot].filter(|_| deliveries.is_some()) {
+                delivery_log[slot] = service
+                    .deliveries
+                    .unwrap_or_else(|| ServicePrice::initial(reference.served_share))
+                    .log_price(s.policy.delivery_fairness);
+                values[slot].reference_delivery_ms = reference.excluded_wait_ms;
+                values[slot].age_price = s.policy.decode_age_price;
+                let last_delivery = s
+                    .submissions
+                    .values()
+                    .filter(|submission| {
+                        matches!(submission.kind, GraphKind::Decode | GraphKind::Speculative)
+                            && submission.lanes.iter().any(|lane| lane.request == r.handle)
+                    })
+                    .map(|submission| submission.expected_finish_ns)
+                    .max()
+                    .unwrap_or_else(|| {
+                        r.accounting
+                            .last_output_ns
+                            .unwrap_or(r.accounting.last_progress_ns)
+                    });
+                values[slot].age_ms =
+                    s.now_ns.saturating_add(window_ns).saturating_sub(last_delivery) as f64 / 1e6;
+            } else if r.consumed_tokens < r.prompt_tokens as u64
+                && r.max_new_tokens > 0
+                && s.policy.decode_age_price > 0.0
+                && incumbent_decode_batch_ms > 0.0
+            {
+                let wait_start = s
+                    .submissions
+                    .values()
+                    .filter(|submission| {
+                        submission.lanes.iter().enumerate().any(|(row, lane)| {
+                            lane.request == r.handle && submission.lane_kind(row).is_prefill()
+                        })
+                    })
+                    .map(|submission| submission.expected_finish_ns)
+                    .max()
+                    .unwrap_or(r.accounting.first_output_wait_ns);
+                let age_ms =
+                    s.now_ns.saturating_add(window_ns).saturating_sub(wait_start) as f64 / 1e6;
+                values[slot].first_output_value = if age_ms > 0.0 {
+                    incumbent_decode_batch_ms * age_ms
+                } else {
+                    0.0
+                };
+            }
+            scale = scale
+                .max(token_log[slot])
+                .max(delivery_log[slot])
+                .max(coalesce_log[slot]);
+        }
+        let unit = (-scale).exp();
+        let scaled_decode_age_price = s.policy.decode_age_price * unit;
+        let mut age_price = 0.0;
+        for (slot, value) in values.iter_mut().enumerate() {
+            value.prefill_token =
+                unit + (token_log[slot] - scale).exp() + (coalesce_log[slot] - scale).exp();
+            value.output_token =
+                s.policy.output_token_value * unit + (token_log[slot] - scale).exp();
+            value.delivery = (delivery_log[slot] - scale).exp();
+            value.terminal *= unit;
+            value.age_price *= unit;
+            if value.first_output_value > 0.0 {
+                value.first_output_value *= scaled_decode_age_price;
+            }
+            age_price += value.age_price;
+        }
+        (values, age_price, scale)
+    }
+
+    /// Verbatim pre-optimization `packed_prefill_offers` + `select_packed_prefill_cohort`
+    /// + `packed_prefill_candidates` oracle.
+    fn reference_packed_prefill_offers(
+        s: &RequestScheduler,
+        kind: GraphKind,
+        width: usize,
+        non_terminal: bool,
+        values: &[LaneValue],
+        age_price: f64,
+        prefill_plans: &mut [PrefillSlotPlan],
+        continuation: Option<(LaneMask, GraphKind)>,
+    ) -> (Vec<(usize, usize, f64, bool)>, usize) {
+        let mut offers = vec![(0usize, 0usize, 0.0f64, false); s.slots.len()];
+        let mut count = 0usize;
+        for (slot, entry) in s.slots.iter().enumerate() {
+            let Some(request) = entry.request.as_ref() else {
+                continue;
+            };
+            if !RequestScheduler::is_text_only_prefill_request(request) {
+                continue;
+            }
+            let promoted = match continuation {
+                Some((mask, current_kind)) => {
+                    let offered = mask.contains(slot);
+                    let promoted = offered
+                        && !terminal_cleanup(request)
+                        && s.following_kind(request, current_kind) == Some(GraphKind::Prefill);
+                    let ready = !offered
+                        && s.eligible(request)
+                        && s.request_kind(request) == Some(GraphKind::Prefill);
+                    if !promoted && !ready {
+                        continue;
+                    }
+                    promoted
+                }
+                None => {
+                    if !s.eligible(request) || s.request_kind(request) != Some(GraphKind::Prefill) {
+                        continue;
+                    }
+                    false
+                }
+            };
+            let (cut, terminal_only) =
+                s.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
+            let work = s.prefill_work_through(request, width, cut);
+            if work == 0
+                || !s.packed_prefill_lane_compatible(
+                    request,
+                    kind,
+                    non_terminal,
+                    terminal_only,
+                    work,
+                    cut,
+                )
+            {
+                continue;
+            }
+            let val = s.prefill_lane_value(request, kind, work, values[slot]);
+            offers[count] = (slot, work, val, promoted);
+            count += 1;
+        }
+        (offers, count)
+    }
+
+    fn reference_select_packed_prefill_cohort(
+        offers: &[(usize, usize, f64, bool)],
+        slot_len: usize,
+        batch: usize,
+        packed: usize,
+        promoted_limit: Option<usize>,
+    ) -> Option<PackedCohort> {
+        if offers.len() < 2 || batch < 2 || promoted_limit == Some(0) {
+            return None;
+        }
+        let mut min1 = (usize::MAX, usize::MAX);
+        let mut min2_work = usize::MAX;
+        let mut min_ready_work = usize::MAX;
+        for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
+            if work < min1.0 {
+                min2_work = min1.0;
+                min1 = (work, i);
+            } else if work < min2_work {
+                min2_work = work;
+            }
+            if !promoted && work < min_ready_work {
+                min_ready_work = work;
+            }
+        }
+        let mut base = Vec::with_capacity(offers.len());
+        for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
+            let min_partner = if promoted && promoted_limit == Some(1) {
+                min_ready_work
+            } else if i == min1.1 {
+                min2_work
+            } else {
+                min1.0
+            };
+            if min_partner < usize::MAX && work.saturating_add(min_partner) <= packed {
+                base.push(i);
+            }
+        }
+        if base.len() < 2 {
+            return None;
+        }
+        let mut best: Option<PackedCohort> = None;
+        for by_density in [false, true] {
+            let mut order = base.clone();
+            order.sort_unstable_by(|&a, &b| {
+                let (sa, wa, va, _) = offers[a];
+                let (sb, wb, vb, _) = offers[b];
+                let primary = if by_density {
+                    (vb / wb as f64)
+                        .total_cmp(&(va / wa as f64))
+                        .then_with(|| vb.total_cmp(&va))
+                } else {
+                    vb.total_cmp(&va)
+                };
+                primary.then_with(|| wa.cmp(&wb)).then_with(|| sa.cmp(&sb))
+            });
+            let mut mask = LaneMask::EMPTY;
+            let mut promoted_mask = LaneMask::EMPTY;
+            let mut lengths = vec![0usize; slot_len];
+            let mut total_work = 0usize;
+            let mut total_value = 0.0f64;
+            let mut seeded: Option<usize> = None;
+            if promoted_limit.is_some() {
+                if let Some(&idx) = order.iter().find(|&&i| offers[i].3) {
+                    let (slot, work, val, _) = offers[idx];
+                    mask.insert(slot);
+                    promoted_mask.insert(slot);
+                    lengths[slot] = work;
+                    total_work = work;
+                    total_value = val;
+                    seeded = Some(idx);
+                } else {
+                    return None;
+                }
+            }
+            for &idx in &order {
+                if mask.count_ones() as usize == batch {
+                    break;
+                }
+                if seeded == Some(idx) {
+                    continue;
+                }
+                let (slot, work, val, promoted) = offers[idx];
+                if total_work + work > packed {
+                    continue;
+                }
+                if promoted
+                    && promoted_limit.is_some_and(|cap| promoted_mask.count_ones() as usize == cap)
+                {
+                    continue;
+                }
+                mask.insert(slot);
+                lengths[slot] = work;
+                total_work += work;
+                total_value += val;
+                if promoted {
+                    promoted_mask.insert(slot);
+                }
+            }
+            if mask.count_ones() < 2 {
+                continue;
+            }
+            let candidate = PackedCohort {
+                mask,
+                promoted_mask,
+                lengths,
+                total_work,
+                total_value,
+            };
+            let better = best.as_ref().is_none_or(|prev| {
+                candidate
+                    .total_value
+                    .total_cmp(&prev.total_value)
+                    .then_with(|| candidate.selected().cmp(&prev.selected()))
+                    .then_with(|| candidate.total_work.cmp(&prev.total_work))
+                    .then_with(|| prev.mask.cmp(&candidate.mask))
+                    .is_gt()
+            });
+            if better {
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference_continuation_candidate(
+        s: &RequestScheduler,
+        kind: GraphKind,
+        capacity: usize,
+        duration_ns: u64,
+        first_offers: &[(usize, f64)],
+        values: &[LaneValue],
+        age_price: f64,
+        discovery: cost::PrefillDiscoveryAvailability,
+        curves: &mut CurveCache,
+    ) -> Option<(LaneMask, ValueRate)> {
+        if !matches!(
+            kind,
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+        ) {
+            return None;
+        }
+        let lanes = s.slots.len();
+        let mut prefill_plans = vec![PrefillSlotPlan::default(); lanes];
+        let mut min_solo_ordinary_seed: Option<usize> = None;
+        let mask: LaneMask = first_offers.iter().map(|&(slot, _)| slot).collect();
+        let fill = |selected: LaneMask| {
+            let count = selected.count_ones() as usize;
+            if count == capacity {
+                return selected;
+            }
+            let mut remaining = Vec::with_capacity(first_offers.len());
+            for &offer in first_offers {
+                if !selected.contains(offer.0) {
+                    remaining.push(offer);
+                }
+            }
+            selected | best_cohort(&remaining, capacity - count)
+        };
+        let fill_finishing = |selected: &mut LaneMask,
+                              value: &mut f64,
+                              rem_cap: usize,
+                              first_ms: f64,
+                              total_ms: f64| {
+            if rem_cap == 0 {
+                return;
+            }
+            let mut finishing = Vec::new();
+            for (other_slot, other_entry) in s.slots.iter().enumerate() {
+                if !mask.contains(other_slot) || selected.contains(other_slot) {
+                    continue;
+                }
+                if other_entry.request.as_ref().is_some_and(terminal_cleanup) {
+                    finishing.push((other_slot, values[other_slot].finish(first_ms, total_ms)));
+                }
+            }
+            if !finishing.is_empty() {
+                let extra = best_cohort(&finishing, rem_cap);
+                *selected |= extra;
+                *value += finishing
+                    .iter()
+                    .filter(|(sl, _)| extra.contains(*sl))
+                    .map(|(_, v)| *v)
+                    .sum::<f64>();
+            }
+        };
+        let mut best: Option<(LaneMask, ValueRate)> = None;
+        let mut consider = |following: GraphKind, batch, width, prefill| {
+            if following.is_prefill() {
+                let Some(predictor) = s.costs.prefill_entry(following, width) else {
+                    return;
+                };
+                let first_ms = duration_ns as f64 / 1e6;
+                let mut last_interp: Option<(usize, u64, Option<u64>)> = None;
+                for slot in bits(mask) {
+                    let request = s.slots[slot].request.as_ref().unwrap();
+                    if terminal_cleanup(request) {
+                        continue;
+                    }
+                    let Some(promoted_kind) = s.following_kind(request, kind) else {
+                        continue;
+                    };
+                    let matches_kind = if following == GraphKind::TerminalPrefill {
+                        promoted_kind == GraphKind::Prefill
+                    } else {
+                        promoted_kind == following
+                    };
+                    if !matches_kind {
+                        continue;
+                    }
+                    let (cut, terminal_only) =
+                        s.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
+                    if following == GraphKind::Prefill && terminal_only {
+                        continue;
+                    }
+                    let work = s.prefill_work_through(request, width, cut);
+                    if work == 0
+                        || (matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && s.resolve_prefill_kind(request, width, work, cut) != following)
+                    {
+                        continue;
+                    }
+                    let Some((ns, cold_seed)) = s.prefill_candidate_ns(
+                        &mut prefill_plans[slot],
+                        request,
+                        following,
+                        width,
+                        work,
+                        age_price,
+                        predictor,
+                        discovery,
+                        &mut last_interp,
+                    ) else {
+                        continue;
+                    };
+                    if cold_seed
+                        && matches!(following, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    {
+                        min_solo_ordinary_seed =
+                            Some(min_solo_ordinary_seed.map_or(width, |m| m.min(width)));
+                    }
+                    let horizon = if ns == 0 || duration_ns == 0 {
+                        0
+                    } else {
+                        ns.saturating_add(duration_ns)
+                    };
+                    let total_ms = horizon as f64 / 1e6;
+                    let mut value = s.prefill_lane_value(request, following, work, values[slot]);
+                    let mut selected = LaneMask::bit(slot);
+                    fill_finishing(
+                        &mut selected,
+                        &mut value,
+                        capacity.saturating_sub(1),
+                        first_ms,
+                        total_ms,
+                    );
+                    let rate = ValueRate::new(horizon, value, age_price);
+                    if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                        best = Some((fill(selected), rate));
+                    }
+                }
+                return;
+            }
+            let mixed_predictor = if following == GraphKind::Mixed {
+                let Some(predictor) = s.costs.mixed_entry(batch, width, prefill) else {
+                    return;
+                };
+                predictor
+            } else {
+                None
+            };
+            let ns = if following == GraphKind::Speculative {
+                s.costs.packed_round_duration(batch, width)
+            } else if following == GraphKind::Mixed {
+                Some(mixed_predictor.map_or(0, |p| p.predict(0, 0)))
+            } else {
+                s.costs.shape_duration(following, batch, width, prefill)
+            };
+            let Some(ns) = ns else {
+                return;
+            };
+            let horizon = if ns == 0 || duration_ns == 0 {
+                0
+            } else {
+                ns.saturating_add(duration_ns)
+            };
+            let total_ms = horizon as f64 / 1e6;
+            let first_ms = duration_ns as f64 / 1e6;
+            let mut preparing = vec![(0, 0.0); lanes];
+            let mut ready = vec![(0, 0.0); lanes];
+            let mut finishing = vec![(0, 0.0); lanes];
+            let mut prompts: [Option<(usize, f64)>; 2] = [None, None];
+            let (mut p, mut r, mut f) = (0, 0, 0);
+            let mixed = following == GraphKind::Mixed;
+            let decode = if s.speculative_widths.is_empty() {
+                GraphKind::Decode
+            } else {
+                GraphKind::Speculative
+            };
+            for (slot, entry) in s.slots.iter().enumerate() {
+                let Some(request) = entry.request.as_ref() else {
+                    continue;
+                };
+                let offered = mask.contains(slot);
+                if offered && terminal_cleanup(request) {
+                    finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
+                    f += 1;
+                    continue;
+                }
+                let promoted_kind = offered
+                    .then(|| s.following_kind(request, kind))
+                    .flatten();
+                let ready_kind = s
+                    .eligible(request)
+                    .then(|| s.request_kind(request))
+                    .flatten();
+                let accepts = |k: GraphKind| {
+                    if mixed {
+                        (k == GraphKind::Prefill && !request.deferred_prefill) || k == decode
+                    } else {
+                        k == following
+                    }
+                };
+                let (role, promoted) = if let Some(k) = promoted_kind.filter(|k| accepts(*k)) {
+                    (k, true)
+                } else if let Some(k) = ready_kind.filter(|k| accepts(*k)) {
+                    (k, false)
+                } else {
+                    continue;
+                };
+                let extent = if mixed && role == GraphKind::Prefill {
+                    prefill
+                } else {
+                    width
+                };
+                if role.is_prefill() {
+                    let cut = s.estimated_checkpoint_cut(request);
+                    if s.prefill_work_through(request, extent, cut) == 0 {
+                        continue;
+                    }
+                }
+                let preceding = if horizon == 0 { 0 } else { duration_ns };
+                let offer = (
+                    slot,
+                    s.cached_lane_value_within(
+                        request,
+                        role,
+                        extent,
+                        preceding,
+                        horizon,
+                        values[slot],
+                        curves,
+                    ),
+                );
+                if mixed && role == GraphKind::Prefill {
+                    let best = &mut prompts[usize::from(promoted)];
+                    if best.is_none_or(|(_, value)| offer.1 > value) {
+                        *best = Some(offer);
+                    }
+                    continue;
+                }
+                if promoted {
+                    preparing[p] = offer;
+                    p += 1;
+                } else {
+                    ready[r] = offer;
+                    r += 1;
+                }
+            }
+            for prompt in std::iter::once(None).chain(prompts.into_iter().enumerate().filter_map(
+                |(promoted, offer)| offer.map(|(slot, value)| Some((slot, value, promoted == 1))),
+            )) {
+                let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, promoted)| promoted));
+                let Some((mut selected, _, mut value)) = best_two_stage_cohort(
+                    &preparing[..p],
+                    &ready[..r],
+                    &finishing[..f],
+                    capacity - preparing_prompt,
+                    batch - usize::from(prompt.is_some()),
+                    1 - preparing_prompt,
+                ) else {
+                    continue;
+                };
+                if let Some((slot, work, promoted)) = prompt {
+                    value += work;
+                    if promoted {
+                        selected.insert(slot);
+                    }
+                }
+                let rate = ValueRate::new(horizon, value, age_price);
+                if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                    best = Some((fill(selected), rate));
+                }
+            }
+        };
+        for &width in &s.prefill_catalog {
+            consider(GraphKind::Prefill, 1, width, 0);
+        }
+        for &width in &s.terminal_prefill_catalog {
+            consider(GraphKind::TerminalPrefill, 1, width, 0);
+        }
+        for &width in &s.scored_prefill_catalog {
+            consider(GraphKind::ScoredPrefill, 1, width, 0);
+        }
+        for &batch in s.costs.batches(GraphKind::Resume) {
+            consider(GraphKind::Resume, batch, 1, 0);
+        }
+        if s.speculative_widths.is_empty() {
+            for &batch in s.costs.batches(GraphKind::Decode) {
+                consider(GraphKind::Decode, batch, 1, 0);
+            }
+        } else {
+            for &(batch, ref widths) in &s.speculative_catalog {
+                for &width in widths {
+                    consider(GraphKind::Speculative, batch, width, 0);
+                }
+            }
+        }
+        for &(batch, width, prefill) in &s.mixed_catalog {
+            consider(GraphKind::Mixed, batch, width, prefill);
+        }
+        drop(consider);
+        let cold_seed_packed = age_price > 0.0
+            && discovery.has_measured_decode
+            && !discovery.has_measured_ordinary_prefill;
+        let mut smallest_packed_seed: Option<(usize, usize, usize, u8, PackedCohort)> = None;
+        for &(following, batch, width, packed) in &s.packed_prefill_catalog {
+            let Some(raw_ns) = s.costs.packed_prefill_duration(following, batch, width, packed)
+            else {
+                continue;
+            };
+            if raw_ns == 0 && cold_seed_packed {
+                if discovery.yield_backed_off_cold_seed && discovery.ordinary_cold_seed_backed_off {
+                    continue;
+                }
+                if !discovery.ordinary_cold_seed_exhausted
+                    && min_solo_ordinary_seed.is_some_and(|solo| packed >= solo)
+                {
+                    continue;
+                }
+            }
+            let non_terminal = s.is_non_terminal_prefill_step(following, batch, width, packed);
+            let lane_limit = s.packed_prefill_query_limit(following, batch, width, packed);
+            let (offers, n) = reference_packed_prefill_offers(
+                s,
+                following,
+                lane_limit,
+                non_terminal,
+                values,
+                age_price,
+                &mut prefill_plans,
+                Some((mask, kind)),
+            );
+            let Some(choice) = reference_select_packed_prefill_cohort(
+                &offers[..n],
+                s.slots.len(),
+                batch,
+                packed,
+                Some(capacity),
+            ) else {
+                continue;
+            };
+            if raw_ns == 0 && cold_seed_packed && !discovery.ordinary_cold_seed_exhausted {
+                let shape_key = (packed, batch, width, following as u8);
+                if smallest_packed_seed
+                    .as_ref()
+                    .is_none_or(|&(p, b, w, k, _)| shape_key < (p, b, w, k))
+                {
+                    smallest_packed_seed = Some((packed, batch, width, following as u8, choice));
+                }
+                continue;
+            }
+            let ns = if raw_ns > 0 {
+                raw_ns
+            } else if age_price > 0.0 {
+                let max_pos = bits(choice.mask)
+                    .map(|sl| s.slots[sl].request.as_ref().unwrap().scheduled_consumed)
+                    .max()
+                    .unwrap_or(0);
+                s.costs
+                    .interpolated_packed_prefill_duration(following, packed, max_pos)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let horizon = if ns == 0 || duration_ns == 0 {
+                0
+            } else {
+                ns.saturating_add(duration_ns)
+            };
+            let total_ms = horizon as f64 / 1e6;
+            let first_ms = duration_ns as f64 / 1e6;
+            let mut selected = choice.promoted_mask;
+            let mut value = choice.total_value;
+            fill_finishing(
+                &mut selected,
+                &mut value,
+                capacity.saturating_sub(choice.promoted_count()),
+                first_ms,
+                total_ms,
+            );
+            let rate = ValueRate::new(horizon, value, age_price);
+            if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                best = Some((fill(selected), rate));
+            }
+        }
+        if let Some((_, _, _, _, choice)) = smallest_packed_seed {
+            let first_ms = duration_ns as f64 / 1e6;
+            let mut selected = choice.promoted_mask;
+            let mut value = choice.total_value;
+            fill_finishing(
+                &mut selected,
+                &mut value,
+                capacity.saturating_sub(choice.promoted_count()),
+                first_ms,
+                0.0,
+            );
+            let rate = ValueRate::new(0, value, age_price);
+            if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                best = Some((fill(selected), rate));
+            }
+        }
+        let mut terminal = Vec::new();
+        for slot in
+            bits(mask).filter(|sl| terminal_cleanup(s.slots[*sl].request.as_ref().unwrap()))
+        {
+            let ms = duration_ns as f64 / 1e6;
+            terminal.push((slot, values[slot].finish(ms, ms)));
+        }
+        if !terminal.is_empty() {
+            let selected = best_cohort(&terminal, capacity);
+            let immediate = terminal
+                .iter()
+                .filter(|(sl, _)| selected.contains(*sl))
+                .map(|(_, v)| v)
+                .sum();
+            let rate = ValueRate::new(duration_ns, immediate, age_price);
+            if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                best = Some((fill(selected), rate));
+            }
+        }
+        best
+    }
+
+    /// Verbatim pre-optimization `plan_packed_prefill_for_proposal` oracle.
+    fn reference_plan_packed_prefill_for_proposal(
+        s: &RequestScheduler,
+        kind: GraphKind,
+        batch_capacity: usize,
+        token_capacity: usize,
+        packed_token_capacity: usize,
+    ) -> Option<PrefillProposalPlan> {
+        if !s.submissions.is_empty()
+            || !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            || !crate::execution::valid_packed_prefill_geometry(
+                batch_capacity,
+                token_capacity,
+                packed_token_capacity,
+                s.limits.request_slots,
+                Some(s.limits.prefill_chunk_size),
+            )
+        {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: batch_capacity,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: packed_token_capacity,
+        };
+        let lane_limit = s.packed_prefill_query_limit(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let duration_ns = s.costs.duration_key(key)?;
+        let non_terminal = s.is_non_terminal_prefill_step(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let packed_non_terminal = s.is_non_terminal_prefill_step(
+            GraphKind::Prefill,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let need_scope = s.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| s.checkpoint_planning_scope());
+        let sub_window_terminal = kind == GraphKind::TerminalPrefill
+            && !s.terminal_prefill_catalog.is_empty()
+            && token_capacity < packed_token_capacity;
+        let max_chunk = s.limits.prefill_chunk_size;
+        let mut candidates: Vec<(bool, bool, bool, bool, u64, u64, usize, usize)> = Vec::new();
+        for (slot, entry) in s.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                s.eligible(r)
+                    && RequestScheduler::is_text_only_prefill_request(r)
+                    && s.request_kind(r) == Some(GraphKind::Prefill)
+            }) else {
+                continue;
+            };
+            let cut = s.checkpoint_cut(r);
+            let terminal_only = s.prefill_requires_terminal_completion(r, cut);
+            let max_work = s.prefill_work_through(r, lane_limit, cut);
+            if max_work == 0
+                || !s.packed_prefill_lane_compatible(
+                    r,
+                    kind,
+                    non_terminal,
+                    terminal_only,
+                    max_work,
+                    cut,
+                )
+            {
+                continue;
+            }
+            let through = r.scheduled_consumed.saturating_add(max_work as u64);
+            let completes_prompt = through >= r.prompt_tokens as u64;
+            let is_encoder_only = sub_window_terminal && !terminal_only && {
+                let full_work = s.prefill_work_through(r, max_chunk, cut);
+                if full_work > max_work {
+                    let full_cap = s
+                        .prefill_catalog
+                        .iter()
+                        .copied()
+                        .find(|&c| c >= full_work)
+                        .unwrap_or(max_chunk);
+                    s.resolve_prefill_kind(r, full_cap, full_work, cut) == GraphKind::Prefill
+                        && s.is_non_terminal_prefill(GraphKind::Prefill, full_cap)
+                } else {
+                    false
+                }
+            };
+            let can_use_non_terminal = s.packed_prefill_lane_compatible(
+                r,
+                GraphKind::Prefill,
+                packed_non_terminal,
+                terminal_only,
+                max_work,
+                cut,
+            );
+            let prefers = match kind {
+                GraphKind::TerminalPrefill => {
+                    if sub_window_terminal {
+                        !is_encoder_only
+                    } else {
+                        terminal_only || !can_use_non_terminal
+                    }
+                }
+                GraphKind::Prefill => can_use_non_terminal,
+                _ => false,
+            };
+            let in_progress = r.scheduled_consumed > r.prefix_tokens;
+            let aged = s.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                >= PACKED_PREFILL_STARVATION_AGE_NS;
+            let remaining_prompt = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+            candidates.push((
+                prefers,
+                in_progress,
+                completes_prompt,
+                aged,
+                r.admission_order,
+                remaining_prompt,
+                max_work,
+                slot,
+            ));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by_key(
+            |&(
+                prefers,
+                in_progress,
+                completes_prompt,
+                _aged,
+                admission_order,
+                rem_prompt,
+                max_work,
+                slot,
+            )| {
+                (
+                    !prefers,
+                    !in_progress,
+                    !completes_prompt,
+                    max_work,
+                    rem_prompt,
+                    admission_order,
+                    slot,
+                )
+            },
+        );
+        let mut remaining = packed_token_capacity;
+        let mut lanes = Vec::with_capacity(batch_capacity.min(candidates.len()));
+        let mut epochs = Vec::with_capacity(batch_capacity.min(candidates.len()));
+        let page_tokens = s.capabilities.page_tokens as u64;
+        let mut pending_cut_keys: Vec<(u64, crate::cache::PrefixKey)> = Vec::new();
+        let try_admit = |slot: usize,
+                         lanes: &mut Vec<ScheduledLane>,
+                         epochs: &mut Vec<u64>,
+                         remaining: &mut usize,
+                         pending_cut_keys: &mut Vec<(u64, crate::cache::PrefixKey)>|
+         -> bool {
+            if lanes.len() >= batch_capacity || *remaining == 0 {
+                return false;
+            }
+            let r = s.slots[slot].request.as_ref().unwrap();
+            let unstarted = !s.coordinated_preemption
+                && r.fresh_admission
+                && !r.prompt_logprobs
+                && r.consumed_tokens == r.prefix_tokens
+                && r.scheduled_consumed == r.prefix_tokens
+                && r.private_pages.is_empty();
+            if unstarted
+                && pending_cut_keys.iter().any(|&(cut_pos, cut_key)| {
+                    cut_pos > r.prefix_tokens
+                        && cut_pos < r.prompt_tokens as u64
+                        && cut_pos / page_tokens > r.prefix_tokens / page_tokens
+                        && !r.prefill_spans.iter().any(|span| {
+                            span.start < cut_pos as usize && (cut_pos as usize) < span.end
+                        })
+                        && r.history.key_at(cut_pos) == Some(cut_key)
+                })
+            {
+                return false;
+            }
+            let cut = s.checkpoint_cut(r);
+            let terminal_only = s.prefill_requires_terminal_completion(r, cut);
+            let take = s.prefill_work_through(r, lane_limit.min(*remaining), cut);
+            if take == 0 {
+                return false;
+            }
+            let Some(through) = r.scheduled_consumed.checked_add(take as u64) else {
+                return false;
+            };
+            if through > s.limits.max_sequence_tokens as u64
+                || s.pages_through(r, through) > r.reserved_pages.len()
+            {
+                return false;
+            }
+            if !s.packed_prefill_lane_compatible(
+                r,
+                kind,
+                non_terminal,
+                terminal_only,
+                take,
+                cut,
+            ) {
+                return false;
+            }
+            if s.limits.snapshots > 0
+                && let Some(cut_pos) = cut
+                && cut_pos < r.prompt_tokens
+                && (cut_pos as u64) / page_tokens > r.prefix_tokens / page_tokens
+                && let Some(cut_key) = r.history.key_at(cut_pos as u64)
+            {
+                pending_cut_keys.push((cut_pos as u64, cut_key));
+            }
+            epochs.push(r.epoch);
+            lanes.push(ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens: take,
+            });
+            *remaining -= take;
+            true
+        };
+        let mut scheduled_aged = false;
+        for want_prefers in [true, false] {
+            if lanes.len() >= batch_capacity || remaining == 0 {
+                break;
+            }
+            if sub_window_terminal && !want_prefers && lanes.len() >= 2 {
+                break;
+            }
+            let mut in_prog_aged: Vec<(u64, u64, usize, usize)> = candidates
+                .iter()
+                .filter(|&&(prefers, in_progress, _, aged, ..)| {
+                    prefers == want_prefers && in_progress && aged
+                })
+                .map(|&(_, _, _, _, order, rem_p, work, slot)| (order, rem_p, work, slot))
+                .collect();
+            in_prog_aged.sort_unstable();
+            for (_, _, _, slot) in in_prog_aged {
+                if lanes.len() >= batch_capacity || remaining == 0 {
+                    break;
+                }
+                if try_admit(
+                    slot,
+                    &mut lanes,
+                    &mut epochs,
+                    &mut remaining,
+                    &mut pending_cut_keys,
+                ) {
+                    scheduled_aged = true;
+                }
+            }
+            let mut in_prog_admitted = vec![false; s.slots.len()];
+            for &(prefers, in_progress, comp, aged, _, _, work, slot) in &candidates {
+                if lanes.len() >= batch_capacity || remaining == 0 {
+                    break;
+                }
+                if prefers != want_prefers || !in_progress || aged || !comp || work > remaining {
+                    continue;
+                }
+                if try_admit(
+                    slot,
+                    &mut lanes,
+                    &mut epochs,
+                    &mut remaining,
+                    &mut pending_cut_keys,
+                ) {
+                    in_prog_admitted[slot] = true;
+                }
+            }
+            if lanes.len() < batch_capacity && remaining > 0 {
+                let mut partials: Vec<(usize, u64, u64, usize)> = candidates
+                    .iter()
+                    .filter(|&&(prefers, in_progress, _, aged, _, _, _, slot)| {
+                        prefers == want_prefers
+                            && in_progress
+                            && !aged
+                            && !in_prog_admitted[slot]
+                    })
+                    .map(|&(_, _, _, _, order, rem_p, work, slot)| (work, rem_p, order, slot))
+                    .collect();
+                partials.sort_by_key(|&(work, rem_p, order, slot)| {
+                    (work.min(remaining), rem_p, order, slot)
+                });
+                for (_, _, _, slot) in partials {
+                    if lanes.len() >= batch_capacity || remaining == 0 {
+                        break;
+                    }
+                    try_admit(
+                        slot,
+                        &mut lanes,
+                        &mut epochs,
+                        &mut remaining,
+                        &mut pending_cut_keys,
+                    );
+                }
+            }
+            let mut reserved_aged_slot: Option<usize> = None;
+            if !scheduled_aged && lanes.len() < batch_capacity && remaining > 0 {
+                let mut aged_unstarted: Vec<(u64, usize, usize)> = candidates
+                    .iter()
+                    .filter(|&&(prefers, in_progress, _, aged, ..)| {
+                        prefers == want_prefers && !in_progress && aged
+                    })
+                    .map(|&(_, _, _, _, order, _, work, slot)| (order, work, slot))
+                    .collect();
+                aged_unstarted.sort_unstable();
+                for (_, _, slot) in aged_unstarted {
+                    if try_admit(
+                        slot,
+                        &mut lanes,
+                        &mut epochs,
+                        &mut remaining,
+                        &mut pending_cut_keys,
+                    ) {
+                        scheduled_aged = true;
+                        reserved_aged_slot = Some(slot);
+                        break;
+                    }
+                }
+            }
+            let mut admitted_unstarted: Vec<usize> = Vec::new();
+            for &(prefers, in_progress, comp, _, _, _, work, slot) in &candidates {
+                if lanes.len() >= batch_capacity || remaining == 0 {
+                    break;
+                }
+                if prefers != want_prefers
+                    || in_progress
+                    || reserved_aged_slot == Some(slot)
+                    || !comp
+                    || work > remaining
+                {
+                    continue;
+                }
+                if try_admit(
+                    slot,
+                    &mut lanes,
+                    &mut epochs,
+                    &mut remaining,
+                    &mut pending_cut_keys,
+                ) {
+                    admitted_unstarted.push(slot);
+                }
+            }
+            if lanes.len() < batch_capacity && remaining > 0 {
+                let mut partials: Vec<(usize, u64, u64, usize)> = candidates
+                    .iter()
+                    .filter(|&&(prefers, in_progress, _, _, _, _, _, slot)| {
+                        prefers == want_prefers
+                            && !in_progress
+                            && reserved_aged_slot != Some(slot)
+                            && !admitted_unstarted.contains(&slot)
+                    })
+                    .map(|&(_, _, _, _, order, rem_p, work, slot)| (work, rem_p, order, slot))
+                    .collect();
+                partials.sort_by_key(|&(work, rem_p, order, slot)| {
+                    (work.min(remaining), rem_p, order, slot)
+                });
+                for (_, _, _, slot) in partials {
+                    if lanes.len() >= batch_capacity || remaining == 0 {
+                        break;
+                    }
+                    try_admit(
+                        slot,
+                        &mut lanes,
+                        &mut epochs,
+                        &mut remaining,
+                        &mut pending_cut_keys,
+                    );
+                }
+            }
+        }
+        if lanes.is_empty() {
+            return None;
+        }
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+            mixed: None,
+            lanes,
+            requires_feedback: true,
+        };
+        step.validate_mixed().ok()?;
+        let plan = ScheduledPlan {
+            owner: s.plan_owner.clone(),
+            step,
+            epochs,
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: s.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        };
+        Some(PrefillProposalPlan(plan))
+    }
+
+    #[test]
+    fn fast_policy_paths_match_reference_oracles_bit_for_bit() {
+        for &(n_dec, n_pre, n_init, n_fin) in &[
+            (16usize, 160usize, 32usize, 16usize), // under-saturated decoders (< max_batch=64)
+            (128, 96, 16, 16),                     // saturated decoders (>= max_batch=64)
+            (0, 224, 16, 16),                      // cold prefill storm (0 decoders)
+        ] {
+            let s = build_c256_scheduler(n_dec, n_pre, n_init, n_fin);
+            let _scope = s.checkpoint_planning_scope();
+
+            // 1. coalescing_prefill_log_bonus & lane_values exact bit parity.
+            let got_coal = s.coalescing_prefill_log_bonus();
+            let ref_coal = reference_coalescing_prefill_log_bonus(&s);
+            assert_eq!(got_coal.len(), ref_coal.len());
+            for (slot, (g, r)) in got_coal.iter().zip(&ref_coal).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    r.to_bits(),
+                    "coalesce mismatch slot={slot} n_dec={n_dec}"
+                );
+            }
+            let (got_vals, got_age, got_scale) = s.lane_values(0);
+            let (ref_vals, ref_age, ref_scale) = reference_lane_values(&s, 0);
+            assert_eq!(got_age.to_bits(), ref_age.to_bits());
+            assert_eq!(got_scale.to_bits(), ref_scale.to_bits());
+            for (slot, (gv, rv)) in got_vals.iter().zip(&ref_vals).enumerate() {
+                assert_eq!(gv.prefill_token.to_bits(), rv.prefill_token.to_bits(), "slot={slot}");
+                assert_eq!(gv.output_token.to_bits(), rv.output_token.to_bits(), "slot={slot}");
+                assert_eq!(gv.delivery.to_bits(), rv.delivery.to_bits(), "slot={slot}");
+                assert_eq!(gv.terminal.to_bits(), rv.terminal.to_bits(), "slot={slot}");
+                assert_eq!(gv.age_price.to_bits(), rv.age_price.to_bits(), "slot={slot}");
+                assert_eq!(
+                    gv.first_output_value.to_bits(),
+                    rv.first_output_value.to_bits(),
+                    "slot={slot}"
+                );
+            }
+
+            // 2. continuation_candidate exact parity on Init and Snapshot.
+            let discovery = s.costs.prefill_discovery_availability();
+            for &(kind, cap) in &[(GraphKind::Init, 16usize), (GraphKind::Snapshot, 16usize)] {
+                let mask = s.eligible_mask(kind);
+                if mask.is_empty() {
+                    continue;
+                }
+                let duration_ns = s.costs.duration(kind, cap, 1).unwrap_or(2 * MS);
+                let mut curves_a = CurveCache::with_slots(false, s.slots.len());
+                let mut curves_b = CurveCache::with_slots(false, s.slots.len());
+                let first_offers: Vec<(usize, f64)> = bits(mask)
+                    .map(|sl| {
+                        let r = s.slots[sl].request.as_ref().unwrap();
+                        (
+                            sl,
+                            s.cached_lane_value(r, kind, 1, duration_ns, got_vals[sl], &mut curves_a),
+                        )
+                    })
+                    .collect();
+                let got_cont = s.continuation_candidate(
+                    kind,
+                    cap,
+                    duration_ns,
+                    &first_offers,
+                    &got_vals,
+                    got_age,
+                    discovery,
+                    &mut curves_a,
+                );
+                let ref_cont = reference_continuation_candidate(
+                    &s,
+                    kind,
+                    cap,
+                    duration_ns,
+                    &first_offers,
+                    &ref_vals,
+                    ref_age,
+                    discovery,
+                    &mut curves_b,
+                );
+                match (got_cont, ref_cont) {
+                    (None, None) => {}
+                    (Some((gm, gr)), Some((rm, rr))) => {
+                        assert_eq!(gm, rm, "continuation mask mismatch kind={kind:?} n_dec={n_dec}");
+                        assert_eq!(gr.duration_ns, rr.duration_ns);
+                        assert_eq!(gr.score.to_bits(), rr.score.to_bits());
+                    }
+                    _ => panic!("continuation Some/None mismatch kind={kind:?}"),
+                }
+            }
+
+            // 3. packed_prefill_candidates exact parity vs reference offers+selection.
+            let mut got_cands = Vec::new();
+            let mut plans_opt = vec![PrefillSlotPlan::default(); s.slots.len()];
+            s.packed_prefill_candidates(
+                &mut got_cands,
+                &got_vals,
+                got_age,
+                discovery,
+                None,
+                &mut plans_opt,
+            );
+            let mut ref_cands = Vec::new();
+            let mut plans_ref = vec![PrefillSlotPlan::default(); s.slots.len()];
+            for &(kind, batch, width, packed) in &s.packed_prefill_catalog {
+                let Some(raw_ns) = s.costs.packed_prefill_duration(kind, batch, width, packed)
+                else {
+                    continue;
+                };
+                let non_terminal = s.is_non_terminal_prefill_step(kind, batch, width, packed);
+                let lane_limit = s.packed_prefill_query_limit(kind, batch, width, packed);
+                let (offers, count) = reference_packed_prefill_offers(
+                    &s,
+                    kind,
+                    lane_limit,
+                    non_terminal,
+                    &ref_vals,
+                    ref_age,
+                    &mut plans_ref,
+                    None,
+                );
+                let Some(choice) = reference_select_packed_prefill_cohort(
+                    &offers[..count],
+                    s.slots.len(),
+                    batch,
+                    packed,
+                    None,
+                ) else {
+                    continue;
+                };
+                ref_cands.push((
+                    kind,
+                    batch,
+                    width,
+                    packed,
+                    choice.mask,
+                    choice.lengths,
+                    choice.total_work,
+                    raw_ns,
+                    choice.total_value,
+                ));
+            }
+            assert_eq!(got_cands.len(), ref_cands.len());
+            for (g, r) in got_cands.iter().zip(&ref_cands) {
+                assert_eq!(g.kind, r.0);
+                assert_eq!(g.batch, r.1);
+                assert_eq!(g.capacity, r.2);
+                assert_eq!(g.packed_token_capacity, r.3);
+                assert_eq!(g.mask, r.4);
+                assert_eq!(g.host_lengths.as_deref(), Some(r.5.as_slice()));
+                assert_eq!(g.work, r.6);
+                assert_eq!(g.duration_ns, r.7);
+            }
+
+            // 4. DP-EP packed prefill proposal + single prefill proposal exact parity.
+            for &(kind, batch, width, packed) in &[
+                (GraphKind::Prefill, 16usize, 256usize, 2048usize),
+                (GraphKind::TerminalPrefill, 16, 256, 2048),
+                (GraphKind::TerminalPrefill, 32, 256, 4096),
+            ] {
+                let got_p = s
+                    .plan_packed_prefill_for_proposal(kind, batch, width, packed)
+                    .unwrap_or_else(|| panic!("expected packed proposal for {kind:?} b={batch}"));
+                let ref_p = reference_plan_packed_prefill_for_proposal(
+                    &s, kind, batch, width, packed,
+                )
+                .unwrap_or_else(|| panic!("expected ref packed proposal for {kind:?} b={batch}"));
+                assert_eq!(got_p.0.step.kind, ref_p.0.step.kind);
+                assert_eq!(got_p.0.step.batch_capacity, ref_p.0.step.batch_capacity);
+                assert_eq!(got_p.0.step.lanes, ref_p.0.step.lanes);
+                assert_eq!(got_p.0.epochs, ref_p.0.epochs);
+                assert_eq!(
+                    got_p.0.estimated_duration_ns,
+                    ref_p.0.estimated_duration_ns
+                );
+            }
+            assert!(s.plan_single_prefill_for_proposal(GraphKind::Prefill, 1024).is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "A/B microbenchmark: run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_policy_hot_paths_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. lane_values + coalescing_prefill_log_bonus (under-saturated: 16 dec + 192 pre)
+        {
+            let s = build_c256_scheduler(16, 192, 16, 16);
+            let _scope = s.checkpoint_planning_scope();
+            let iters = 400usize;
+            let t0 = Instant::now();
+            let mut sum_ref = 0.0f64;
+            for _ in 0..iters {
+                let (_, age, scale) = reference_lane_values(&s, 0);
+                sum_ref += age + scale;
+            }
+            let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            let mut sum_opt = 0.0f64;
+            for _ in 0..iters {
+                let (_, age, scale) = s.lane_values(0);
+                sum_opt += age + scale;
+            }
+            let opt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(black_box(sum_ref).to_bits(), black_box(sum_opt).to_bits());
+            println!(
+                "| lane_values_coalesce_c256_unsat | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
+                ref_us / opt_us.max(1e-9)
+            );
+        }
+
+        // 2. lane_values + coalescing_prefill_log_bonus (saturated: 128 dec + 96 pre)
+        {
+            let s = build_c256_scheduler(128, 96, 16, 16);
+            let _scope = s.checkpoint_planning_scope();
+            let iters = 400usize;
+            let t0 = Instant::now();
+            let mut sum_ref = 0.0f64;
+            for _ in 0..iters {
+                let (_, age, scale) = reference_lane_values(&s, 0);
+                sum_ref += age + scale;
+            }
+            let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            let mut sum_opt = 0.0f64;
+            for _ in 0..iters {
+                let (_, age, scale) = s.lane_values(0);
+                sum_opt += age + scale;
+            }
+            let opt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(black_box(sum_ref).to_bits(), black_box(sum_opt).to_bits());
+            println!(
+                "| lane_values_coalesce_c256_sat | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
+                ref_us / opt_us.max(1e-9)
+            );
+        }
+
+        // 3. continuation_candidate at C256 (Init batch=16 with 128 dec + 80 pre + 32 init + 16 fin)
+        {
+            let s = build_c256_scheduler(128, 80, 32, 16);
+            let _scope = s.checkpoint_planning_scope();
+            let (vals, age, _) = s.lane_values(0);
+            let discovery = s.costs.prefill_discovery_availability();
+            let mask = s.eligible_mask(GraphKind::Init);
+            let dur = s.costs.duration(GraphKind::Init, 16, 1).unwrap_or(2 * MS);
+            let mut c0 = CurveCache::with_slots(false, s.slots.len());
+            let first_offers: Vec<(usize, f64)> = bits(mask)
+                .map(|sl| {
+                    let r = s.slots[sl].request.as_ref().unwrap();
+                    (sl, s.cached_lane_value(r, GraphKind::Init, 1, dur, vals[sl], &mut c0))
+                })
+                .collect();
+            let iters = 200usize;
+            let t0 = Instant::now();
+            let mut acc_ref = 0.0f64;
+            for _ in 0..iters {
+                let mut curves = CurveCache::with_slots(false, s.slots.len());
+                if let Some((_, rate)) = reference_continuation_candidate(
+                    &s,
+                    GraphKind::Init,
+                    16,
+                    dur,
+                    &first_offers,
+                    &vals,
+                    age,
+                    discovery,
+                    &mut curves,
+                ) {
+                    acc_ref += rate.score;
+                }
+            }
+            let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            let mut acc_opt = 0.0f64;
+            for _ in 0..iters {
+                let mut curves = CurveCache::with_slots(false, s.slots.len());
+                if let Some((_, rate)) = s.continuation_candidate(
+                    GraphKind::Init,
+                    16,
+                    dur,
+                    &first_offers,
+                    &vals,
+                    age,
+                    discovery,
+                    &mut curves,
+                ) {
+                    acc_opt += rate.score;
+                }
+            }
+            let opt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(black_box(acc_ref).to_bits(), black_box(acc_opt).to_bits());
+            println!(
+                "| continuation_candidate_c256 | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
+                ref_us / opt_us.max(1e-9)
+            );
+        }
+
+        // 4. packed_prefill_candidates across 12 shapes at C256 (192 prefillers)
+        {
+            let s = build_c256_scheduler(32, 192, 16, 16);
+            let _scope = s.checkpoint_planning_scope();
+            let (vals, age, _) = s.lane_values(0);
+            let discovery = s.costs.prefill_discovery_availability();
+            let iters = 400usize;
+
+            let t0 = Instant::now();
+            let mut work_ref = 0usize;
+            for _ in 0..iters {
+                let mut plans = vec![PrefillSlotPlan::default(); s.slots.len()];
+                for &(kind, batch, width, packed) in &s.packed_prefill_catalog {
+                    if s.costs.packed_prefill_duration(kind, batch, width, packed).is_none() {
+                        continue;
+                    }
+                    let non_terminal = s.is_non_terminal_prefill_step(kind, batch, width, packed);
+                    let lane_limit = s.packed_prefill_query_limit(kind, batch, width, packed);
+                    let (offers, count) = reference_packed_prefill_offers(
+                        &s,
+                        kind,
+                        lane_limit,
+                        non_terminal,
+                        &vals,
+                        age,
+                        &mut plans,
+                        None,
+                    );
+                    if let Some(choice) = reference_select_packed_prefill_cohort(
+                        &offers[..count],
+                        s.slots.len(),
+                        batch,
+                        packed,
+                        None,
+                    ) {
+                        work_ref = work_ref.wrapping_add(choice.total_work);
+                    }
+                }
+            }
+            let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            let mut work_opt = 0usize;
+            let mut out = Vec::new();
+            for _ in 0..iters {
+                out.clear();
+                let mut plans = vec![PrefillSlotPlan::default(); s.slots.len()];
+                s.packed_prefill_candidates(&mut out, &vals, age, discovery, None, &mut plans);
+                for c in &out {
+                    work_opt = work_opt.wrapping_add(c.work);
+                }
+            }
+            let opt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(black_box(work_ref), black_box(work_opt));
+            println!(
+                "| packed_prefill_candidates_c256 | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
+                ref_us / opt_us.max(1e-9)
+            );
+        }
+
+        // 5. plan_packed_prefill_for_proposal across packed shapes at C256 (192 prefillers)
+        {
+            let s = build_c256_scheduler(32, 192, 16, 16);
+            let _scope = s.checkpoint_planning_scope();
+            let shapes = [
+                (GraphKind::Prefill, 16usize, 256usize, 2048usize),
+                (GraphKind::TerminalPrefill, 16, 256, 2048),
+                (GraphKind::TerminalPrefill, 32, 256, 4096),
+            ];
+            let iters = 400usize;
+            let t0 = Instant::now();
+            let mut ref_lanes = 0usize;
+            for _ in 0..iters {
+                for &(k, b, w, p) in &shapes {
+                    if let Some(plan) =
+                        reference_plan_packed_prefill_for_proposal(&s, k, b, w, p)
+                    {
+                        ref_lanes = ref_lanes.wrapping_add(plan.0.step.lanes.len());
+                    }
+                }
+            }
+            let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            let mut opt_lanes = 0usize;
+            for _ in 0..iters {
+                for &(k, b, w, p) in &shapes {
+                    if let Some(plan) = s.plan_packed_prefill_for_proposal(k, b, w, p) {
+                        opt_lanes = opt_lanes.wrapping_add(plan.0.step.lanes.len());
+                    }
+                }
+            }
+            let opt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(black_box(ref_lanes), black_box(opt_lanes));
+            println!(
+                "| plan_packed_prefill_proposal_c256 | {ref_us:.2} | {opt_us:.2} | {:.2}x |",
+                ref_us / opt_us.max(1e-9)
+            );
+        }
+    }
 }
