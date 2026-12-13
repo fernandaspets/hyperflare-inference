@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -22,6 +23,224 @@ use std::{
 use crate::{HASH_BLOCK_TOKENS, History, PrefixKey, Result};
 
 use crate::geometry::invalid;
+
+/// Sentinel slot index representing no linked slot in the arena.
+const NONE_SLOT: u32 = u32::MAX;
+
+/// Fast zero-`unsafe` multiplicative hasher for internal `Index` maps/sets keyed
+/// by already-cryptographic `PrefixKey`, `[u8; 16]` bucket digests, or `u32` slot ids.
+///
+/// Mixes every written byte and integer width so composite keys (`PrefixKey` writes
+/// `consumed_tokens: u64` followed by `digest: [u8; 16]`) never drop fields.
+#[derive(Clone, Copy, Default)]
+struct FastIndexHasher(u64);
+
+impl FastIndexHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastIndexHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z ^= z >> 30;
+        z = z.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            self.mix(word);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type FastBuildHasher = BuildHasherDefault<FastIndexHasher>;
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+type FastSet<K> = HashSet<K, FastBuildHasher>;
+
+/// Inline single-child key storage avoiding per-node `Vec` heap allocation on
+/// 0-child leaves and 1-child linear prefix chains while exposing `&[PrefixKey]`.
+#[derive(Clone, Debug, Default)]
+enum ChildKeys {
+    #[default]
+    Empty,
+    One(PrefixKey),
+    Many(Vec<PrefixKey>),
+}
+
+impl ChildKeys {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[PrefixKey] {
+        match self {
+            Self::Empty => &[],
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, key: PrefixKey) {
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One(key),
+            Self::One(first) => *self = Self::Many(vec![first, key]),
+            Self::Many(mut v) => {
+                v.push(key);
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_key(&mut self, target: &PrefixKey) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if existing == target {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(v) => {
+                v.retain(|k| k != target);
+                match v.len() {
+                    0 => *self = Self::Empty,
+                    1 => *self = Self::One(v[0]),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn retain(&mut self, mut keep: impl FnMut(&PrefixKey) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if !keep(existing) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(v) => {
+                v.retain(keep);
+                match v.len() {
+                    0 => *self = Self::Empty,
+                    1 => *self = Self::One(v[0]),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Parallel slot-id child links matching [`ChildKeys`] in exact order.
+#[derive(Clone, Debug, Default)]
+enum ChildSlots {
+    #[default]
+    Empty,
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl ChildSlots {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Empty => &[],
+            Self::One(slot) => std::slice::from_ref(slot),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, slot: u32) {
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One(slot),
+            Self::One(first) => *self = Self::Many(vec![first, slot]),
+            Self::Many(mut v) => {
+                v.push(slot);
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_slot(&mut self, target: u32) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if *existing == target {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(v) => {
+                v.retain(|&s| s != target);
+                match v.len() {
+                    0 => *self = Self::Empty,
+                    1 => *self = Self::One(v[0]),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                if !keep(*existing) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(v) => {
+                v.retain(|&s| keep(s));
+                match v.len() {
+                    0 => *self = Self::Empty,
+                    1 => *self = Self::One(v[0]),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Node<L> {
@@ -47,7 +266,7 @@ pub struct Node<L> {
     /// tokens, in nanoseconds (`0` means unpriced / spill profitability gate disabled).
     pub prefill_saved_ns: u64,
     pub location: L,
-    children: Vec<PrefixKey>,
+    children: ChildKeys,
     ready_children: u32,
     pins: u32,
     accessed: u64,
@@ -60,7 +279,7 @@ impl<L> Node<L> {
     }
 
     pub(crate) fn child_keys(&self) -> &[PrefixKey] {
-        &self.children
+        self.children.as_slice()
     }
 
     pub(crate) fn ready_children(&self) -> u32 {
@@ -130,71 +349,200 @@ pub enum Eviction<L> {
     Compacted(PrefixKey),
 }
 
+#[cfg(test)]
 type EvictionOrderEntry = (u64, PrefixKey);
+
+type OooEntry = (u64, PrefixKey, u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListLoc {
+    None,
+    TailList,
+    OooTree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictMembership {
+    None,
+    LeafTailList,
+    LeafOooTree,
+    SingleTailList,
+    SingleOooTree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictTarget {
+    None,
+    Leaf,
+    Single,
+}
+
+/// Bucket entry pairing a key with its arena slot so `lookup_below_with` walks
+/// ancestor chains and refreshes LRU order without secondary `HashMap` lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BucketEntry {
+    key: PrefixKey,
+    slot: u32,
+}
+
+/// Two-component exact-order LRU queue pairing an O(1) monotonic-tail intrusive
+/// doubly-linked list with a `BTreeSet` holding only out-of-order insertions
+/// (such as old-tick `access_at`, `unpin`, `set_ready`, or child-count transitions
+/// whose `(accessed, PrefixKey)` precedes the current tail).
+///
+/// Invariant: every adjacent pair `(a, b)` in the intrusive tail list satisfies
+/// `(a.accessed, a.key) < (b.accessed, b.key)`, and the tail list is strictly
+/// disjoint from `ooo`. Merging the two sorted sequences yields exact ascending
+/// `(accessed, PrefixKey)` order in all regimes while keeping monotonic serving
+/// mutations (`insert`, `access`, `touch`, `pin`, `remove`, `evict`) O(1) with
+/// zero B-tree allocations.
+struct SlotLruQueue {
+    head: u32,
+    tail: u32,
+    tail_len: usize,
+    ooo: BTreeSet<OooEntry>,
+}
+
+impl SlotLruQueue {
+    const fn new() -> Self {
+        Self {
+            head: NONE_SLOT,
+            tail: NONE_SLOT,
+            tail_len: 0,
+            ooo: BTreeSet::new(),
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn len(&self) -> usize {
+        self.tail_len + self.ooo.len()
+    }
+}
+
+struct Slot<L> {
+    node: Node<L>,
+    parent_slot: u32,
+    child_slots: ChildSlots,
+    order_prev: u32,
+    order_next: u32,
+    evict_prev: u32,
+    evict_next: u32,
+    order_loc: ListLoc,
+    evict_mem: EvictMembership,
+}
+
+/// Ascending `(accessed, PrefixKey)` slot iterator merging a [`SlotLruQueue`]'s
+/// intrusive monotonic tail list with its out-of-order `BTreeSet`.
+struct QueueSlotIter<'a, L> {
+    slots: &'a [Option<Slot<L>>],
+    cur_list: u32,
+    ooo: std::iter::Peekable<std::collections::btree_set::Iter<'a, OooEntry>>,
+    use_order_links: bool,
+}
+
+impl<'a, L> QueueSlotIter<'a, L> {
+    #[inline]
+    fn new(slots: &'a [Option<Slot<L>>], queue: &'a SlotLruQueue, use_order_links: bool) -> Self {
+        Self {
+            slots,
+            cur_list: queue.head,
+            ooo: queue.ooo.iter().peekable(),
+            use_order_links,
+        }
+    }
+
+    #[inline]
+    fn peek_key(&mut self) -> Option<(u64, &'a PrefixKey)> {
+        let list_key = if self.cur_list != NONE_SLOT {
+            let n = &self.slots[self.cur_list as usize].as_ref().unwrap().node;
+            Some((n.accessed, &n.key))
+        } else {
+            None
+        };
+        let ooo_key = self.ooo.peek().map(|&&(tick, ref key, _)| (tick, key));
+        match (list_key, ooo_key) {
+            (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
+impl<'a, L> Iterator for QueueSlotIter<'a, L> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.cur_list == NONE_SLOT {
+            return self.ooo.next().map(|&(_, _, slot)| slot);
+        }
+        let Some(&&(ooo_tick, ref ooo_key, ooo_slot)) = self.ooo.peek() else {
+            let slot = self.cur_list;
+            let s = self.slots[slot as usize].as_ref().unwrap();
+            self.cur_list = if self.use_order_links {
+                s.order_next
+            } else {
+                s.evict_next
+            };
+            return Some(slot);
+        };
+        let list_slot = self.cur_list;
+        let list_entry = self.slots[list_slot as usize].as_ref().unwrap();
+        let list_older = if list_entry.node.accessed != ooo_tick {
+            list_entry.node.accessed < ooo_tick
+        } else {
+            &list_entry.node.key < ooo_key
+        };
+        if list_older {
+            self.cur_list = if self.use_order_links {
+                list_entry.order_next
+            } else {
+                list_entry.evict_next
+            };
+            Some(list_slot)
+        } else {
+            self.ooo.next();
+            Some(ooo_slot)
+        }
+    }
+}
 
 pub struct Index<L> {
     page_tokens: u64,
-    nodes: HashMap<PrefixKey, Node<L>>,
+    slots: Vec<Option<Slot<L>>>,
+    free_slots: Vec<u32>,
+    key_to_slot: FastMap<PrefixKey, u32>,
     /// Per-bucket keys kept sorted descending by `consumed_tokens` so `lookup_below_with`
     /// scans directly without per-bucket heap allocation or sorting.
-    buckets: HashMap<[u8; 16], Vec<PrefixKey>>,
+    buckets: FastMap<[u8; 16], Vec<BucketEntry>>,
     clock: u64,
-    order: BTreeSet<EvictionOrderEntry>,
+    order: SlotLruQueue,
     /// Subset of `order` containing nodes with `ready && pins == 0 && children.is_empty()`.
     ///
-    /// Disjoint from `ready_unpinned_single_child`; together the two sets hold at most one
-    /// `(u64, PrefixKey)` entry (32-byte payload; measured ~60–90 bytes/entry in isolated
-    /// release Linux `VmRSS` runs depending on B-tree fill factor, i.e., ~6–9 MiB per 100k
-    /// eligible nodes) per ready, unpinned node with at most one child.
-    ready_unpinned_leaves: BTreeSet<EvictionOrderEntry>,
+    /// Disjoint from `ready_unpinned_single_child`; monotonic insertions and accesses live
+    /// inline inside the slot arena's intrusive list (`0` B-tree nodes allocated).
+    ready_unpinned_leaves: SlotLruQueue,
     /// Subset of `order` containing nodes with `ready && pins == 0 && children.len() == 1`
     /// (the only non-leaf nodes `has_row_below` can ever compact when `need_row == true`).
-    ready_unpinned_single_child: BTreeSet<EvictionOrderEntry>,
+    ready_unpinned_single_child: SlotLruQueue,
     pub max_age: Duration,
     swept: Option<Instant>,
     notices: Option<NodeNotices>,
-}
-
-#[derive(Clone, Copy)]
-struct EvictionSnapshot {
-    ready: bool,
-    pins: u32,
-    children_len: usize,
-    accessed: u64,
-    key: PrefixKey,
-}
-
-impl EvictionSnapshot {
-    #[inline]
-    fn from_node<L>(node: &Node<L>) -> Self {
-        Self {
-            ready: node.ready,
-            pins: node.pins,
-            children_len: node.children.len(),
-            accessed: node.accessed,
-            key: node.key,
-        }
-    }
-
-    #[inline]
-    fn from_node_with_children<L>(node: &Node<L>, children_len: usize) -> Self {
-        Self {
-            children_len,
-            ..Self::from_node(node)
-        }
-    }
 }
 
 impl<L> Index<L> {
     pub fn new(page_tokens: u64) -> Self {
         Self {
             page_tokens,
-            nodes: HashMap::new(),
-            buckets: HashMap::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            key_to_slot: FastMap::default(),
+            buckets: FastMap::default(),
             clock: 0,
-            order: BTreeSet::new(),
-            ready_unpinned_leaves: BTreeSet::new(),
-            ready_unpinned_single_child: BTreeSet::new(),
+            order: SlotLruQueue::new(),
+            ready_unpinned_leaves: SlotLruQueue::new(),
+            ready_unpinned_single_child: SlotLruQueue::new(),
             max_age: Duration::ZERO,
             swept: None,
             notices: None,
@@ -202,70 +550,355 @@ impl<L> Index<L> {
     }
 
     #[inline]
-    fn remove_from_eviction_index(&mut self, snap: EvictionSnapshot) {
-        if snap.ready && snap.pins == 0 {
-            let entry = (snap.accessed, snap.key);
-            match snap.children_len {
-                0 => {
-                    self.ready_unpinned_leaves.remove(&entry);
-                }
-                1 => {
-                    self.ready_unpinned_single_child.remove(&entry);
-                }
-                _ => {}
+    fn slot_ref(&self, slot: u32) -> &Slot<L> {
+        self.slots[slot as usize]
+            .as_ref()
+            .expect("indexed slot must be occupied")
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, slot: u32) -> &mut Slot<L> {
+        self.slots[slot as usize]
+            .as_mut()
+            .expect("indexed slot must be occupied")
+    }
+
+    #[inline]
+    fn evict_target(node: &Node<L>) -> EvictTarget {
+        if node.ready && node.pins == 0 {
+            match node.children.len() {
+                0 => EvictTarget::Leaf,
+                1 => EvictTarget::Single,
+                _ => EvictTarget::None,
             }
+        } else {
+            EvictTarget::None
         }
     }
 
     #[inline]
-    fn insert_into_eviction_index(&mut self, snap: EvictionSnapshot) {
-        if snap.ready && snap.pins == 0 {
-            let entry = (snap.accessed, snap.key);
-            match snap.children_len {
-                0 => {
-                    self.ready_unpinned_leaves.insert(entry);
-                }
-                1 => {
-                    self.ready_unpinned_single_child.insert(entry);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Synchronizes `key`'s membership in `ready_unpinned_leaves` and
-    /// `ready_unpinned_single_child` after a child-count change (`insert`,
-    /// `reparent_to_root`, or child removal).
-    #[inline]
-    fn sync_eviction_membership_for_children(&mut self, key: PrefixKey) {
-        let Some(node) = self.nodes.get(&key) else {
-            return;
+    fn order_insert_slot(&mut self, slot: u32) {
+        let (accessed, key) = {
+            let n = &self.slot_ref(slot).node;
+            (n.accessed, n.key)
         };
-        if !node.ready || node.pins != 0 {
+        let append_tail = if self.order.tail == NONE_SLOT {
+            true
+        } else {
+            let tail_n = &self.slot_ref(self.order.tail).node;
+            (tail_n.accessed, tail_n.key) < (accessed, key)
+        };
+        if append_tail {
+            let prev = self.order.tail;
+            {
+                let s = self.slot_mut(slot);
+                s.order_prev = prev;
+                s.order_next = NONE_SLOT;
+                s.order_loc = ListLoc::TailList;
+            }
+            if prev != NONE_SLOT {
+                self.slot_mut(prev).order_next = slot;
+            } else {
+                self.order.head = slot;
+            }
+            self.order.tail = slot;
+            self.order.tail_len += 1;
+        } else {
+            let s = self.slot_mut(slot);
+            s.order_prev = NONE_SLOT;
+            s.order_next = NONE_SLOT;
+            s.order_loc = ListLoc::OooTree;
+            let inserted = self.order.ooo.insert((accessed, key, slot));
+            debug_assert!(inserted);
+        }
+    }
+
+    #[inline]
+    fn order_remove_slot(&mut self, slot: u32, old_accessed: u64, key: PrefixKey) {
+        let (loc, prev, next) = {
+            let s = self.slot_mut(slot);
+            let info = (s.order_loc, s.order_prev, s.order_next);
+            s.order_loc = ListLoc::None;
+            s.order_prev = NONE_SLOT;
+            s.order_next = NONE_SLOT;
+            info
+        };
+        match loc {
+            ListLoc::TailList => {
+                if prev != NONE_SLOT {
+                    self.slot_mut(prev).order_next = next;
+                } else {
+                    self.order.head = next;
+                }
+                if next != NONE_SLOT {
+                    self.slot_mut(next).order_prev = prev;
+                } else {
+                    self.order.tail = prev;
+                }
+                self.order.tail_len -= 1;
+            }
+            ListLoc::OooTree => {
+                let removed = self.order.ooo.remove(&(old_accessed, key, slot));
+                debug_assert!(removed);
+            }
+            ListLoc::None => {
+                debug_assert!(false, "order_remove_slot called on unlinked slot");
+            }
+        }
+    }
+
+    #[inline]
+    fn evict_unlink_tail_list(slots: &mut [Option<Slot<L>>], queue: &mut SlotLruQueue, slot: u32) {
+        let (prev, next) = {
+            let s = slots[slot as usize].as_mut().unwrap();
+            let links = (s.evict_prev, s.evict_next);
+            s.evict_prev = NONE_SLOT;
+            s.evict_next = NONE_SLOT;
+            s.evict_mem = EvictMembership::None;
+            links
+        };
+        if prev != NONE_SLOT {
+            slots[prev as usize].as_mut().unwrap().evict_next = next;
+        } else {
+            queue.head = next;
+        }
+        if next != NONE_SLOT {
+            slots[next as usize].as_mut().unwrap().evict_prev = prev;
+        } else {
+            queue.tail = prev;
+        }
+        queue.tail_len -= 1;
+    }
+
+    #[inline]
+    fn evict_insert_into(
+        slots: &mut [Option<Slot<L>>],
+        queue: &mut SlotLruQueue,
+        slot: u32,
+        accessed: u64,
+        key: PrefixKey,
+        tail_mem: EvictMembership,
+        ooo_mem: EvictMembership,
+    ) {
+        let append_tail = if queue.tail == NONE_SLOT {
+            true
+        } else {
+            let tail_n = &slots[queue.tail as usize].as_ref().unwrap().node;
+            (tail_n.accessed, tail_n.key) < (accessed, key)
+        };
+        if append_tail {
+            let prev = queue.tail;
+            {
+                let s = slots[slot as usize].as_mut().unwrap();
+                s.evict_prev = prev;
+                s.evict_next = NONE_SLOT;
+                s.evict_mem = tail_mem;
+            }
+            if prev != NONE_SLOT {
+                slots[prev as usize].as_mut().unwrap().evict_next = slot;
+            } else {
+                queue.head = slot;
+            }
+            queue.tail = slot;
+            queue.tail_len += 1;
+        } else {
+            let s = slots[slot as usize].as_mut().unwrap();
+            s.evict_prev = NONE_SLOT;
+            s.evict_next = NONE_SLOT;
+            s.evict_mem = ooo_mem;
+            let inserted = queue.ooo.insert((accessed, key, slot));
+            debug_assert!(inserted);
+        }
+    }
+
+    #[inline]
+    fn evict_remove_slot(&mut self, slot: u32, old_accessed: u64, key: PrefixKey) {
+        let mem = self.slot_ref(slot).evict_mem;
+        match mem {
+            EvictMembership::None => {}
+            EvictMembership::LeafTailList => {
+                Self::evict_unlink_tail_list(
+                    &mut self.slots,
+                    &mut self.ready_unpinned_leaves,
+                    slot,
+                );
+            }
+            EvictMembership::LeafOooTree => {
+                self.slot_mut(slot).evict_mem = EvictMembership::None;
+                let removed = self
+                    .ready_unpinned_leaves
+                    .ooo
+                    .remove(&(old_accessed, key, slot));
+                debug_assert!(removed);
+            }
+            EvictMembership::SingleTailList => {
+                Self::evict_unlink_tail_list(
+                    &mut self.slots,
+                    &mut self.ready_unpinned_single_child,
+                    slot,
+                );
+            }
+            EvictMembership::SingleOooTree => {
+                self.slot_mut(slot).evict_mem = EvictMembership::None;
+                let removed =
+                    self.ready_unpinned_single_child
+                        .ooo
+                        .remove(&(old_accessed, key, slot));
+                debug_assert!(removed);
+            }
+        }
+    }
+
+    /// Synchronizes `slot`'s membership in `ready_unpinned_leaves` and
+    /// `ready_unpinned_single_child` based on its live `(ready, pins, children)` state.
+    #[inline]
+    fn sync_eviction_slot(&mut self, slot: u32) {
+        let (mem, target, accessed, key) = {
+            let s = self.slot_ref(slot);
+            (
+                s.evict_mem,
+                Self::evict_target(&s.node),
+                s.node.accessed,
+                s.node.key,
+            )
+        };
+        let matches = matches!(
+            (mem, target),
+            (EvictMembership::None, EvictTarget::None)
+                | (
+                    EvictMembership::LeafTailList | EvictMembership::LeafOooTree,
+                    EvictTarget::Leaf
+                )
+                | (
+                    EvictMembership::SingleTailList | EvictMembership::SingleOooTree,
+                    EvictTarget::Single
+                )
+        );
+        if matches {
             return;
         }
-        let entry = (node.accessed, key);
-        match node.children.len() {
-            0 => {
-                self.ready_unpinned_single_child.remove(&entry);
-                self.ready_unpinned_leaves.insert(entry);
+        if mem != EvictMembership::None {
+            self.evict_remove_slot(slot, accessed, key);
+        }
+        match target {
+            EvictTarget::None => {}
+            EvictTarget::Leaf => {
+                Self::evict_insert_into(
+                    &mut self.slots,
+                    &mut self.ready_unpinned_leaves,
+                    slot,
+                    accessed,
+                    key,
+                    EvictMembership::LeafTailList,
+                    EvictMembership::LeafOooTree,
+                );
             }
-            1 => {
-                self.ready_unpinned_leaves.remove(&entry);
-                self.ready_unpinned_single_child.insert(entry);
-            }
-            _ => {
-                self.ready_unpinned_leaves.remove(&entry);
-                self.ready_unpinned_single_child.remove(&entry);
+            EvictTarget::Single => {
+                Self::evict_insert_into(
+                    &mut self.slots,
+                    &mut self.ready_unpinned_single_child,
+                    slot,
+                    accessed,
+                    key,
+                    EvictMembership::SingleTailList,
+                    EvictMembership::SingleOooTree,
+                );
             }
         }
     }
 
     #[cfg(any(test, debug_assertions))]
+    fn verify_queue_links(
+        slots: &[Option<Slot<L>>],
+        queue: &SlotLruQueue,
+        use_order_links: bool,
+        expected_tail_mem: Option<EvictMembership>,
+        expected_ooo_mem: Option<EvictMembership>,
+    ) -> BTreeSet<(u64, PrefixKey)> {
+        let mut seen = BTreeSet::new();
+        let mut cur = queue.head;
+        let mut prev = NONE_SLOT;
+        let mut count = 0usize;
+        let mut prev_pair: Option<(u64, PrefixKey)> = None;
+        while cur != NONE_SLOT {
+            let s = slots[cur as usize]
+                .as_ref()
+                .expect("queue tail list points to vacant slot");
+            let (s_prev, s_next) = if use_order_links {
+                assert_eq!(s.order_loc, ListLoc::TailList);
+                (s.order_prev, s.order_next)
+            } else {
+                assert_eq!(Some(s.evict_mem), expected_tail_mem);
+                (s.evict_prev, s.evict_next)
+            };
+            assert_eq!(s_prev, prev, "broken backward link in SlotLruQueue");
+            let pair = (s.node.accessed, s.node.key);
+            if let Some(pp) = prev_pair {
+                assert!(
+                    pp < pair,
+                    "SlotLruQueue tail list is not strictly ascending: {pp:?} >= {pair:?}"
+                );
+            }
+            assert!(seen.insert(pair), "duplicate entry in SlotLruQueue");
+            prev_pair = Some(pair);
+            prev = cur;
+            cur = s_next;
+            count += 1;
+        }
+        assert_eq!(prev, queue.tail, "SlotLruQueue tail mismatch");
+        assert_eq!(count, queue.tail_len, "SlotLruQueue tail_len mismatch");
+        for &(tick, key, slot) in &queue.ooo {
+            let s = slots[slot as usize]
+                .as_ref()
+                .expect("queue ooo points to vacant slot");
+            assert_eq!(s.node.accessed, tick);
+            assert_eq!(s.node.key, key);
+            if use_order_links {
+                assert_eq!(s.order_loc, ListLoc::OooTree);
+            } else {
+                assert_eq!(Some(s.evict_mem), expected_ooo_mem);
+            }
+            assert!(
+                seen.insert((tick, key)),
+                "entry present in both tail list and ooo"
+            );
+        }
+        assert_eq!(seen.len(), queue.len());
+        seen
+    }
+
+    #[cfg(any(test, debug_assertions))]
     fn assert_eviction_invariants(&self) {
+        let mut expected_order = BTreeSet::new();
         let mut expected_leaves = BTreeSet::new();
         let mut expected_single = BTreeSet::new();
-        for node in self.nodes.values() {
+        let mut occupied = 0usize;
+        for (idx, maybe_slot) in self.slots.iter().enumerate() {
+            let Some(slot) = maybe_slot else {
+                continue;
+            };
+            occupied += 1;
+            let slot_id = idx as u32;
+            let node = &slot.node;
+            assert_eq!(self.key_to_slot.get(&node.key).copied(), Some(slot_id));
+            match node.parent {
+                Some(pk) => {
+                    assert_ne!(slot.parent_slot, NONE_SLOT);
+                    assert_eq!(self.slot_ref(slot.parent_slot).node.key, pk);
+                }
+                None => assert_eq!(slot.parent_slot, NONE_SLOT),
+            }
+            assert_eq!(slot.child_slots.as_slice().len(), node.children.len());
+            for (&cs, &ck) in slot
+                .child_slots
+                .as_slice()
+                .iter()
+                .zip(node.children.as_slice())
+            {
+                assert_eq!(self.slot_ref(cs).node.key, ck);
+                assert_eq!(self.slot_ref(cs).parent_slot, slot_id);
+            }
+            expected_order.insert((node.accessed, node.key));
             if node.ready && node.pins == 0 {
                 match node.children.len() {
                     0 => {
@@ -274,18 +907,46 @@ impl<L> Index<L> {
                     1 => {
                         expected_single.insert((node.accessed, node.key));
                     }
-                    _ => {}
+                    _ => {
+                        assert_eq!(slot.evict_mem, EvictMembership::None);
+                    }
                 }
+            } else {
+                assert_eq!(slot.evict_mem, EvictMembership::None);
             }
         }
-        assert_eq!(self.ready_unpinned_leaves, expected_leaves);
-        assert_eq!(self.ready_unpinned_single_child, expected_single);
-        for keys in self.buckets.values() {
+        assert_eq!(occupied, self.key_to_slot.len());
+        assert_eq!(occupied + self.free_slots.len(), self.slots.len());
+
+        let actual_order = Self::verify_queue_links(&self.slots, &self.order, true, None, None);
+        let actual_leaves = Self::verify_queue_links(
+            &self.slots,
+            &self.ready_unpinned_leaves,
+            false,
+            Some(EvictMembership::LeafTailList),
+            Some(EvictMembership::LeafOooTree),
+        );
+        let actual_single = Self::verify_queue_links(
+            &self.slots,
+            &self.ready_unpinned_single_child,
+            false,
+            Some(EvictMembership::SingleTailList),
+            Some(EvictMembership::SingleOooTree),
+        );
+        assert_eq!(actual_order, expected_order);
+        assert_eq!(actual_leaves, expected_leaves);
+        assert_eq!(actual_single, expected_single);
+
+        for entries in self.buckets.values() {
             assert!(
-                keys.windows(2)
-                    .all(|pair| pair[0].consumed_tokens >= pair[1].consumed_tokens),
+                entries
+                    .windows(2)
+                    .all(|pair| pair[0].key.consumed_tokens >= pair[1].key.consumed_tokens),
                 "bucket keys must remain sorted descending by consumed_tokens"
             );
+            for entry in entries {
+                assert_eq!(self.slot_ref(entry.slot).node.key, entry.key);
+            }
         }
     }
 
@@ -297,8 +958,7 @@ impl<L> Index<L> {
 
     /// One `Ready` notice for every node that is ready now.
     pub fn ready_notices(&self) -> Vec<NodeNotice> {
-        self.nodes
-            .values()
+        self.nodes()
             .filter(|node| node.ready)
             .map(|node| Self::notice(NodeEvent::Ready, node))
             .collect()
@@ -323,30 +983,26 @@ impl<L> Index<L> {
 
     /// Mark a node readable or not, reporting the change.
     pub fn set_ready(&mut self, key: &PrefixKey, ready: bool) -> Result<()> {
-        let node = self
-            .nodes
-            .get_mut(key)
-            .ok_or_else(|| invalid("cannot change the readiness of an unindexed host record"))?;
-        if node.ready != ready {
-            let pre = EvictionSnapshot::from_node(node);
-            let parent = node.parent;
-            node.ready = ready;
-            if let Some(parent) = parent {
-                let parent = self.nodes.get_mut(&parent).unwrap();
+        let slot =
+            self.key_to_slot.get(key).copied().ok_or_else(|| {
+                invalid("cannot change the readiness of an unindexed host record")
+            })?;
+        let (was_ready, parent_slot) = {
+            let s = self.slot_ref(slot);
+            (s.node.ready, s.parent_slot)
+        };
+        if was_ready != ready {
+            self.slot_mut(slot).node.ready = ready;
+            if parent_slot != NONE_SLOT {
+                let parent = &mut self.slot_mut(parent_slot).node;
                 if ready {
                     parent.ready_children += 1;
                 } else {
                     parent.ready_children -= 1;
                 }
             }
-            if ready {
-                debug_assert!(!pre.ready);
-                self.insert_into_eviction_index(EvictionSnapshot { ready: true, ..pre });
-            } else {
-                debug_assert!(pre.ready);
-                self.remove_from_eviction_index(pre);
-            }
-            let node = &self.nodes[key];
+            self.sync_eviction_slot(slot);
+            let node = &self.slot_ref(slot).node;
             self.notify(
                 if ready {
                     NodeEvent::Ready
@@ -362,46 +1018,50 @@ impl<L> Index<L> {
     /// Drop a node's row, keeping its pages; reports the change.
     /// Detach an existing node from its current parent and make it a root with `tail_pages`.
     pub fn reparent_to_root(&mut self, key: &PrefixKey, tail_pages: usize) {
-        let (old_parent, was_ready) = self
-            .nodes
-            .get(key)
-            .map(|node| (node.parent, node.ready))
-            .unwrap_or((None, false));
-        if let Some(parent_key) = old_parent
-            && let Some(parent) = self.nodes.get_mut(&parent_key)
-        {
-            parent.children.retain(|child| child != key);
-            if was_ready {
-                parent.ready_children = parent.ready_children.saturating_sub(1);
-            }
-            self.sync_eviction_membership_for_children(parent_key);
-        }
-        let mut stack = Vec::new();
-        if let Some(node) = self.nodes.get_mut(key) {
-            node.parent = None;
-            node.tail_pages = tail_pages;
-            node.chain_depth = 1;
-            for &child in &node.children {
-                stack.push((child, 2usize));
-            }
-        }
-        while let Some((child_key, depth)) = stack.pop() {
-            if let Some(child) = self.nodes.get_mut(&child_key) {
-                child.chain_depth = depth;
-                for &grandchild in &child.children {
-                    stack.push((grandchild, depth + 1));
+        let Some(&slot) = self.key_to_slot.get(key) else {
+            return;
+        };
+        let (old_parent_slot, was_ready) = {
+            let s = self.slot_ref(slot);
+            (s.parent_slot, s.node.ready)
+        };
+        if old_parent_slot != NONE_SLOT {
+            {
+                let parent = self.slot_mut(old_parent_slot);
+                parent.node.children.remove_key(key);
+                parent.child_slots.remove_slot(slot);
+                if was_ready {
+                    parent.node.ready_children = parent.node.ready_children.saturating_sub(1);
                 }
+            }
+            self.sync_eviction_slot(old_parent_slot);
+        }
+        let mut stack: Vec<(u32, usize)> = Vec::new();
+        {
+            let s = self.slot_mut(slot);
+            s.parent_slot = NONE_SLOT;
+            s.node.parent = None;
+            s.node.tail_pages = tail_pages;
+            s.node.chain_depth = 1;
+            for &child_slot in s.child_slots.as_slice() {
+                stack.push((child_slot, 2usize));
+            }
+        }
+        while let Some((child_slot, depth)) = stack.pop() {
+            let child = self.slot_mut(child_slot);
+            child.node.chain_depth = depth;
+            for &grandchild_slot in child.child_slots.as_slice() {
+                stack.push((grandchild_slot, depth + 1));
             }
         }
     }
 
     pub fn drop_row(&mut self, key: &PrefixKey) {
-        if let Some(node) = self.nodes.get_mut(key)
-            && node.row
+        if let Some(&slot) = self.key_to_slot.get(key)
+            && self.slot_ref(slot).node.row
         {
-            node.row = false;
-            let node = &self.nodes[key];
-            self.notify(NodeEvent::RowDropped, node);
+            self.slot_mut(slot).node.row = false;
+            self.notify(NodeEvent::RowDropped, &self.slot_ref(slot).node);
         }
     }
 
@@ -409,7 +1069,7 @@ impl<L> Index<L> {
     pub fn covered_endpoint(
         &self,
         key: PrefixKey,
-        mut parent: Option<PrefixKey>,
+        parent: Option<PrefixKey>,
         role: crate::CaptureRole,
         children: u32,
         readable: impl Fn(&Node<L>) -> bool,
@@ -417,15 +1077,20 @@ impl<L> Index<L> {
         if role != crate::CaptureRole::Endpoint || children > 1 {
             return false;
         }
-        while let Some(node) = parent.and_then(|p| self.node(&p)) {
-            if node.key.consumed_tokens / self.page_tokens != key.consumed_tokens / self.page_tokens
-            {
+        let Some(mut cur_slot) = parent.and_then(|p| self.key_to_slot.get(&p).copied()) else {
+            return false;
+        };
+        let target_page = key.consumed_tokens / self.page_tokens;
+        while cur_slot != NONE_SLOT {
+            let s = self.slot_ref(cur_slot);
+            let node = &s.node;
+            if node.key.consumed_tokens / self.page_tokens != target_page {
                 break;
             }
             if node.row && readable(node) {
                 return true;
             }
-            parent = node.parent;
+            cur_slot = s.parent_slot;
         }
         false
     }
@@ -435,19 +1100,21 @@ impl<L> Index<L> {
     }
 
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.key_to_slot.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.key_to_slot.is_empty()
     }
 
     pub fn contains(&self, key: &PrefixKey) -> bool {
-        self.nodes.contains_key(key)
+        self.key_to_slot.contains_key(key)
     }
 
     pub fn node(&self, key: &PrefixKey) -> Option<&Node<L>> {
-        self.nodes.get(key)
+        self.key_to_slot
+            .get(key)
+            .map(|&slot| &self.slot_ref(slot).node)
     }
 
     /// Returns a mutable reference to an indexed node's metadata/location.
@@ -455,15 +1122,16 @@ impl<L> Index<L> {
     /// Callers must not mutate `Node::ready` directly; always use [`Self::set_ready`] so
     /// parent `ready_children` counts and the eviction indexes remain synchronized.
     pub fn node_mut(&mut self, key: &PrefixKey) -> Option<&mut Node<L>> {
-        self.nodes.get_mut(key)
+        let slot = self.key_to_slot.get(key).copied()?;
+        Some(&mut self.slot_mut(slot).node)
     }
 
     pub fn prefill_saved_ns(&self, key: &PrefixKey) -> u64 {
-        self.nodes.get(key).map_or(0, |node| node.prefill_saved_ns)
+        self.node(key).map_or(0, |node| node.prefill_saved_ns)
     }
 
     pub fn set_prefill_saved_ns(&mut self, key: &PrefixKey, prefill_saved_ns: u64) {
-        if let Some(node) = self.nodes.get_mut(key) {
+        if let Some(node) = self.node_mut(key) {
             node.prefill_saved_ns = prefill_saved_ns;
         }
     }
@@ -495,17 +1163,25 @@ impl<L> Index<L> {
     /// Each local record offers its nearer ancestors before its parent.
     pub(crate) fn ancestor_keys(&self, key: &PrefixKey) -> Vec<PrefixKey> {
         let mut keys = Vec::new();
-        let mut node = self.node(key);
+        let Some(&start_slot) = self.key_to_slot.get(key) else {
+            return keys;
+        };
+        let mut cur_slot = start_slot;
         let limit = crate::shared::MAX_CHAIN_NODES as usize;
-        while let Some(current) = node {
+        while cur_slot != NONE_SLOT {
+            let s = self.slot_ref(cur_slot);
+            let current = &s.node;
             let candidates = current.published_ancestors.iter().chain(&current.parent);
             keys.extend(candidates.take(limit - keys.len()).copied());
             if keys.len() == limit {
                 break;
             }
-            node = current.parent.and_then(|parent| self.node(&parent));
+            cur_slot = s.parent_slot;
         }
-        debug_assert!(keys.windows(2).all(|pair| pair[0].consumed_tokens > pair[1].consumed_tokens));
+        debug_assert!(
+            keys.windows(2)
+                .all(|pair| pair[0].consumed_tokens > pair[1].consumed_tokens)
+        );
         keys
     }
 
@@ -521,16 +1197,21 @@ impl<L> Index<L> {
         })
     }
 
-    /// A row on the unbranched suffix can take over as this path's restore point.
-    pub fn has_row_below(&self, key: &PrefixKey, has_row: impl Fn(&Node<L>) -> bool) -> bool {
-        let mut node = &self[key];
-        while let [child] = node.children.as_slice() {
-            node = &self[child];
-            if has_row(node) {
+    #[inline]
+    fn has_row_below_slot(&self, mut slot: u32, has_row: &impl Fn(&Node<L>) -> bool) -> bool {
+        while let ChildSlots::One(child_slot) = self.slot_ref(slot).child_slots {
+            slot = child_slot;
+            if has_row(&self.slot_ref(slot).node) {
                 return true;
             }
         }
         false
+    }
+
+    /// A row on the unbranched suffix can take over as this path's restore point.
+    pub fn has_row_below(&self, key: &PrefixKey, has_row: impl Fn(&Node<L>) -> bool) -> bool {
+        let slot = self.key_to_slot[key];
+        self.has_row_below_slot(slot, &has_row)
     }
 
     /// Drain queued row candidates in least-recently-used order, omitting removed records.
@@ -547,11 +1228,14 @@ impl<L> Index<L> {
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = &Node<L>> {
-        self.nodes.values()
+        self.slots
+            .iter()
+            .filter_map(|s| s.as_ref().map(|slot| &slot.node))
     }
 
     pub fn ordered(&self) -> impl Iterator<Item = &Node<L>> {
-        self.order.iter().map(|(_, key)| &self.nodes[key])
+        QueueSlotIter::new(&self.slots, &self.order, true)
+            .map(|slot| &self.slots[slot as usize].as_ref().unwrap().node)
     }
 
     fn tick(&mut self) -> u64 {
@@ -570,47 +1254,65 @@ impl<L> Index<L> {
         ready: bool,
         location: L,
     ) -> Result<()> {
-        if key.consumed_tokens == 0 || self.nodes.contains_key(&key) {
+        if key.consumed_tokens == 0 || self.key_to_slot.contains_key(&key) {
             return Err(invalid("host record key is empty or already indexed"));
         }
-        let (parent_tokens, chain_depth) = match parent {
-            Some(parent) => {
-                let node = self
-                    .nodes
-                    .get_mut(&parent)
+        let (parent_slot, parent_tokens, chain_depth) = match parent {
+            Some(parent_key) => {
+                let ps = self
+                    .key_to_slot
+                    .get(&parent_key)
+                    .copied()
                     .ok_or_else(|| invalid("host record parent is not indexed"))?;
-                node.children.push(key);
-                (parent.consumed_tokens, node.chain_depth + 1)
+                (
+                    ps,
+                    parent_key.consumed_tokens,
+                    self.slot_ref(ps).node.chain_depth + 1,
+                )
             }
-            None => (0, 1),
+            None => (NONE_SLOT, 0, 1),
         };
         if key.consumed_tokens <= parent_tokens
             || key.consumed_tokens / self.page_tokens - parent_tokens / self.page_tokens
                 != tail_pages as u64
         {
-            if let Some(parent) = parent {
-                self.nodes.get_mut(&parent).unwrap().children.pop();
-            }
             return Err(invalid(
                 "host record must extend its parent by exactly its tail pages",
             ));
         }
+
+        let slot = if let Some(reused) = self.free_slots.pop() {
+            reused
+        } else {
+            let idx = u32::try_from(self.slots.len())
+                .map_err(|_| invalid("host index slot capacity exhausted"))?;
+            self.slots.push(None);
+            idx
+        };
+
         let accessed = self.tick();
-        if ready && let Some(parent) = parent {
-            self.nodes.get_mut(&parent).unwrap().ready_children += 1;
-        }
-        self.order.insert((accessed, key));
         let last_used = if self.max_age.is_zero() {
             SystemTime::UNIX_EPOCH
         } else {
             SystemTime::now()
         };
-        let bucket_keys = self.buckets.entry(bucket).or_default();
-        let insert_at = bucket_keys.partition_point(|k| k.consumed_tokens >= key.consumed_tokens);
-        bucket_keys.insert(insert_at, key);
-        self.nodes.insert(
-            key,
-            Node {
+
+        if parent_slot != NONE_SLOT {
+            let p = self.slot_mut(parent_slot);
+            p.node.children.push(key);
+            p.child_slots.push(slot);
+            if ready {
+                p.node.ready_children += 1;
+            }
+        }
+
+        let bucket_entries = self.buckets.entry(bucket).or_default();
+        let insert_at =
+            bucket_entries.partition_point(|e| e.key.consumed_tokens >= key.consumed_tokens);
+        bucket_entries.insert(insert_at, BucketEntry { key, slot });
+
+        self.slots[slot as usize] = Some(Slot {
+            node: Node {
                 key,
                 parent,
                 published_ancestors: Vec::new(),
@@ -621,78 +1323,146 @@ impl<L> Index<L> {
                 ready,
                 prefill_saved_ns: 0,
                 location,
-                children: Vec::new(),
+                children: ChildKeys::Empty,
                 ready_children: 0,
                 pins: 0,
                 accessed,
                 last_used,
             },
-        );
-        if let Some(parent_key) = parent {
-            self.sync_eviction_membership_for_children(parent_key);
+            parent_slot,
+            child_slots: ChildSlots::Empty,
+            order_prev: NONE_SLOT,
+            order_next: NONE_SLOT,
+            evict_prev: NONE_SLOT,
+            evict_next: NONE_SLOT,
+            order_loc: ListLoc::None,
+            evict_mem: EvictMembership::None,
+        });
+        self.key_to_slot.insert(key, slot);
+
+        self.order_insert_slot(slot);
+        if parent_slot != NONE_SLOT {
+            self.sync_eviction_slot(parent_slot);
         }
-        let inserted = EvictionSnapshot::from_node(&self.nodes[&key]);
-        self.insert_into_eviction_index(inserted);
-        self.touch_ancestors(&key);
+        self.sync_eviction_slot(slot);
+        self.touch_ancestors_slot(slot);
         if ready {
-            self.notify(NodeEvent::Ready, &self.nodes[&key]);
+            self.notify(NodeEvent::Ready, &self.slot_ref(slot).node);
         }
         Ok(())
     }
 
-    pub fn access_at(&mut self, key: &PrefixKey, tick: u64) {
+    #[inline]
+    fn access_at_slot(&mut self, slot: u32, tick: u64) {
         self.clock = self.clock.max(tick);
-        let Some(node) = self.nodes.get_mut(key) else {
-            return;
+        let (old, key, order_loc, evict_mem) = {
+            let s = self.slot_ref(slot);
+            (s.node.accessed, s.node.key, s.order_loc, s.evict_mem)
         };
-        let old = node.accessed;
         if old == tick {
             return;
         }
-        self.order.remove(&(old, *key));
-        node.accessed = tick;
-        self.order.insert((tick, *key));
-        if node.ready && node.pins == 0 {
-            match node.children.len() {
-                0 => {
-                    self.ready_unpinned_leaves.remove(&(old, *key));
-                    self.ready_unpinned_leaves.insert((tick, *key));
+        // Update `order` queue (O(1) no-op when already at tail and strictly advancing).
+        let order_already_tail =
+            order_loc == ListLoc::TailList && self.order.tail == slot && tick > old;
+        if !order_already_tail {
+            self.order_remove_slot(slot, old, key);
+        }
+
+        // Update eviction queue if this slot currently participates.
+        let evict_already_tail = match evict_mem {
+            EvictMembership::LeafTailList => self.ready_unpinned_leaves.tail == slot && tick > old,
+            EvictMembership::SingleTailList => {
+                self.ready_unpinned_single_child.tail == slot && tick > old
+            }
+            _ => false,
+        };
+        if evict_mem != EvictMembership::None && !evict_already_tail {
+            self.evict_remove_slot(slot, old, key);
+        }
+
+        self.slot_mut(slot).node.accessed = tick;
+
+        if !order_already_tail {
+            self.order_insert_slot(slot);
+        }
+        if evict_mem != EvictMembership::None && !evict_already_tail {
+            match evict_mem {
+                EvictMembership::LeafTailList | EvictMembership::LeafOooTree => {
+                    Self::evict_insert_into(
+                        &mut self.slots,
+                        &mut self.ready_unpinned_leaves,
+                        slot,
+                        tick,
+                        key,
+                        EvictMembership::LeafTailList,
+                        EvictMembership::LeafOooTree,
+                    );
                 }
-                1 => {
-                    self.ready_unpinned_single_child.remove(&(old, *key));
-                    self.ready_unpinned_single_child.insert((tick, *key));
+                EvictMembership::SingleTailList | EvictMembership::SingleOooTree => {
+                    Self::evict_insert_into(
+                        &mut self.slots,
+                        &mut self.ready_unpinned_single_child,
+                        slot,
+                        tick,
+                        key,
+                        EvictMembership::SingleTailList,
+                        EvictMembership::SingleOooTree,
+                    );
                 }
-                _ => {}
+                EvictMembership::None => unreachable!(),
             }
         }
     }
 
+    pub fn access_at(&mut self, key: &PrefixKey, tick: u64) {
+        self.clock = self.clock.max(tick);
+        let Some(&slot) = self.key_to_slot.get(key) else {
+            return;
+        };
+        self.access_at_slot(slot, tick);
+    }
+
     /// Remove exactly one unpinned leaf, preserving its ancestry anchors.
     pub fn remove_node(&mut self, key: &PrefixKey) -> Result<Node<L>> {
-        let node = self
-            .nodes
+        let slot = self
+            .key_to_slot
             .get(key)
+            .copied()
             .ok_or_else(|| invalid("cannot remove an unindexed host record"))?;
-        if node.children() != 0 || node.pinned() {
-            return Err(invalid(
-                "cannot remove a pinned host record or one with children",
-            ));
-        }
-        let node = self.nodes.remove(key).unwrap();
-        self.order.remove(&(node.accessed, *key));
-        debug_assert_eq!(node.children(), 0);
-        self.remove_from_eviction_index(EvictionSnapshot::from_node(&node));
-        if let Some(keys) = self.buckets.get_mut(&node.bucket) {
-            keys.retain(|k| k != key);
-            if keys.is_empty() {
-                self.buckets.remove(&node.bucket);
+        {
+            let node = &self.slot_ref(slot).node;
+            if node.children() != 0 || node.pinned() {
+                return Err(invalid(
+                    "cannot remove a pinned host record or one with children",
+                ));
             }
         }
-        if let Some(parent_key) = node.parent {
-            let parent = self.nodes.get_mut(&parent_key).unwrap();
-            parent.children.retain(|child| child != key);
-            parent.ready_children -= u32::from(node.ready);
-            self.sync_eviction_membership_for_children(parent_key);
+        let (accessed, bucket, parent_slot, was_ready) = {
+            let s = self.slot_ref(slot);
+            (s.node.accessed, s.node.bucket, s.parent_slot, s.node.ready)
+        };
+        self.order_remove_slot(slot, accessed, *key);
+        self.evict_remove_slot(slot, accessed, *key);
+        self.key_to_slot.remove(key);
+        let removed_slot = self.slots[slot as usize].take().unwrap();
+        self.free_slots.push(slot);
+        let node = removed_slot.node;
+        debug_assert_eq!(node.children(), 0);
+        if let Some(entries) = self.buckets.get_mut(&bucket) {
+            entries.retain(|e| e.slot != slot);
+            if entries.is_empty() {
+                self.buckets.remove(&bucket);
+            }
+        }
+        if parent_slot != NONE_SLOT {
+            {
+                let parent = self.slot_mut(parent_slot);
+                parent.node.children.remove_key(key);
+                parent.child_slots.remove_slot(slot);
+                parent.node.ready_children -= u32::from(was_ready);
+            }
+            self.sync_eviction_slot(parent_slot);
         }
         self.notify(NodeEvent::Gone, &node);
         Ok(node)
@@ -704,56 +1474,123 @@ impl<L> Index<L> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut removed = HashSet::with_capacity(keys.len());
-        let mut unique = Vec::with_capacity(keys.len());
-        for &key in keys {
-            if removed.insert(key) {
-                unique.push(key);
+        let mut removed_slots: FastSet<u32> =
+            FastSet::with_capacity_and_hasher(keys.len(), FastBuildHasher::default());
+        let mut unique_slots = Vec::with_capacity(keys.len());
+        for key in keys {
+            let slot = self
+                .key_to_slot
+                .get(key)
+                .copied()
+                .ok_or_else(|| invalid("cannot remove an unindexed host record"))?;
+            if removed_slots.insert(slot) {
+                unique_slots.push(slot);
             }
         }
-        for &key in &unique {
-            let node = self
-                .nodes
-                .get(&key)
-                .ok_or_else(|| invalid("cannot remove an unindexed host record"))?;
-            if node.pinned() || !node.children.iter().all(|child| removed.contains(child)) {
+        for &slot in &unique_slots {
+            let s = self.slot_ref(slot);
+            if s.node.pinned()
+                || !s
+                    .child_slots
+                    .as_slice()
+                    .iter()
+                    .all(|child| removed_slots.contains(child))
+            {
                 return Err(invalid(
                     "cannot remove a pinned host record or one with surviving children",
                 ));
             }
         }
-        let mut affected_parents: HashMap<PrefixKey, u32> = HashMap::new();
-        let mut affected_buckets: HashSet<[u8; 16]> = HashSet::new();
-        let mut out = Vec::with_capacity(unique.len());
-        for key in unique {
-            let node = self.nodes.remove(&key).unwrap();
-            self.order.remove(&(node.accessed, key));
-            self.remove_from_eviction_index(EvictionSnapshot::from_node(&node));
-            affected_buckets.insert(node.bucket);
-            if let Some(parent) = node.parent
-                && !removed.contains(&parent)
-            {
-                *affected_parents.entry(parent).or_insert(0) += u32::from(node.ready);
+        let mut affected_parents: FastMap<u32, u32> = FastMap::default();
+        let mut affected_buckets: FastSet<[u8; 16]> = FastSet::default();
+        let mut out = Vec::with_capacity(unique_slots.len());
+        for slot in unique_slots {
+            let (key, accessed, bucket, parent_slot, was_ready) = {
+                let s = self.slot_ref(slot);
+                (
+                    s.node.key,
+                    s.node.accessed,
+                    s.node.bucket,
+                    s.parent_slot,
+                    s.node.ready,
+                )
+            };
+            self.order_remove_slot(slot, accessed, key);
+            self.evict_remove_slot(slot, accessed, key);
+            self.key_to_slot.remove(&key);
+            let removed_slot = self.slots[slot as usize].take().unwrap();
+            self.free_slots.push(slot);
+            let node = removed_slot.node;
+            affected_buckets.insert(bucket);
+            if parent_slot != NONE_SLOT && !removed_slots.contains(&parent_slot) {
+                *affected_parents.entry(parent_slot).or_insert(0) += u32::from(was_ready);
             }
             self.notify(NodeEvent::Gone, &node);
             out.push(node);
         }
         for bucket in affected_buckets {
-            if let Some(bucket_keys) = self.buckets.get_mut(&bucket) {
-                bucket_keys.retain(|k| !removed.contains(k));
-                if bucket_keys.is_empty() {
+            if let Some(bucket_entries) = self.buckets.get_mut(&bucket) {
+                bucket_entries.retain(|e| !removed_slots.contains(&e.slot));
+                if bucket_entries.is_empty() {
                     self.buckets.remove(&bucket);
                 }
             }
         }
-        for (parent_key, ready_removed) in affected_parents {
-            if let Some(parent) = self.nodes.get_mut(&parent_key) {
-                parent.children.retain(|child| !removed.contains(child));
-                parent.ready_children -= ready_removed;
-                self.sync_eviction_membership_for_children(parent_key);
+        for (parent_slot, ready_removed) in affected_parents {
+            {
+                let parent = self.slot_mut(parent_slot);
+                let mut child_idx = 0usize;
+                let mut keep_flags = [false; 16];
+                let child_count = parent.child_slots.as_slice().len();
+                if child_count <= keep_flags.len() {
+                    for (i, &cs) in parent.child_slots.as_slice().iter().enumerate() {
+                        keep_flags[i] = !removed_slots.contains(&cs);
+                    }
+                    parent.child_slots.retain(|cs| !removed_slots.contains(&cs));
+                    parent.node.children.retain(|_| {
+                        let k = keep_flags[child_idx];
+                        child_idx += 1;
+                        k
+                    });
+                } else {
+                    let keep_vec: Vec<bool> = parent
+                        .child_slots
+                        .as_slice()
+                        .iter()
+                        .map(|cs| !removed_slots.contains(cs))
+                        .collect();
+                    parent.child_slots.retain(|cs| !removed_slots.contains(&cs));
+                    parent.node.children.retain(|_| {
+                        let k = keep_vec[child_idx];
+                        child_idx += 1;
+                        k
+                    });
+                }
+                parent.node.ready_children -= ready_removed;
             }
+            self.sync_eviction_slot(parent_slot);
         }
         Ok(out)
+    }
+
+    #[inline]
+    fn touch_ancestors_slot(&mut self, mut cur_slot: u32) {
+        if self.max_age.is_zero() {
+            return;
+        }
+        let now = SystemTime::now();
+        while cur_slot != NONE_SLOT {
+            let s = self.slot_mut(cur_slot);
+            s.node.last_used = now;
+            cur_slot = s.parent_slot;
+        }
+    }
+
+    #[inline]
+    fn touch_slot(&mut self, slot: u32) {
+        let tick = self.tick();
+        self.access_at_slot(slot, tick);
+        self.touch_ancestors_slot(slot);
     }
 
     /// Move only this key to the newest LRU position.
@@ -763,22 +1600,19 @@ impl<L> Index<L> {
     }
 
     pub fn touch(&mut self, key: &PrefixKey) {
-        self.access(key);
-        self.touch_ancestors(key);
+        let tick = self.tick();
+        if let Some(&slot) = self.key_to_slot.get(key) {
+            self.access_at_slot(slot, tick);
+            self.touch_ancestors_slot(slot);
+        }
     }
 
     pub fn touch_ancestors(&mut self, key: &PrefixKey) {
         if self.max_age.is_zero() {
             return;
         }
-        let now = SystemTime::now();
-        let mut cursor = Some(*key);
-        while let Some(current) = cursor {
-            let Some(node) = self.nodes.get_mut(&current) else {
-                break;
-            };
-            node.last_used = now;
-            cursor = node.parent;
+        if let Some(&slot) = self.key_to_slot.get(key) {
+            self.touch_ancestors_slot(slot);
         }
     }
 
@@ -805,33 +1639,41 @@ impl<L> Index<L> {
     }
 
     pub fn pin(&mut self, key: &PrefixKey) -> Result<()> {
-        let node = self
-            .nodes
-            .get_mut(key)
+        let slot = self
+            .key_to_slot
+            .get(key)
+            .copied()
             .ok_or_else(|| invalid("cannot pin an unindexed host record"))?;
-        let pre = EvictionSnapshot::from_node(node);
-        node.pins = node
-            .pins
+        let pre_pins = self.slot_ref(slot).node.pins;
+        let next_pins = pre_pins
             .checked_add(1)
             .ok_or_else(|| invalid("host record pin count exhausted"))?;
-        if pre.pins == 0 {
-            self.remove_from_eviction_index(pre);
+        self.slot_mut(slot).node.pins = next_pins;
+        if pre_pins == 0 {
+            let (accessed, key) = {
+                let n = &self.slot_ref(slot).node;
+                (n.accessed, n.key)
+            };
+            self.evict_remove_slot(slot, accessed, key);
         }
         Ok(())
     }
 
     pub fn unpin(&mut self, key: &PrefixKey) -> Result<()> {
-        let node = self
-            .nodes
-            .get_mut(key)
+        let slot = self
+            .key_to_slot
+            .get(key)
+            .copied()
             .ok_or_else(|| invalid("cannot unpin an unindexed host record"))?;
-        node.pins = node
+        let next_pins = self
+            .slot_ref(slot)
+            .node
             .pins
             .checked_sub(1)
             .ok_or_else(|| invalid("host record has no pin to release"))?;
-        if node.pins == 0 {
-            let post = EvictionSnapshot::from_node(node);
-            self.insert_into_eviction_index(post);
+        self.slot_mut(slot).node.pins = next_pins;
+        if next_pins == 0 {
+            self.sync_eviction_slot(slot);
         }
         Ok(())
     }
@@ -873,31 +1715,36 @@ impl<L> Index<L> {
             .filter(|boundary| boundary.consumed_tokens <= total)
             .chain(std::iter::once(&root))
             .take_while(|boundary| boundary.consumed_tokens + block > resident);
-        let mut matched: Option<(PrefixKey, Match)> = None;
+        let mut matched: Option<(u32, Match)> = None;
         'probe: for boundary in probes {
-            let Some(keys) = self.buckets.get(&boundary.digest) else {
+            let Some(entries) = self.buckets.get(&boundary.digest) else {
                 continue;
             };
             // Each bucket is kept sorted descending by `consumed_tokens`, so we scan
             // directly without allocating or sorting and stop once keys drop to <= resident.
-            for &key in keys {
-                if key.consumed_tokens > total {
+            for &entry in entries {
+                if entry.key.consumed_tokens > total {
                     continue;
                 }
-                if key.consumed_tokens <= resident {
+                if entry.key.consumed_tokens <= resident {
                     break;
                 }
-                if history.key_at(key.consumed_tokens) != Some(key) {
+                // Pure row pre-check avoids hashing `history.key_at` for compacted page-only
+                // records while preserving exact `usable` call parity.
+                if !self.slot_ref(entry.slot).node.row {
                     continue;
                 }
-                if let Some(found) = self.chain(&key, resident, &usable) {
-                    matched = Some((key, found));
+                if history.key_at(entry.key.consumed_tokens) != Some(entry.key) {
+                    continue;
+                }
+                if let Some(found) = self.chain_slot(entry.slot, resident, &usable) {
+                    matched = Some((entry.slot, found));
                     break 'probe;
                 }
             }
         }
-        if let Some((key, found)) = matched {
-            self.touch(&key);
+        if let Some((slot, found)) = matched {
+            self.touch_slot(slot);
             return Some(found);
         }
         None
@@ -912,53 +1759,67 @@ impl<L> Index<L> {
         key: &PrefixKey,
         usable: &impl Fn(&Node<L>) -> bool,
     ) -> bool {
-        let Some(endpoint) = self.nodes.get(key).filter(|node| node.row) else {
+        let Some(&start_slot) = self.key_to_slot.get(key) else {
             return false;
         };
-        let mut node = endpoint;
+        let mut cur = self.slot_ref(start_slot);
+        if !cur.node.row {
+            return false;
+        }
         let mut pages = 0;
         loop {
-            if !usable(node) {
+            if !usable(&cur.node) {
                 return false;
             }
-            pages += node.tail_pages;
-            match node.parent {
-                None => return pages as u64 == key.consumed_tokens / self.page_tokens,
-                Some(parent) => match self.nodes.get(&parent) {
-                    Some(parent) => node = parent,
-                    None => return false,
-                },
+            pages += cur.node.tail_pages;
+            if cur.parent_slot == NONE_SLOT {
+                return pages as u64 == key.consumed_tokens / self.page_tokens;
             }
+            cur = self.slot_ref(cur.parent_slot);
         }
     }
 
+    #[cfg(test)]
     fn chain(
         &self,
         key: &PrefixKey,
         resident: u64,
         usable: &impl Fn(&Node<L>, bool) -> bool,
     ) -> Option<Match> {
-        let endpoint = self.nodes.get(key)?;
+        let slot = self.key_to_slot.get(key).copied()?;
+        self.chain_slot(slot, resident, usable)
+    }
+
+    fn chain_slot(
+        &self,
+        endpoint_slot: u32,
+        resident: u64,
+        usable: &impl Fn(&Node<L>, bool) -> bool,
+    ) -> Option<Match> {
+        let endpoint_entry = self.slot_ref(endpoint_slot);
+        let endpoint = &endpoint_entry.node;
         if !endpoint.row || !usable(endpoint, true) {
             return None;
         }
-        let mut nodes = vec![*key];
-        let mut cursor = endpoint;
+        let key = endpoint.key;
+        let mut nodes = vec![key];
+        let mut cursor = endpoint_entry;
         let mut available = endpoint.tail_pages;
         let parent_tokens = loop {
-            match cursor.parent {
+            match cursor.node.parent {
                 None => break 0,
                 Some(parent) if parent.consumed_tokens <= resident => {
                     break parent.consumed_tokens;
                 }
                 Some(parent) => {
-                    let node = self.nodes.get(&parent)?;
-                    if !usable(node, false) {
+                    debug_assert_ne!(cursor.parent_slot, NONE_SLOT);
+                    let parent_entry = self.slot_ref(cursor.parent_slot);
+                    if !usable(&parent_entry.node, false) {
                         return None;
                     }
-                    available += node.tail_pages;
+                    available += parent_entry.node.tail_pages;
                     nodes.push(parent);
-                    cursor = node;
+                    cursor = parent_entry;
                 }
             }
         };
@@ -970,7 +1831,7 @@ impl<L> Index<L> {
         }
         let pages = (key.consumed_tokens / pt - resident / pt) as usize;
         Some(Match {
-            key: *key,
+            key,
             consumed_tokens: key.consumed_tokens,
             resident_tokens: resident,
             nodes,
@@ -989,49 +1850,61 @@ impl<L> Index<L> {
         key: &PrefixKey,
         keep: impl Fn(&Node<L>) -> bool,
     ) -> Result<Vec<Node<L>>> {
-        let node = self
-            .nodes
+        let start_slot = self
+            .key_to_slot
             .get(key)
+            .copied()
             .ok_or_else(|| invalid("cannot remove an unindexed host record"))?;
-        if node.children() != 0 || node.pins != 0 {
-            return Err(invalid(
-                "cannot remove a pinned host record or one with children",
-            ));
+        {
+            let node = &self.slot_ref(start_slot).node;
+            if node.children() != 0 || node.pins != 0 {
+                return Err(invalid(
+                    "cannot remove a pinned host record or one with children",
+                ));
+            }
         }
         let mut removed = Vec::new();
-        // Track each node's pre-removal child count (`0` for the starting leaf; `1` for any
-        // cascaded parent whose sole remaining child was just removed) so we target the exact
-        // eviction BTreeSet that currently holds it.
-        let mut next = Some((*key, 0usize));
-        while let Some((key, prior_children)) = next {
-            let node = self.nodes.remove(&key).unwrap();
+        let mut next_slot = Some(start_slot);
+        while let Some(slot) = next_slot {
+            let (cur_key, accessed, bucket, parent_slot, was_ready) = {
+                let s = self.slot_ref(slot);
+                (
+                    s.node.key,
+                    s.node.accessed,
+                    s.node.bucket,
+                    s.parent_slot,
+                    s.node.ready,
+                )
+            };
+            self.order_remove_slot(slot, accessed, cur_key);
+            self.evict_remove_slot(slot, accessed, cur_key);
+            self.key_to_slot.remove(&cur_key);
+            let removed_slot = self.slots[slot as usize].take().unwrap();
+            self.free_slots.push(slot);
+            let node = removed_slot.node;
             debug_assert_eq!(node.children(), 0);
-            self.order.remove(&(node.accessed, key));
-            self.remove_from_eviction_index(EvictionSnapshot::from_node_with_children(
-                &node,
-                prior_children,
-            ));
-            if let Some(keys) = self.buckets.get_mut(&node.bucket) {
-                keys.retain(|k| *k != key);
-                if keys.is_empty() {
-                    self.buckets.remove(&node.bucket);
+            if let Some(entries) = self.buckets.get_mut(&bucket) {
+                entries.retain(|e| e.slot != slot);
+                if entries.is_empty() {
+                    self.buckets.remove(&bucket);
                 }
             }
-            next = None;
-            if let Some(parent) = node.parent {
-                let parent_node = self.nodes.get_mut(&parent).unwrap();
-                let parent_children_before = parent_node.children();
-                parent_node.children.retain(|child| *child != key);
-                parent_node.ready_children -= u32::from(node.ready);
-                if parent_node.children() == 0
-                    && !parent_node.row
-                    && parent_node.pins == 0
-                    && !keep(parent_node)
-                {
-                    debug_assert_eq!(parent_children_before, 1);
-                    next = Some((parent, 1));
+            next_slot = None;
+            if parent_slot != NONE_SLOT {
+                let cascade = {
+                    let parent = self.slot_mut(parent_slot);
+                    parent.node.children.remove_key(&cur_key);
+                    parent.child_slots.remove_slot(slot);
+                    parent.node.ready_children -= u32::from(was_ready);
+                    parent.node.children() == 0
+                        && !parent.node.row
+                        && parent.node.pins == 0
+                        && !keep(&parent.node)
+                };
+                if cascade {
+                    next_slot = Some(parent_slot);
                 } else {
-                    self.sync_eviction_membership_for_children(parent);
+                    self.sync_eviction_slot(parent_slot);
                 }
             }
             self.notify(NodeEvent::Gone, &node);
@@ -1040,59 +1913,130 @@ impl<L> Index<L> {
         Ok(removed)
     }
 
-    /// The oldest eligible leaf or, when `need_row`, compactable ancestor.
-    pub fn candidate(
-        &self,
-        need_row: bool,
-        evictable: impl Fn(&Node<L>) -> bool,
-    ) -> Option<PrefixKey> {
+    #[inline]
+    fn candidate_slot(&self, need_row: bool, evictable: impl Fn(&Node<L>) -> bool) -> Option<u32> {
         #[cfg(debug_assertions)]
         self.assert_eviction_invariants();
 
         if !need_row {
-            return self
-                .ready_unpinned_leaves
-                .iter()
-                .map(|(_, key)| &self.nodes[key])
-                .find(|node| {
-                    node.ready && node.pins == 0 && node.children() == 0 && evictable(node)
-                })
-                .map(|node| node.key);
+            if self.ready_unpinned_leaves.ooo.is_empty() {
+                let mut cur = self.ready_unpinned_leaves.head;
+                while cur != NONE_SLOT {
+                    let s = self.slot_ref(cur);
+                    let node = &s.node;
+                    if node.ready && node.pins == 0 && node.children() == 0 && evictable(node) {
+                        return Some(cur);
+                    }
+                    cur = s.evict_next;
+                }
+                return None;
+            }
+            for slot in QueueSlotIter::new(&self.slots, &self.ready_unpinned_leaves, false) {
+                let node = &self.slot_ref(slot).node;
+                if node.ready && node.pins == 0 && node.children() == 0 && evictable(node) {
+                    return Some(slot);
+                }
+            }
+            return None;
+        }
+
+        // Fast path when both queues are purely monotonic (no out-of-order B-tree entries):
+        // merge the two intrusive heads directly without constructing `BTreeSet` iterators.
+        if self.ready_unpinned_leaves.ooo.is_empty()
+            && self.ready_unpinned_single_child.ooo.is_empty()
+        {
+            let mut leaf_cur = self.ready_unpinned_leaves.head;
+            let mut single_cur = self.ready_unpinned_single_child.head;
+            loop {
+                let pick_leaf = match (leaf_cur != NONE_SLOT, single_cur != NONE_SLOT) {
+                    (true, true) => {
+                        let ln = &self.slot_ref(leaf_cur).node;
+                        let sn = &self.slot_ref(single_cur).node;
+                        if ln.accessed != sn.accessed {
+                            ln.accessed < sn.accessed
+                        } else {
+                            ln.key <= sn.key
+                        }
+                    }
+                    (true, false) => true,
+                    (false, true) => false,
+                    (false, false) => return None,
+                };
+                if pick_leaf {
+                    let s = self.slot_ref(leaf_cur);
+                    let slot = leaf_cur;
+                    leaf_cur = s.evict_next;
+                    let node = &s.node;
+                    if node.ready && node.pins == 0 && node.children() == 0 && evictable(node) {
+                        return Some(slot);
+                    }
+                } else {
+                    let s = self.slot_ref(single_cur);
+                    let slot = single_cur;
+                    single_cur = s.evict_next;
+                    let node = &s.node;
+                    if node.ready
+                        && node.pins == 0
+                        && node.children() == 1
+                        && node.row
+                        && evictable(node)
+                        && self.has_row_below_slot(slot, &|n| n.ready && n.row)
+                    {
+                        return Some(slot);
+                    }
+                }
+            }
         }
 
         // Merge `ready_unpinned_leaves` (`children == 0`) and `ready_unpinned_single_child`
         // (`children == 1`, the only non-leaf nodes `has_row_below` can compact) in exact
         // `(accessed, PrefixKey)` LRU order, skipping all branching ancestors, pinned nodes,
         // and unready writes.
-        let mut leaves = self.ready_unpinned_leaves.iter().peekable();
-        let mut singles = self.ready_unpinned_single_child.iter().peekable();
+        let mut leaves = QueueSlotIter::new(&self.slots, &self.ready_unpinned_leaves, false);
+        let mut singles = QueueSlotIter::new(&self.slots, &self.ready_unpinned_single_child, false);
         loop {
-            let pick_leaf = match (leaves.peek(), singles.peek()) {
-                (Some(&leaf), Some(&single)) => leaf <= single,
+            let pick_leaf = match (leaves.peek_key(), singles.peek_key()) {
+                (Some((lt, lk)), Some((st, sk))) => {
+                    if lt != st {
+                        lt < st
+                    } else {
+                        lk <= sk
+                    }
+                }
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
                 (None, None) => return None,
             };
             if pick_leaf {
-                let (_, key) = leaves.next().unwrap();
-                let node = &self.nodes[key];
+                let slot = leaves.next().unwrap();
+                let node = &self.slot_ref(slot).node;
                 if node.ready && node.pins == 0 && node.children() == 0 && evictable(node) {
-                    return Some(node.key);
+                    return Some(slot);
                 }
             } else {
-                let (_, key) = singles.next().unwrap();
-                let node = &self.nodes[key];
+                let slot = singles.next().unwrap();
+                let node = &self.slot_ref(slot).node;
                 if node.ready
                     && node.pins == 0
                     && node.children() == 1
                     && node.row
                     && evictable(node)
-                    && self.has_row_below(&node.key, |n| n.ready && n.row)
+                    && self.has_row_below_slot(slot, &|n| n.ready && n.row)
                 {
-                    return Some(node.key);
+                    return Some(slot);
                 }
             }
         }
+    }
+
+    /// The oldest eligible leaf or, when `need_row`, compactable ancestor.
+    pub fn candidate(
+        &self,
+        need_row: bool,
+        evictable: impl Fn(&Node<L>) -> bool,
+    ) -> Option<PrefixKey> {
+        self.candidate_slot(need_row, evictable)
+            .map(|slot| self.slot_ref(slot).node.key)
     }
 
     /// Retire the oldest eligible leaf or, when `need_row`, compactable ancestor.
@@ -1103,19 +2047,25 @@ impl<L> Index<L> {
         evictable: impl Fn(&Node<L>) -> bool,
         keep: impl Fn(&Node<L>) -> bool,
     ) -> Option<Eviction<L>> {
-        let candidate = self.candidate(need_row, evictable)?;
-        if self.nodes[&candidate].children() == 0 {
-            return self.remove(&candidate, keep).ok().map(Eviction::Leaves);
+        let slot = self.candidate_slot(need_row, evictable)?;
+        let (key, is_leaf) = {
+            let n = &self.slot_ref(slot).node;
+            (n.key, n.children() == 0)
+        };
+        if is_leaf {
+            return self.remove(&key, keep).ok().map(Eviction::Leaves);
         }
-        self.drop_row(&candidate);
-        Some(Eviction::Compacted(candidate))
+        self.slot_mut(slot).node.row = false;
+        self.notify(NodeEvent::RowDropped, &self.slot_ref(slot).node);
+        Some(Eviction::Compacted(key))
     }
 }
 
 impl<L> std::ops::Index<&PrefixKey> for Index<L> {
     type Output = Node<L>;
     fn index(&self, key: &PrefixKey) -> &Self::Output {
-        &self.nodes[key]
+        let slot = self.key_to_slot[key];
+        &self.slot_ref(slot).node
     }
 }
 /// Returns a mutable reference to an indexed node's metadata/location.
@@ -1124,7 +2074,8 @@ impl<L> std::ops::Index<&PrefixKey> for Index<L> {
 /// parent `ready_children` counts and the eviction indexes remain synchronized.
 impl<L> std::ops::IndexMut<&PrefixKey> for Index<L> {
     fn index_mut(&mut self, key: &PrefixKey) -> &mut Self::Output {
-        self.nodes.get_mut(key).unwrap()
+        let slot = self.key_to_slot[key];
+        &mut self.slot_mut(slot).node
     }
 }
 
@@ -1195,7 +2146,10 @@ mod tests {
         index.set_published_ancestors(&root, None, &[hint]);
         index.set_published_ancestors(&middle, Some(root), &[middle_hint, root, hint]);
         index.set_published_ancestors(&leaf, Some(middle), &[near, far, middle, root]);
-        assert_eq!(index.ancestor_keys(&leaf), [near, far, middle, middle_hint, root, hint]);
+        assert_eq!(
+            index.ancestor_keys(&leaf),
+            [near, far, middle, middle_hint, root, hint]
+        );
     }
 
     #[test]
@@ -1203,16 +2157,20 @@ mod tests {
         let mut index = Index::new(64);
         let full = history(4100);
         insert(&mut index, &full, 3, None);
-        index.set_published_ancestors(&full.key_at(3).unwrap(), None, &[
-            full.key_at(2).unwrap(),
-            full.key_at(1).unwrap(),
-        ]);
+        index.set_published_ancestors(
+            &full.key_at(3).unwrap(),
+            None,
+            &[full.key_at(2).unwrap(), full.key_at(1).unwrap()],
+        );
         for end in 4..=4100 {
             insert(&mut index, &full, end, Some(end - 1));
         }
         for end in [4098, 4100] {
             let keys = index.ancestor_keys(&full.key_at(end).unwrap());
-            let expected: Vec<_> = (end - 4096..end).rev().map(|n| full.key_at(n).unwrap()).collect();
+            let expected: Vec<_> = (end - 4096..end)
+                .rev()
+                .map(|n| full.key_at(n).unwrap())
+                .collect();
             assert_eq!(keys, expected);
         }
     }
@@ -1289,9 +2247,9 @@ mod tests {
         assert!(!index.complete(&leaf));
         assert!(index.complete_with(&leaf, &|_| true));
         index.set_ready(&root, true).unwrap();
-        index.nodes.get_mut(&leaf).unwrap().row = false;
+        index.node_mut(&leaf).unwrap().row = false;
         assert!(!index.complete(&leaf));
-        index.nodes.get_mut(&leaf).unwrap().row = true;
+        index.node_mut(&leaf).unwrap().row = true;
         index.remove(&leaf, |_| false).unwrap();
         assert!(!index.complete(&leaf));
     }
@@ -1571,10 +2529,7 @@ mod tests {
         assert_eq!(leaves.len(), 2);
         assert_eq!(
             events(&sink),
-            [
-                (NodeEvent::Gone, 1300, true),
-                (NodeEvent::Gone, 700, false)
-            ]
+            [(NodeEvent::Gone, 1300, true), (NodeEvent::Gone, 700, false)]
         );
         assert!(index.ready_notices().is_empty());
         insert(&mut index, &full, 700, None);
@@ -1852,7 +2807,8 @@ mod tests {
         let removed = flat.remove_nodes(&keys[..8]).unwrap();
         assert_eq!(removed.len(), 8);
         assert_eq!(flat.len(), 4);
-        assert_eq!(flat.buckets[&bucket].as_slice(), &keys[8..]);
+        let bucket_keys: Vec<PrefixKey> = flat.buckets[&bucket].iter().map(|e| e.key).collect();
+        assert_eq!(bucket_keys.as_slice(), &keys[8..]);
         for &key in &keys[..8] {
             assert!(!flat.contains(&key));
         }
@@ -2062,7 +3018,7 @@ mod tests {
         let shared_bucket = h.bucket_at(136).unwrap();
         let bucket_tokens: Vec<u64> = bucket_tree.buckets[&shared_bucket]
             .iter()
-            .map(|k| k.consumed_tokens)
+            .map(|e| e.key.consumed_tokens)
             .collect();
         assert_eq!(bucket_tokens, vec![184, 168, 152, 144, 136]);
         let hit = bucket_tree
@@ -2287,5 +3243,1090 @@ mod tests {
             "isolated 100k BTreeSet<(u64, PrefixKey)> RSS delta {delta} B outside [{payload_bytes} B, 16 MiB]"
         );
         std::hint::black_box(&set);
+    }
+
+    #[test]
+    fn slot_arena_monotonic_100k_uses_zero_ooo_btree_entries() {
+        const COUNT: usize = 100_000;
+        let mut tree: Index<u64> = Index::new(64);
+        for i in 0..COUNT as u64 {
+            let mut digest = [0u8; 16];
+            digest[..8].copy_from_slice(&i.to_le_bytes());
+            digest[8..].copy_from_slice(&i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+            let key = PrefixKey {
+                consumed_tokens: 64 * (i + 1),
+                digest,
+            };
+            tree.insert(key, None, digest, (i + 1) as usize, true, true, i)
+                .unwrap();
+        }
+        assert_eq!(tree.len(), COUNT);
+        assert!(tree.order.ooo.is_empty());
+        assert!(tree.ready_unpinned_leaves.ooo.is_empty());
+        assert!(tree.ready_unpinned_single_child.ooo.is_empty());
+        assert_eq!(tree.order.tail_len, COUNT);
+        assert_eq!(tree.ready_unpinned_leaves.tail_len, COUNT);
+    }
+
+    /// Verbatim pre-change HashMap + 3× BTreeSet reference implementation for
+    /// differential parity verification and release A/B benchmarking.
+    #[derive(Clone)]
+    struct RefNode<L> {
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        chain_depth: usize,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        row: bool,
+        ready: bool,
+        location: L,
+        children: Vec<PrefixKey>,
+        ready_children: u32,
+        pins: u32,
+        accessed: u64,
+    }
+
+    struct ReferenceIndex<L> {
+        page_tokens: u64,
+        nodes: HashMap<PrefixKey, RefNode<L>>,
+        buckets: HashMap<[u8; 16], Vec<PrefixKey>>,
+        clock: u64,
+        order: BTreeSet<(u64, PrefixKey)>,
+        ready_unpinned_leaves: BTreeSet<(u64, PrefixKey)>,
+        ready_unpinned_single_child: BTreeSet<(u64, PrefixKey)>,
+        notices: Option<NodeNotices>,
+    }
+
+    impl<L: Copy> ReferenceIndex<L> {
+        fn new(page_tokens: u64) -> Self {
+            Self {
+                page_tokens,
+                nodes: HashMap::new(),
+                buckets: HashMap::new(),
+                clock: 0,
+                order: BTreeSet::new(),
+                ready_unpinned_leaves: BTreeSet::new(),
+                ready_unpinned_single_child: BTreeSet::new(),
+                notices: None,
+            }
+        }
+
+        fn observe(&mut self, sink: NodeNotices) {
+            self.notices = Some(sink);
+        }
+
+        fn notify(&self, event: NodeEvent, node: &RefNode<L>) {
+            if let Some(sink) = &self.notices {
+                sink.lock().unwrap().push(NodeNotice {
+                    event,
+                    key: node.key,
+                    parent: node.parent,
+                    bucket: node.bucket,
+                    tail_pages: node.tail_pages,
+                    row: node.row,
+                });
+            }
+        }
+
+        fn remove_evict(
+            &mut self,
+            ready: bool,
+            pins: u32,
+            children_len: usize,
+            accessed: u64,
+            key: PrefixKey,
+        ) {
+            if ready && pins == 0 {
+                match children_len {
+                    0 => {
+                        self.ready_unpinned_leaves.remove(&(accessed, key));
+                    }
+                    1 => {
+                        self.ready_unpinned_single_child.remove(&(accessed, key));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn insert_evict(
+            &mut self,
+            ready: bool,
+            pins: u32,
+            children_len: usize,
+            accessed: u64,
+            key: PrefixKey,
+        ) {
+            if ready && pins == 0 {
+                match children_len {
+                    0 => {
+                        self.ready_unpinned_leaves.insert((accessed, key));
+                    }
+                    1 => {
+                        self.ready_unpinned_single_child.insert((accessed, key));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn sync_children(&mut self, key: PrefixKey) {
+            let Some(node) = self.nodes.get(&key) else {
+                return;
+            };
+            if !node.ready || node.pins != 0 {
+                return;
+            }
+            let entry = (node.accessed, key);
+            match node.children.len() {
+                0 => {
+                    self.ready_unpinned_single_child.remove(&entry);
+                    self.ready_unpinned_leaves.insert(entry);
+                }
+                1 => {
+                    self.ready_unpinned_leaves.remove(&entry);
+                    self.ready_unpinned_single_child.insert(entry);
+                }
+                _ => {
+                    self.ready_unpinned_leaves.remove(&entry);
+                    self.ready_unpinned_single_child.remove(&entry);
+                }
+            }
+        }
+
+        fn insert(
+            &mut self,
+            key: PrefixKey,
+            parent: Option<PrefixKey>,
+            bucket: [u8; 16],
+            tail_pages: usize,
+            row: bool,
+            ready: bool,
+            location: L,
+        ) -> Result<()> {
+            if key.consumed_tokens == 0 || self.nodes.contains_key(&key) {
+                return Err(invalid("host record key is empty or already indexed"));
+            }
+            let (parent_tokens, chain_depth) = match parent {
+                Some(p) => {
+                    let node = self
+                        .nodes
+                        .get_mut(&p)
+                        .ok_or_else(|| invalid("host record parent is not indexed"))?;
+                    node.children.push(key);
+                    (p.consumed_tokens, node.chain_depth + 1)
+                }
+                None => (0, 1),
+            };
+            if key.consumed_tokens <= parent_tokens
+                || key.consumed_tokens / self.page_tokens - parent_tokens / self.page_tokens
+                    != tail_pages as u64
+            {
+                if let Some(p) = parent {
+                    self.nodes.get_mut(&p).unwrap().children.pop();
+                }
+                return Err(invalid("bad tail pages"));
+            }
+            self.clock += 1;
+            let accessed = self.clock;
+            if ready && let Some(p) = parent {
+                self.nodes.get_mut(&p).unwrap().ready_children += 1;
+            }
+            self.order.insert((accessed, key));
+            let bucket_keys = self.buckets.entry(bucket).or_default();
+            let insert_at =
+                bucket_keys.partition_point(|k| k.consumed_tokens >= key.consumed_tokens);
+            bucket_keys.insert(insert_at, key);
+            self.nodes.insert(
+                key,
+                RefNode {
+                    key,
+                    parent,
+                    chain_depth,
+                    bucket,
+                    tail_pages,
+                    row,
+                    ready,
+                    location,
+                    children: Vec::new(),
+                    ready_children: 0,
+                    pins: 0,
+                    accessed,
+                },
+            );
+            if let Some(p) = parent {
+                self.sync_children(p);
+            }
+            self.insert_evict(ready, 0, 0, accessed, key);
+            if ready {
+                self.notify(NodeEvent::Ready, &self.nodes[&key]);
+            }
+            Ok(())
+        }
+
+        fn access_at(&mut self, key: &PrefixKey, tick: u64) {
+            self.clock = self.clock.max(tick);
+            let Some(node) = self.nodes.get_mut(key) else {
+                return;
+            };
+            let old = node.accessed;
+            if old == tick {
+                return;
+            }
+            self.order.remove(&(old, *key));
+            node.accessed = tick;
+            self.order.insert((tick, *key));
+            if node.ready && node.pins == 0 {
+                match node.children.len() {
+                    0 => {
+                        self.ready_unpinned_leaves.remove(&(old, *key));
+                        self.ready_unpinned_leaves.insert((tick, *key));
+                    }
+                    1 => {
+                        self.ready_unpinned_single_child.remove(&(old, *key));
+                        self.ready_unpinned_single_child.insert((tick, *key));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn access(&mut self, key: &PrefixKey) {
+            self.clock += 1;
+            let tick = self.clock;
+            self.access_at(key, tick);
+        }
+
+        fn set_ready(&mut self, key: &PrefixKey, ready: bool) -> Result<()> {
+            let node = self.nodes.get_mut(key).ok_or_else(|| invalid("missing"))?;
+            if node.ready != ready {
+                let (pre_ready, pins, clen, accessed) =
+                    (node.ready, node.pins, node.children.len(), node.accessed);
+                let parent = node.parent;
+                node.ready = ready;
+                if let Some(p) = parent {
+                    let pn = self.nodes.get_mut(&p).unwrap();
+                    if ready {
+                        pn.ready_children += 1;
+                    } else {
+                        pn.ready_children -= 1;
+                    }
+                }
+                if ready {
+                    self.insert_evict(true, pins, clen, accessed, *key);
+                } else {
+                    self.remove_evict(pre_ready, pins, clen, accessed, *key);
+                }
+                self.notify(
+                    if ready {
+                        NodeEvent::Ready
+                    } else {
+                        NodeEvent::Gone
+                    },
+                    &self.nodes[key],
+                );
+            }
+            Ok(())
+        }
+
+        fn pin(&mut self, key: &PrefixKey) -> Result<()> {
+            let node = self.nodes.get_mut(key).ok_or_else(|| invalid("missing"))?;
+            let (ready, pre_pins, clen, accessed) =
+                (node.ready, node.pins, node.children.len(), node.accessed);
+            node.pins = node
+                .pins
+                .checked_add(1)
+                .ok_or_else(|| invalid("pin overflow"))?;
+            if pre_pins == 0 {
+                self.remove_evict(ready, 0, clen, accessed, *key);
+            }
+            Ok(())
+        }
+
+        fn unpin(&mut self, key: &PrefixKey) -> Result<()> {
+            let node = self.nodes.get_mut(key).ok_or_else(|| invalid("missing"))?;
+            node.pins = node
+                .pins
+                .checked_sub(1)
+                .ok_or_else(|| invalid("unpin underflow"))?;
+            if node.pins == 0 {
+                let (ready, clen, accessed) = (node.ready, node.children.len(), node.accessed);
+                self.insert_evict(ready, 0, clen, accessed, *key);
+            }
+            Ok(())
+        }
+
+        fn drop_row(&mut self, key: &PrefixKey) {
+            if let Some(node) = self.nodes.get_mut(key)
+                && node.row
+            {
+                node.row = false;
+                self.notify(NodeEvent::RowDropped, &self.nodes[key]);
+            }
+        }
+
+        fn reparent_to_root(&mut self, key: &PrefixKey, tail_pages: usize) {
+            let (old_parent, was_ready) = self
+                .nodes
+                .get(key)
+                .map(|n| (n.parent, n.ready))
+                .unwrap_or((None, false));
+            if let Some(pk) = old_parent
+                && let Some(p) = self.nodes.get_mut(&pk)
+            {
+                p.children.retain(|c| c != key);
+                if was_ready {
+                    p.ready_children = p.ready_children.saturating_sub(1);
+                }
+                self.sync_children(pk);
+            }
+            let mut stack = Vec::new();
+            if let Some(n) = self.nodes.get_mut(key) {
+                n.parent = None;
+                n.tail_pages = tail_pages;
+                n.chain_depth = 1;
+                for &c in &n.children {
+                    stack.push((c, 2usize));
+                }
+            }
+            while let Some((ck, d)) = stack.pop() {
+                if let Some(c) = self.nodes.get_mut(&ck) {
+                    c.chain_depth = d;
+                    for &gc in &c.children {
+                        stack.push((gc, d + 1));
+                    }
+                }
+            }
+        }
+
+        fn remove_node(&mut self, key: &PrefixKey) -> Result<PrefixKey> {
+            let node = self.nodes.get(key).ok_or_else(|| invalid("missing"))?;
+            if !node.children.is_empty() || node.pins > 0 {
+                return Err(invalid("cannot remove"));
+            }
+            let node = self.nodes.remove(key).unwrap();
+            self.order.remove(&(node.accessed, *key));
+            self.remove_evict(node.ready, node.pins, 0, node.accessed, *key);
+            if let Some(keys) = self.buckets.get_mut(&node.bucket) {
+                keys.retain(|k| k != key);
+                if keys.is_empty() {
+                    self.buckets.remove(&node.bucket);
+                }
+            }
+            if let Some(pk) = node.parent {
+                let p = self.nodes.get_mut(&pk).unwrap();
+                p.children.retain(|c| c != key);
+                p.ready_children -= u32::from(node.ready);
+                self.sync_children(pk);
+            }
+            self.notify(NodeEvent::Gone, &node);
+            Ok(node.key)
+        }
+
+        fn remove_nodes(&mut self, keys: &[PrefixKey]) -> Result<Vec<PrefixKey>> {
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut removed = HashSet::with_capacity(keys.len());
+            let mut unique = Vec::with_capacity(keys.len());
+            for &k in keys {
+                if removed.insert(k) {
+                    unique.push(k);
+                }
+            }
+            for &k in &unique {
+                let n = self.nodes.get(&k).ok_or_else(|| invalid("missing"))?;
+                if n.pins > 0 || !n.children.iter().all(|c| removed.contains(c)) {
+                    return Err(invalid("cannot remove"));
+                }
+            }
+            let mut affected_parents: HashMap<PrefixKey, u32> = HashMap::new();
+            let mut affected_buckets: HashSet<[u8; 16]> = HashSet::new();
+            let mut out = Vec::with_capacity(unique.len());
+            for k in unique {
+                let n = self.nodes.remove(&k).unwrap();
+                self.order.remove(&(n.accessed, k));
+                self.remove_evict(n.ready, n.pins, n.children.len(), n.accessed, k);
+                affected_buckets.insert(n.bucket);
+                if let Some(p) = n.parent
+                    && !removed.contains(&p)
+                {
+                    *affected_parents.entry(p).or_insert(0) += u32::from(n.ready);
+                }
+                self.notify(NodeEvent::Gone, &n);
+                out.push(n.key);
+            }
+            for b in affected_buckets {
+                if let Some(bk) = self.buckets.get_mut(&b) {
+                    bk.retain(|k| !removed.contains(k));
+                    if bk.is_empty() {
+                        self.buckets.remove(&b);
+                    }
+                }
+            }
+            for (pk, rr) in affected_parents {
+                if let Some(p) = self.nodes.get_mut(&pk) {
+                    p.children.retain(|c| !removed.contains(c));
+                    p.ready_children -= rr;
+                    self.sync_children(pk);
+                }
+            }
+            Ok(out)
+        }
+
+        fn has_row_below(&self, key: &PrefixKey, has_row: impl Fn(&RefNode<L>) -> bool) -> bool {
+            let mut node = &self.nodes[key];
+            while let [child] = node.children.as_slice() {
+                node = &self.nodes[child];
+                if has_row(node) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn candidate(
+            &self,
+            need_row: bool,
+            evictable: impl Fn(&RefNode<L>) -> bool,
+        ) -> Option<PrefixKey> {
+            if !need_row {
+                return self
+                    .ready_unpinned_leaves
+                    .iter()
+                    .map(|(_, k)| &self.nodes[k])
+                    .find(|n| n.ready && n.pins == 0 && n.children.is_empty() && evictable(n))
+                    .map(|n| n.key);
+            }
+            let mut leaves = self.ready_unpinned_leaves.iter().peekable();
+            let mut singles = self.ready_unpinned_single_child.iter().peekable();
+            loop {
+                let pick_leaf = match (leaves.peek(), singles.peek()) {
+                    (Some(&l), Some(&s)) => l <= s,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => return None,
+                };
+                if pick_leaf {
+                    let (_, k) = leaves.next().unwrap();
+                    let n = &self.nodes[k];
+                    if n.ready && n.pins == 0 && n.children.is_empty() && evictable(n) {
+                        return Some(n.key);
+                    }
+                } else {
+                    let (_, k) = singles.next().unwrap();
+                    let n = &self.nodes[k];
+                    if n.ready
+                        && n.pins == 0
+                        && n.children.len() == 1
+                        && n.row
+                        && evictable(n)
+                        && self.has_row_below(&n.key, |c| c.ready && c.row)
+                    {
+                        return Some(n.key);
+                    }
+                }
+            }
+        }
+
+        fn remove(
+            &mut self,
+            key: &PrefixKey,
+            keep: impl Fn(&RefNode<L>) -> bool,
+        ) -> Result<Vec<PrefixKey>> {
+            let node = self.nodes.get(key).ok_or_else(|| invalid("missing"))?;
+            if !node.children.is_empty() || node.pins != 0 {
+                return Err(invalid("cannot remove"));
+            }
+            let mut removed = Vec::new();
+            let mut next = Some((*key, 0usize));
+            while let Some((k, prior_children)) = next {
+                let n = self.nodes.remove(&k).unwrap();
+                self.order.remove(&(n.accessed, k));
+                self.remove_evict(n.ready, n.pins, prior_children, n.accessed, k);
+                if let Some(keys) = self.buckets.get_mut(&n.bucket) {
+                    keys.retain(|x| *x != k);
+                    if keys.is_empty() {
+                        self.buckets.remove(&n.bucket);
+                    }
+                }
+                next = None;
+                if let Some(p) = n.parent {
+                    let pn = self.nodes.get_mut(&p).unwrap();
+                    pn.children.retain(|c| *c != k);
+                    pn.ready_children -= u32::from(n.ready);
+                    if pn.children.is_empty() && !pn.row && pn.pins == 0 && !keep(pn) {
+                        next = Some((p, 1));
+                    } else {
+                        self.sync_children(p);
+                    }
+                }
+                self.notify(NodeEvent::Gone, &n);
+                removed.push(n.key);
+            }
+            Ok(removed)
+        }
+
+        fn evict(
+            &mut self,
+            need_row: bool,
+            evictable: impl Fn(&RefNode<L>) -> bool,
+            keep: impl Fn(&RefNode<L>) -> bool,
+        ) -> Option<(bool, Vec<PrefixKey>)> {
+            let c = self.candidate(need_row, evictable)?;
+            if self.nodes[&c].children.is_empty() {
+                return self.remove(&c, keep).ok().map(|v| (true, v));
+            }
+            self.drop_row(&c);
+            Some((false, vec![c]))
+        }
+
+        fn chain(
+            &self,
+            key: &PrefixKey,
+            resident: u64,
+            usable: &impl Fn(&RefNode<L>, bool) -> bool,
+        ) -> Option<Match> {
+            let ep = self.nodes.get(key)?;
+            if !ep.row || !usable(ep, true) {
+                return None;
+            }
+            let mut nodes = vec![*key];
+            let mut cursor = ep;
+            let mut available = ep.tail_pages;
+            let parent_tokens = loop {
+                match cursor.parent {
+                    None => break 0,
+                    Some(p) if p.consumed_tokens <= resident => break p.consumed_tokens,
+                    Some(p) => {
+                        let n = self.nodes.get(&p)?;
+                        if !usable(n, false) {
+                            return None;
+                        }
+                        available += n.tail_pages;
+                        nodes.push(p);
+                        cursor = n;
+                    }
+                }
+            };
+            nodes.reverse();
+            let pt = self.page_tokens;
+            let expected = (key.consumed_tokens / pt - parent_tokens / pt) as usize;
+            if available != expected {
+                return None;
+            }
+            let pages = (key.consumed_tokens / pt - resident / pt) as usize;
+            Some(Match {
+                key: *key,
+                consumed_tokens: key.consumed_tokens,
+                resident_tokens: resident,
+                nodes,
+                skip_pages: available - pages,
+                pages,
+            })
+        }
+
+        fn lookup_below(
+            &mut self,
+            history: &dyn History,
+            resident: u64,
+            before: u64,
+            usable: impl Fn(&RefNode<L>) -> bool,
+        ) -> Option<Match> {
+            let block = HASH_BLOCK_TOKENS as u64;
+            let total = history.token_count().min(before.saturating_sub(1));
+            let root = history.key_at(0)?;
+            let boundaries = history.aligned_boundaries();
+            let probes = boundaries
+                .iter()
+                .rev()
+                .filter(|b| b.consumed_tokens <= total)
+                .chain(std::iter::once(&root))
+                .take_while(|b| b.consumed_tokens + block > resident);
+            let mut matched: Option<(PrefixKey, Match)> = None;
+            'probe: for boundary in probes {
+                let Some(keys) = self.buckets.get(&boundary.digest) else {
+                    continue;
+                };
+                for &key in keys {
+                    if key.consumed_tokens > total {
+                        continue;
+                    }
+                    if key.consumed_tokens <= resident {
+                        break;
+                    }
+                    if history.key_at(key.consumed_tokens) != Some(key) {
+                        continue;
+                    }
+                    if let Some(found) = self.chain(&key, resident, &|n, _| usable(n)) {
+                        matched = Some((key, found));
+                        break 'probe;
+                    }
+                }
+            }
+            if let Some((key, found)) = matched {
+                self.access(&key);
+                return Some(found);
+            }
+            None
+        }
+
+        fn ordered_keys(&self) -> Vec<(u64, PrefixKey)> {
+            self.order.iter().copied().collect()
+        }
+    }
+
+    #[test]
+    fn slot_arena_index_differential_parity_matches_reference() {
+        let mut opt: Index<u64> = Index::new(64);
+        let mut ref_idx: ReferenceIndex<u64> = ReferenceIndex::new(64);
+        let opt_notices: NodeNotices = Default::default();
+        let ref_notices: NodeNotices = Default::default();
+        opt.observe(opt_notices.clone());
+        ref_idx.observe(ref_notices.clone());
+
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let next = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+
+        let histories: Vec<PrefixHistory> = (0..12u32)
+            .map(|seed| {
+                let mut h = PrefixHistory::new(IDENTITY);
+                let tokens: Vec<u32> = (0..4096u32)
+                    .map(|t| {
+                        if t < 512 {
+                            t.wrapping_mul(2654435761)
+                        } else if t < 1024 {
+                            t.wrapping_mul(2654435761) ^ (seed % 3).wrapping_mul(0x9e37_79b9)
+                        } else {
+                            t.wrapping_mul(2654435761) ^ seed.wrapping_mul(0x517c_c1b7)
+                        }
+                    })
+                    .collect();
+                h.append(&tokens, &[]).unwrap();
+                h
+            })
+            .collect();
+
+        let tok_grid: Vec<u64> = (1..=36).map(|p| p * 64 + (p % 11)).collect();
+        let mut known_keys: Vec<PrefixKey> = Vec::new();
+        let mut saw_ooo_order = false;
+        let mut saw_ooo_leaves = false;
+        let mut saw_ooo_singles = false;
+        let mut saw_dup_tick = false;
+
+        for step in 0..4_000u64 {
+            let op = next(&mut rng) % 14;
+            match op {
+                0..=3 => {
+                    let h = &histories[(next(&mut rng) as usize) % histories.len()];
+                    let tok = tok_grid[(next(&mut rng) as usize) % tok_grid.len()];
+                    let key = h.key_at(tok).unwrap();
+                    let parent = tok_grid
+                        .iter()
+                        .copied()
+                        .filter(|&p| p < tok)
+                        .rev()
+                        .find_map(|p| {
+                            let pk = h.key_at(p).unwrap();
+                            opt.contains(&pk).then_some(pk)
+                        });
+                    let parent_pages = parent.map_or(0, |p| p.consumed_tokens / 64);
+                    let tail_pages = (key.consumed_tokens / 64 - parent_pages) as usize;
+                    if tail_pages > 0 {
+                        let bucket = h.bucket_at(tok).unwrap();
+                        let row = (next(&mut rng) % 4) != 0;
+                        let ready = (next(&mut rng) % 5) != 0;
+                        let loc = step % 5;
+                        let r1 = opt.insert(key, parent, bucket, tail_pages, row, ready, loc);
+                        let r2 = ref_idx.insert(key, parent, bucket, tail_pages, row, ready, loc);
+                        assert_eq!(r1.is_ok(), r2.is_ok(), "insert parity at step {step}");
+                        if r1.is_ok() {
+                            known_keys.push(key);
+                        }
+                    }
+                }
+                4 if !known_keys.is_empty() => {
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    let ready = (next(&mut rng) % 2) == 0;
+                    assert_eq!(
+                        opt.set_ready(&k, ready).is_ok(),
+                        ref_idx.set_ready(&k, ready).is_ok()
+                    );
+                }
+                5 if !known_keys.is_empty() => {
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    let do_pin =
+                        opt.node(&k).is_none_or(|n| n.pins() == 0) || (next(&mut rng) % 3) == 0;
+                    if do_pin {
+                        assert_eq!(opt.pin(&k).is_ok(), ref_idx.pin(&k).is_ok());
+                    } else {
+                        assert_eq!(opt.unpin(&k).is_ok(), ref_idx.unpin(&k).is_ok());
+                    }
+                }
+                6 if !known_keys.is_empty() => {
+                    // Monotonic access/touch
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    opt.touch(&k);
+                    ref_idx.access(&k);
+                }
+                7 if !known_keys.is_empty() => {
+                    // Deliberately exercise out-of-order and duplicate ticks in `access_at`
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    let mode = next(&mut rng) % 3;
+                    let tick = match mode {
+                        0 => next(&mut rng) % 16, // small out-of-order / colliding tick
+                        1 => {
+                            saw_dup_tick = true;
+                            42 // forced duplicate tick across distinct keys
+                        }
+                        _ => opt.clock.saturating_add(1 + (next(&mut rng) % 4)),
+                    };
+                    opt.access_at(&k, tick);
+                    ref_idx.access_at(&k, tick);
+                }
+                8 if !known_keys.is_empty() => {
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    if (next(&mut rng) % 2) == 0 {
+                        opt.drop_row(&k);
+                        ref_idx.drop_row(&k);
+                    } else if opt.contains(&k) {
+                        opt[&k].row = true;
+                        ref_idx.nodes.get_mut(&k).unwrap().row = true;
+                    }
+                }
+                9 if !known_keys.is_empty() => {
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    if opt.node(&k).is_some_and(|n| n.parent.is_some()) {
+                        let pages = (k.consumed_tokens / 64) as usize;
+                        opt.reparent_to_root(&k, pages);
+                        ref_idx.reparent_to_root(&k, pages);
+                    }
+                }
+                10 if !known_keys.is_empty() => {
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    let r1 = opt.remove_node(&k).map(|n| n.key);
+                    let r2 = ref_idx.remove_node(&k);
+                    assert_eq!(r1.is_ok(), r2.is_ok());
+                    if let (Ok(k1), Ok(k2)) = (r1, r2) {
+                        assert_eq!(k1, k2);
+                    }
+                }
+                11 if !known_keys.is_empty() => {
+                    // Batch remove a small closed subtree or leaf pair
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    let mut batch = vec![k];
+                    if let Some(n) = opt.node(&k) {
+                        let mut stack: Vec<PrefixKey> = n.child_keys().to_vec();
+                        while let Some(c) = stack.pop() {
+                            batch.push(c);
+                            if let Some(cn) = opt.node(&c) {
+                                stack.extend_from_slice(cn.child_keys());
+                            }
+                        }
+                    }
+                    let r1 = opt
+                        .remove_nodes(&batch)
+                        .map(|v| v.into_iter().map(|n| n.key).collect::<Vec<_>>());
+                    let r2 = ref_idx.remove_nodes(&batch);
+                    assert_eq!(r1.ok(), r2.ok(), "remove_nodes parity at step {step}");
+                }
+                12 if !known_keys.is_empty() => {
+                    let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    let keep_mod = next(&mut rng) % 3;
+                    let r1 = opt
+                        .remove(&k, |n| n.location == keep_mod)
+                        .map(|v| v.into_iter().map(|n| n.key).collect::<Vec<_>>());
+                    let r2 = ref_idx.remove(&k, |n| n.location == keep_mod);
+                    assert_eq!(r1.ok(), r2.ok(), "remove parity at step {step}");
+                }
+                _ => {
+                    let need_row = (next(&mut rng) % 2) == 0;
+                    let min_loc = next(&mut rng) % 3;
+                    let keep_mod = next(&mut rng) % 4;
+                    let e1 = opt.evict(
+                        need_row,
+                        |n| n.location >= min_loc,
+                        |n| n.location == keep_mod,
+                    );
+                    let e2 = ref_idx.evict(
+                        need_row,
+                        |n| n.location >= min_loc,
+                        |n| n.location == keep_mod,
+                    );
+                    let norm1 = e1.map(|ev| match ev {
+                        Eviction::Leaves(v) => (true, v.into_iter().map(|n| n.key).collect()),
+                        Eviction::Compacted(k) => (false, vec![k]),
+                    });
+                    assert_eq!(norm1, e2, "evict parity at step {step}");
+                }
+            }
+
+            if !opt.order.ooo.is_empty() {
+                saw_ooo_order = true;
+            }
+            if !opt.ready_unpinned_leaves.ooo.is_empty() {
+                saw_ooo_leaves = true;
+            }
+            if !opt.ready_unpinned_single_child.ooo.is_empty() {
+                saw_ooo_singles = true;
+            }
+
+            if step % 20 == 0 {
+                opt.assert_eviction_invariants();
+                assert_eq!(opt.len(), ref_idx.nodes.len());
+                let ord1: Vec<(u64, PrefixKey)> =
+                    opt.ordered().map(|n| (n.accessed(), n.key)).collect();
+                let ord2 = ref_idx.ordered_keys();
+                assert_eq!(ord1, ord2, "ordered() mismatch at step {step}");
+
+                for min_loc in 0..3u64 {
+                    assert_eq!(
+                        opt.candidate(false, |n| n.location >= min_loc),
+                        ref_idx.candidate(false, |n| n.location >= min_loc),
+                        "candidate(false, {min_loc}) mismatch at step {step}"
+                    );
+                    assert_eq!(
+                        opt.candidate(true, |n| n.location >= min_loc),
+                        ref_idx.candidate(true, |n| n.location >= min_loc),
+                        "candidate(true, {min_loc}) mismatch at step {step}"
+                    );
+                }
+
+                let h = &histories[(step as usize / 20) % histories.len()];
+                let resident = (next(&mut rng) % 4) * 128;
+                let before = resident + 256 + (next(&mut rng) % 1024);
+                let l1 = opt.lookup_below(h, resident, before, |n| n.ready);
+                let l2 = ref_idx.lookup_below(h, resident, before, |n| n.ready);
+                assert_eq!(l1, l2, "lookup_below mismatch at step {step}");
+
+                let ev1: Vec<NodeNotice> = opt_notices.lock().unwrap().drain(..).collect();
+                let ev2: Vec<NodeNotice> = ref_notices.lock().unwrap().drain(..).collect();
+                assert_eq!(ev1, ev2, "NodeNotices mismatch at step {step}");
+            }
+        }
+
+        opt.assert_eviction_invariants();
+        assert!(saw_ooo_order && saw_ooo_leaves && saw_ooo_singles && saw_dup_tick);
+    }
+
+    #[test]
+    #[ignore = "manual release A/B benchmark (--release -- --ignored --nocapture)"]
+    fn bench_selene_index_slot_arena_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mk_key = |consumed: u64, id: u64| -> PrefixKey {
+            let mut digest = [0u8; 16];
+            digest[..8].copy_from_slice(&id.to_le_bytes());
+            digest[8..].copy_from_slice(&id.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+            PrefixKey {
+                consumed_tokens: consumed,
+                digest,
+            }
+        };
+
+        // 1. Insert 8,192 nodes (64 roots -> 2,048 mids -> 6,080 leaves)
+        let mut insert_spec: Vec<(PrefixKey, Option<PrefixKey>, [u8; 16], usize, bool)> =
+            Vec::with_capacity(8_192);
+        let mut next_id = 1u64;
+        let mut roots = Vec::with_capacity(64);
+        for r in 0..64u64 {
+            let k = mk_key(512, next_id);
+            next_id += 1;
+            let mut b = [0u8; 16];
+            b[0] = r as u8;
+            insert_spec.push((k, None, b, 8, false));
+            roots.push(k);
+        }
+        let mut mids = Vec::with_capacity(2_048);
+        for (ri, &root) in roots.iter().enumerate() {
+            for s in 0..32u64 {
+                let k = mk_key(1024 + s * 64, next_id);
+                next_id += 1;
+                let mut b = [0u8; 16];
+                b[0] = ri as u8;
+                b[1] = 1;
+                insert_spec.push((k, Some(root), b, 8 + s as usize, false));
+                mids.push(k);
+            }
+        }
+        let mut leaf_keys = Vec::with_capacity(6_080);
+        for i in 0..6_080usize {
+            let parent = mids[i % mids.len()];
+            let consumed = parent.consumed_tokens + 64 * (1 + (i / mids.len()) as u64);
+            let k = mk_key(consumed, next_id);
+            next_id += 1;
+            let mut b = [0u8; 16];
+            b[0] = (i % 64) as u8;
+            b[1] = 2;
+            let tail = ((consumed / 64) - (parent.consumed_tokens / 64)) as usize;
+            insert_spec.push((k, Some(parent), b, tail, i < 4_096));
+            leaf_keys.push(k);
+        }
+
+        let t0 = Instant::now();
+        let mut ref_tree: ReferenceIndex<u64> = ReferenceIndex::new(64);
+        for (i, &(k, p, b, tail, pin)) in insert_spec.iter().enumerate() {
+            ref_tree
+                .insert(k, p, b, tail, true, true, i as u64)
+                .unwrap();
+            if pin {
+                ref_tree.pin(&k).unwrap();
+            }
+        }
+        let ref_insert_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let t1 = Instant::now();
+        let mut opt_tree: Index<u64> = Index::new(64);
+        for (i, &(k, p, b, tail, pin)) in insert_spec.iter().enumerate() {
+            opt_tree
+                .insert(k, p, b, tail, true, true, i as u64)
+                .unwrap();
+            if pin {
+                opt_tree.pin(&k).unwrap();
+            }
+        }
+        let opt_insert_us = t1.elapsed().as_secs_f64() * 1e6;
+
+        // 2. 32,768 access/touch hits across unpinned leaves
+        const ACCESS_ITERS: usize = 32_768;
+        let t2 = Instant::now();
+        for i in 0..ACCESS_ITERS {
+            let k = &leaf_keys[4_096 + (i % 1_984)];
+            ref_tree.access(k);
+        }
+        let ref_access_ns = t2.elapsed().as_nanos() as f64 / ACCESS_ITERS as f64;
+
+        let t3 = Instant::now();
+        for i in 0..ACCESS_ITERS {
+            let k = &leaf_keys[4_096 + (i % 1_984)];
+            opt_tree.access(k);
+        }
+        let opt_access_ns = t3.elapsed().as_nanos() as f64 / ACCESS_ITERS as f64;
+
+        // 3. 16,384 pin+unpin cycles on leaves
+        const PIN_ITERS: usize = 16_384;
+        let t4 = Instant::now();
+        for i in 0..PIN_ITERS {
+            let k = &leaf_keys[4_096 + (i % 1_984)];
+            ref_tree.pin(k).unwrap();
+            ref_tree.unpin(k).unwrap();
+        }
+        let ref_pin_ns = t4.elapsed().as_nanos() as f64 / PIN_ITERS as f64;
+
+        let t5 = Instant::now();
+        for i in 0..PIN_ITERS {
+            let k = &leaf_keys[4_096 + (i % 1_984)];
+            opt_tree.pin(k).unwrap();
+            opt_tree.unpin(k).unwrap();
+        }
+        let opt_pin_ns = t5.elapsed().as_nanos() as f64 / PIN_ITERS as f64;
+
+        // 4. candidate(false) & candidate(true)
+        const CAND_ITERS: usize = 20_000;
+        let t6 = Instant::now();
+        let mut sink_ref = 0u64;
+        for _ in 0..CAND_ITERS {
+            if let Some(k) = ref_tree.candidate(true, |_| true) {
+                sink_ref = sink_ref.wrapping_add(k.consumed_tokens);
+            }
+        }
+        let ref_cand_ns = t6.elapsed().as_nanos() as f64 / CAND_ITERS as f64;
+
+        let t7 = Instant::now();
+        let mut sink_opt = 0u64;
+        for _ in 0..CAND_ITERS {
+            if let Some(k) = opt_tree.candidate(true, |_| true) {
+                sink_opt = sink_opt.wrapping_add(k.consumed_tokens);
+            }
+        }
+        let opt_cand_ns = t7.elapsed().as_nanos() as f64 / CAND_ITERS as f64;
+        assert_eq!(sink_ref, sink_opt);
+
+        // 5. 4,096 steady-state churn insert+evict cycles
+        const CHURN_ITERS: usize = 4_096;
+        let churn_keys: Vec<(PrefixKey, PrefixKey, [u8; 16], usize)> = (0..CHURN_ITERS)
+            .map(|i| {
+                let p = mids[i % mids.len()];
+                let consumed = p.consumed_tokens + 64 * (10 + (i as u64 / mids.len() as u64));
+                let k = mk_key(consumed, next_id + i as u64);
+                let mut b = [0u8; 16];
+                b[0] = (i % 64) as u8;
+                b[1] = 3;
+                let tail = ((consumed / 64) - (p.consumed_tokens / 64)) as usize;
+                (k, p, b, tail)
+            })
+            .collect();
+
+        let t8 = Instant::now();
+        let mut ev_ref = 0u64;
+        for &(k, p, b, tail) in &churn_keys {
+            ref_tree.insert(k, Some(p), b, tail, true, true, 0).unwrap();
+            if let Some((_, keys)) = ref_tree.evict(false, |_| true, |_| false) {
+                ev_ref = ev_ref.wrapping_add(keys[0].consumed_tokens);
+            }
+        }
+        let ref_churn_ns = t8.elapsed().as_nanos() as f64 / CHURN_ITERS as f64;
+
+        let t9 = Instant::now();
+        let mut ev_opt = 0u64;
+        for &(k, p, b, tail) in &churn_keys {
+            opt_tree.insert(k, Some(p), b, tail, true, true, 0).unwrap();
+            if let Some(Eviction::Leaves(nodes)) = opt_tree.evict(false, |_| true, |_| false) {
+                ev_opt = ev_opt.wrapping_add(nodes[0].key.consumed_tokens);
+            }
+        }
+        let opt_churn_ns = t9.elapsed().as_nanos() as f64 / CHURN_ITERS as f64;
+        assert_eq!(ev_ref, ev_opt);
+
+        // 6. Deep 8-hop chain lookup_below + touch (10,000 iters)
+        let mut ref_deep: ReferenceIndex<()> = ReferenceIndex::new(64);
+        let mut opt_deep: Index<()> = Index::new(64);
+        let deep_h = history(16_384);
+        let mut prev: Option<PrefixKey> = None;
+        for hop in 1..=8u64 {
+            let tok = hop * 1024 + 32;
+            let k = deep_h.key_at(tok).unwrap();
+            let b = deep_h.bucket_at(tok).unwrap();
+            let tail = (tok / 64 - prev.map_or(0, |p| p.consumed_tokens / 64)) as usize;
+            ref_deep.insert(k, prev, b, tail, true, true, ()).unwrap();
+            opt_deep.insert(k, prev, b, tail, true, true, ()).unwrap();
+            prev = Some(k);
+        }
+        const DEEP_ITERS: usize = 20_000;
+        let t10 = Instant::now();
+        let mut deep_ref = 0usize;
+        for _ in 0..DEEP_ITERS {
+            if let Some(m) = ref_deep.lookup_below(&deep_h, 0, u64::MAX, |n| n.ready) {
+                deep_ref += m.nodes.len();
+            }
+        }
+        let ref_deep_ns = t10.elapsed().as_nanos() as f64 / DEEP_ITERS as f64;
+
+        let t11 = Instant::now();
+        let mut deep_opt = 0usize;
+        for _ in 0..DEEP_ITERS {
+            if let Some(m) = opt_deep.lookup_below(&deep_h, 0, u64::MAX, |n| n.ready) {
+                deep_opt += m.nodes.len();
+            }
+        }
+        let opt_deep_ns = t11.elapsed().as_nanos() as f64 / DEEP_ITERS as f64;
+        assert_eq!(deep_ref, deep_opt);
+        black_box((sink_opt, ev_opt, deep_opt));
+
+        eprintln!(
+            "BENCH_SELENE_INDEX_AB:\n  insert_8k_us:    ref={ref_insert_us:.1} opt={opt_insert_us:.1} ({:.2}x)\n  access_8k_ns:    ref={ref_access_ns:.1} opt={opt_access_ns:.1} ({:.2}x)\n  pin_unpin_8k_ns: ref={ref_pin_ns:.1} opt={opt_pin_ns:.1} ({:.2}x)\n  cand_true_8k_ns: ref={ref_cand_ns:.1} opt={opt_cand_ns:.1} ({:.2}x)\n  evict_churn_ns:  ref={ref_churn_ns:.1} opt={opt_churn_ns:.1} ({:.2}x)\n  lookup_8hop_ns:  ref={ref_deep_ns:.1} opt={opt_deep_ns:.1} ({:.2}x)",
+            ref_insert_us / opt_insert_us,
+            ref_access_ns / opt_access_ns,
+            ref_pin_ns / opt_pin_ns,
+            ref_cand_ns / opt_cand_ns,
+            ref_churn_ns / opt_churn_ns,
+            ref_deep_ns / opt_deep_ns,
+        );
     }
 }
