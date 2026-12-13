@@ -178,7 +178,9 @@ impl<T: DenseResourceId> OwnedIdSet<T> {
         match self {
             Self::Bitset { bits, len } => {
                 let idx = id.raw_id() as usize;
-                let word = &mut bits[idx >> 6];
+                let Some(word) = bits.get_mut(idx >> 6) else {
+                    return false;
+                };
                 let mask = 1u64 << (idx & 63);
                 if (*word & mask) != 0 {
                     false
@@ -1034,7 +1036,11 @@ impl PrefixCheckpointCache {
         }
     }
 
-    fn bump_last_use_and_parent(&mut self, id: CheckpointId, through: Fence) -> Option<CheckpointId> {
+    fn bump_last_use_and_parent(
+        &mut self,
+        id: CheckpointId,
+        through: Fence,
+    ) -> Option<CheckpointId> {
         let node = self.nodes.get_mut(&id).unwrap();
         let parent = node.parent;
         if through <= node.last_use {
@@ -1174,6 +1180,13 @@ impl PrefixCheckpointCache {
         self.publish_with_retention_with_hit(history, proposal, role, use_epoch, true)
     }
 
+    #[inline]
+    fn rollback_owned_pages(&mut self, pages: &[PageId]) {
+        for &page in pages {
+            self.owned_pages.remove(&page);
+        }
+    }
+
     pub(crate) fn publish_with_retention_with_hit(
         &mut self,
         history: &PrefixHistory,
@@ -1231,9 +1244,7 @@ impl PrefixCheckpointCache {
         let mut marked_pages = 0usize;
         for &page in &proposal.tail_pages {
             if page.0 >= self.page_capacity || !self.owned_pages.insert(page) {
-                for &prev in &proposal.tail_pages[..marked_pages] {
-                    self.owned_pages.remove(&prev);
-                }
+                self.rollback_owned_pages(&proposal.tail_pages[..marked_pages]);
                 return Err(
                     "checkpoint tail pages are out of capacity, duplicated, or already owned"
                         .into(),
@@ -1241,49 +1252,61 @@ impl PrefixCheckpointCache {
             }
             marked_pages += 1;
         }
-        if proposal.snapshot.id.0 >= self.snapshot_capacity
-            || self.owned_snapshots.contains(&proposal.snapshot.id)
-        {
-            for &prev in &proposal.tail_pages[..marked_pages] {
-                self.owned_pages.remove(&prev);
+        let marked = &proposal.tail_pages[..marked_pages];
+        let pre_commit: Result<Option<PublishResult>> = (|| {
+            if proposal.snapshot.id.0 >= self.snapshot_capacity
+                || self.owned_snapshots.contains(&proposal.snapshot.id)
+            {
+                return Err("checkpoint snapshot is out of capacity or already owned".into());
             }
-            return Err("checkpoint snapshot is out of capacity or already owned".into());
-        }
-        if let Some(id) = self.prefixes.get(&prefix).copied() {
-            for &prev in &proposal.tail_pages[..marked_pages] {
-                self.owned_pages.remove(&prev);
-            }
-            if record_existing_hit {
-                let old_entry = {
-                    let node = &self.nodes[&id];
-                    node.reused.then_some((node.reused_at_evicted_nodes, id))
-                };
-                let evicted_pages = self.evicted_pages;
-                let evicted_checkpoints = self.evicted_checkpoints;
-                let needs_epoch_update = old_entry != Some((evicted_checkpoints, id));
-                if needs_epoch_update && let Some(entry) = old_entry {
-                    self.reused_by_node_epoch.remove(&entry);
-                }
-                self.update_evictable_node(id, |node| {
-                    if use_epoch > node.accessed {
-                        node.accessed = use_epoch;
+            if let Some(id) = self.prefixes.get(&prefix).copied() {
+                if record_existing_hit {
+                    let old_entry = {
+                        let node = &self.nodes[&id];
+                        node.reused.then_some((node.reused_at_evicted_nodes, id))
+                    };
+                    let evicted_pages = self.evicted_pages;
+                    let evicted_checkpoints = self.evicted_checkpoints;
+                    let needs_epoch_update = old_entry != Some((evicted_checkpoints, id));
+                    if needs_epoch_update && let Some(entry) = old_entry {
+                        self.reused_by_node_epoch.remove(&entry);
                     }
-                    if role > node.role {
-                        node.role = role;
+                    self.update_evictable_node(id, |node| {
+                        if use_epoch > node.accessed {
+                            node.accessed = use_epoch;
+                        }
+                        if role > node.role {
+                            node.role = role;
+                        }
+                        node.reused = true;
+                        node.reused_at_evicted_pages = evicted_pages;
+                        node.reused_at_evicted_nodes = evicted_checkpoints;
+                    });
+                    if needs_epoch_update {
+                        self.reused_by_node_epoch.insert((evicted_checkpoints, id));
                     }
-                    node.reused = true;
-                    node.reused_at_evicted_pages = evicted_pages;
-                    node.reused_at_evicted_nodes = evicted_checkpoints;
-                });
-                if needs_epoch_update {
-                    self.reused_by_node_epoch.insert((evicted_checkpoints, id));
+                } else {
+                    self.promote(id, role, use_epoch)?;
                 }
-            } else {
-                self.promote(id, role, use_epoch)?;
+                let ready = self.nodes[&id].ready;
+                self.bump_ancestors_last_use(proposal.parent, proposal.ready_after);
+                return Ok(Some(PublishResult::Existing { id, ready }));
             }
-            let ready = self.nodes[&id].ready;
-            self.bump_ancestors_last_use(proposal.parent, proposal.ready_after);
-            return Ok(PublishResult::Existing { id, ready });
+            if self.next_id.checked_add(1).is_none() {
+                return Err("checkpoint ID counter exhausted".into());
+            }
+            Ok(None)
+        })();
+        match pre_commit {
+            Ok(Some(existing)) => {
+                self.rollback_owned_pages(marked);
+                return Ok(existing);
+            }
+            Err(err) => {
+                self.rollback_owned_pages(marked);
+                return Err(err);
+            }
+            Ok(None) => {}
         }
         // Inherit reuse protection only along a non-shared lineage (`published_children < 2`).
         // Once a checkpoint has fanned out into a shared branch anchor (such as a multi-session
@@ -1295,12 +1318,10 @@ impl PrefixCheckpointCache {
                 && parent.published_children < 2
                 && parent_len.saturating_mul(2) >= tail_tokens
         });
-        let Some(next_id) = self.next_id.checked_add(1) else {
-            for &prev in &proposal.tail_pages[..marked_pages] {
-                self.owned_pages.remove(&prev);
-            }
-            return Err("checkpoint ID counter exhausted".into());
-        };
+        let next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("checked above before committing");
         let id = CheckpointId::new(self.next_id);
         let ready = proposal.ready_after <= self.completed;
         let node = Checkpoint {
@@ -2060,8 +2081,7 @@ impl PrefixCheckpointCache {
         if self.evictable.is_empty() {
             return report;
         }
-        let mut worklist: Vec<CheckpointId> =
-            self.evictable.iter().map(|&(_, _, id)| id).collect();
+        let mut worklist: Vec<CheckpointId> = self.evictable.iter().map(|&(_, _, id)| id).collect();
         while let Some(id) = worklist.pop() {
             let Some((ready, pins, direct_pins, child_count, parent)) =
                 self.nodes.get(&id).map(|node| {

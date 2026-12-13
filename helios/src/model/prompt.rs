@@ -125,9 +125,11 @@ pub fn prepare_image_inputs(
 /// without cloning on text-only `None` / `Deepseek` / `DeepseekRowMajor` prompts while
 /// preserving exact validation and output parity with [`prepare_image_inputs`].
 ///
-/// Destructive contract: on `Ok(_)`, `rendered.token_ids` may have been moved into the
-/// returned [`PreparedInput::tokens`] (leaving `rendered.token_ids` empty on text-only
-/// fast paths); on `Err(_)`, `rendered.token_ids` is preserved intact.
+/// Destructive contract: on `Ok(_)`, `rendered.token_ids` is consumed and left empty
+/// (moved zero-copy into [`PreparedInput::tokens`] on text-only fast paths, and released
+/// immediately after finalize succeeds on image paths so large multimodal prompts do not
+/// retain two copies of the token vector); on `Err(_)`, `rendered.token_ids` is preserved
+/// intact.
 pub(crate) fn prepare_image_inputs_owned(
     config: &ModelConfig,
     frontend: &Frontend,
@@ -193,7 +195,13 @@ pub(crate) fn prepare_image_inputs_owned(
         _ => return prepare_image_inputs(config, frontend, processor, rendered, inputs),
     };
     match finalize_prepared_image_inputs_or_return(config, processor, inputs, &images, prepared) {
-        Ok(out) => Ok(out),
+        Ok(out) => {
+            // Release the original unexpanded token buffer on image paths once finalize
+            // succeeds (zero-cost no-op on text-only paths where `std::mem::take` already
+            // replaced `rendered.token_ids` with an empty `Vec`).
+            rendered.token_ids = Vec::new();
+            Ok(out)
+        }
         Err((err, prepared)) => {
             if took_tokens {
                 rendered.token_ids = prepared.tokens;
@@ -1616,10 +1624,14 @@ mod tests {
                 "{layout:?}: placeholder mismatch must leave rendered.token_ids intact"
             );
 
-            // Post-layout finalize error on text-only `None` layout also restores `rendered.token_ids`.
+            // Post-layout finalize error on text-only `None` layout (with a valid contract
+            // whose `frontend.image_tokens` still expects feature indices) restores moved
+            // `rendered.token_ids` intact and pins the exact finalize failure reason.
             let mut none_layout_cfg = config.clone();
             none_layout_cfg.contract.frontend.image_layout = None;
-            none_layout_cfg.contract.input_vocabulary = 50;
+            assert!(
+                none_layout_cfg.contract.input_vocabulary >= none_layout_cfg.contract.vocabulary
+            );
             let mut finalize_err = RenderedPrompt {
                 message_boundaries: vec![],
                 token_ids: vec![10, 65, 20],
@@ -1628,21 +1640,52 @@ mod tests {
                 image_checkpoint_hints: vec![],
                 ordinary: vec![],
             };
+            let err = prepare_image_inputs_owned(
+                &none_layout_cfg,
+                &frontend,
+                Some(&processor),
+                &mut finalize_err,
+                vec![],
+            )
+            .err()
+            .expect("retained image_tokens with None layout must fail finalize")
+            .to_string();
             assert!(
-                prepare_image_inputs_owned(
-                    &none_layout_cfg,
-                    &frontend,
-                    Some(&processor),
-                    &mut finalize_err,
-                    vec![],
-                )
-                .is_err()
+                err.contains("image feature tokens do not match their feature indices"),
+                "unexpected finalize error: {err}"
             );
             assert_eq!(
                 finalize_err.token_ids,
                 vec![10, 65, 20],
                 "{layout:?}: finalize error must restore moved rendered.token_ids"
             );
+
+            // Text-only `None` layout success path moves `rendered.token_ids` zero-copy
+            // (pointer-identical, zero reallocation) when `image_tokens` is cleared.
+            let mut clean_none_cfg = none_layout_cfg.clone();
+            clean_none_cfg.contract.frontend.image_tokens = None;
+            let orig_text = vec![10u32, 65, 20, 42];
+            let orig_ptr = orig_text.as_ptr();
+            let orig_cap = orig_text.capacity();
+            let mut none_ok = RenderedPrompt {
+                message_boundaries: vec![],
+                token_ids: orig_text,
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            let none_out = prepare_image_inputs_owned(
+                &clean_none_cfg,
+                &frontend,
+                Some(&processor),
+                &mut none_ok,
+                vec![],
+            )
+            .unwrap();
+            assert_eq!(none_out.tokens.as_ptr(), orig_ptr, "None path must move tokens zero-copy");
+            assert_eq!(none_out.tokens.capacity(), orig_cap);
+            assert!(none_ok.token_ids.is_empty());
 
             // 3. Multi-image parity against both borrowed path AND independent legacy reference
             //    oracle, covering adjacent placeholders and all `position % 4` phases.
@@ -1713,20 +1756,107 @@ mod tests {
             assert_eq!(a.conditioning, b.conditioning, "{layout:?}");
             assert_eq!(a.conditioning, ref_cond, "{layout:?}: conditioning vs oracle");
             assert_eq!(a.conditioned_inputs.len(), 4, "{layout:?}");
+            // On image success, `prepare_image_inputs_owned` releases original `rendered.token_ids`
+            // so callers do not retain 2x token buffers for the request lifetime.
+            assert!(
+                multi_owned.token_ids.is_empty(),
+                "{layout:?}: image success must release original rendered.token_ids"
+            );
 
-            // 4. Exact worst-case pre-allocation test (`padding == 3, last == 2` on Deepseek4:
-            //    `64x64` -> `grid_thw=[1,28,28]` -> `height=10, width=10`, `rows/2=5` odd,
-            //    `width+1=11` odd -> `last=2`; placeholder at index 4 (`4 % 4 == 0`) -> `padding=3`).
-            //    Because the replaced placeholder is already counted in `token_ids.len()`,
-            //    `cap = token_ids.len() + rows * (width + 1) + 6` equals `tokens.len()` exactly
-            //    with zero reallocation and zero spare over-allocation.
-            if layout == ImageLayoutKind::Deepseek {
+            // 3b. Independent golden 2-image expansion (pinned concrete token positions,
+            //     sentinels, feature indices, spans, and expansion deltas independent of
+            //     `legacy_deepseek_reference`).
+            let base = config.contract.vocabulary as u32;
+            let golden_inputs: Vec<ImageInput> = (0..2u8)
+                .map(|i| {
+                    let image = RgbImage::new(64, 64, vec![i + 1; 64 * 64 * 3]).unwrap();
+                    let description = processor.describe_image(&image).unwrap();
+                    ImageInput {
+                        description,
+                        source: ImageSource::Decoded(std::sync::Arc::new(image)),
+                    }
+                })
+                .collect();
+            let mut golden_rendered = RenderedPrompt {
+                message_boundaries: vec![],
+                token_ids: vec![65, placeholder_id, 66, placeholder_id, 67],
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            let golden = prepare_image_inputs_owned(
+                &config,
+                &frontend,
+                Some(&processor),
+                &mut golden_rendered,
+                golden_inputs,
+            )
+            .unwrap();
+            assert!(golden_rendered.token_ids.is_empty());
+            if layout == ImageLayoutKind::DeepseekRowMajor {
+                // `64x64` -> `grid_thw=[1,18,18]` -> `height=6, width=6` (36 features/image):
+                // each image emits `1 + 6*(6+1) + 1 = 44` tokens (net `+43`).
+                assert_eq!(golden.tokens.len(), 91);
+                assert_eq!(golden.token_expansions, vec![(1, 43), (3, 43)]);
+                assert_eq!(golden.data.spans, vec![1..45, 46..90]);
+                assert_eq!(golden.tokens[0], 65);
+                assert_eq!(golden.tokens[1], base);
+                assert_eq!(golden.tokens[2], base + 1);
+                assert_eq!(golden.data.vision_token_indices[2], 0);
+                assert_eq!(golden.data.vision_token_indices[7], 5);
+                assert_eq!(golden.tokens[8], base + 2);
+                assert_eq!(golden.data.vision_token_indices[8], -1);
+                assert_eq!(golden.data.vision_token_indices[9], 6);
+                assert_eq!(golden.data.vision_token_indices[42], 35);
+                assert_eq!(golden.tokens[44], base + 3);
+                assert_eq!(golden.tokens[45], 66);
+                assert_eq!(golden.tokens[46], base);
+                assert_eq!(golden.data.vision_token_indices[47], 36);
+                assert_eq!(golden.data.vision_token_indices[87], 71);
+                assert_eq!(golden.tokens[89], base + 3);
+                assert_eq!(golden.tokens[90], 67);
+            } else {
+                // `64x64` on Deepseek4 -> `grid_thw=[1,28,28]` -> `height=10, width=10`,
+                // `rows/2=5`, `width+1=11`, `last=(5*11)%2*2=2`:
+                // image 0 at pos 1 (`padding=2`, block=116, net `+115`, span `3..117`);
+                // image 1 at pos 118 (`padding=1`, block=115, net `+114`, span `119..233`).
+                assert_eq!(golden.tokens.len(), 234);
+                assert_eq!(golden.token_expansions, vec![(1, 115), (3, 114)]);
+                assert_eq!(golden.data.spans, vec![3..117, 119..233]);
+                assert_eq!(golden.tokens[0], 65);
+                assert_eq!(&golden.tokens[1..4], &[base + 1, base + 1, base]);
+                assert_eq!(golden.tokens[4], base + 2);
+                assert_eq!(golden.data.vision_token_indices[4], 0);
+                assert_eq!(golden.data.vision_token_indices[5], 10);
+                assert_eq!(golden.tokens[24], base + 3);
+                assert_eq!(golden.data.vision_token_indices[24], -1);
+                assert_eq!(golden.data.vision_token_indices[111], 99);
+                assert_eq!(&golden.tokens[114..117], &[base + 1, base + 1, base + 4]);
+                assert_eq!(golden.tokens[117], 66);
+                assert_eq!(&golden.tokens[118..120], &[base + 1, base]);
+                assert_eq!(golden.data.vision_token_indices[120], 100);
+                assert_eq!(golden.data.vision_token_indices[121], 110);
+                assert_eq!(golden.data.vision_token_indices[227], 199);
+                assert_eq!(&golden.tokens[230..233], &[base + 1, base + 1, base + 4]);
+                assert_eq!(golden.tokens[233], 67);
+            }
+
+            // 4. Allocator-portable tight pre-allocation bounds for BOTH `Deepseek`
+            //    (`padding == 3, last == 2` worst case) and `DeepseekRowMajor` (exact `+1`):
+            //    verify exact output length and `capacity < expected_cap * 2` (proving zero
+            //    growth reallocation without assuming allocator-specific exact `capacity()`).
+            {
                 let height = (geometry.grid_thw[1] as usize).div_ceil(3);
                 let width = (geometry.grid_thw[2] as usize).div_ceil(3);
-                let rows = height.next_multiple_of(2);
-                assert_eq!(rows / 2 * (width + 1) % 2 * 2, 2, "expected last == 2 geometry");
                 let exact_tokens = vec![65u32, 66, 67, 68, placeholder_id];
-                let expected_cap = exact_tokens.len() + rows * (width + 1) + 6;
+                let expected_cap = if layout == ImageLayoutKind::DeepseekRowMajor {
+                    exact_tokens.len() + height * (width + 1) + 1
+                } else {
+                    let rows = height.next_multiple_of(2);
+                    assert_eq!(rows / 2 * (width + 1) % 2 * 2, 2, "expected last == 2 geometry");
+                    exact_tokens.len() + rows * (width + 1) + 6
+                };
                 let image = RgbImage::new(64, 64, vec![7u8; 64 * 64 * 3]).unwrap();
                 let desc = processor.describe_image(&image).unwrap();
                 let mut exact_rendered = RenderedPrompt {
@@ -1748,20 +1878,24 @@ mod tests {
                     }],
                 )
                 .unwrap();
-                let (oracle_tokens, oracle_indices, _, _, _) =
-                    legacy_deepseek_reference(&exact_tokens, &[desc], false);
+                let (oracle_tokens, oracle_indices, _, _, _) = legacy_deepseek_reference(
+                    &exact_tokens,
+                    &[desc],
+                    layout == ImageLayoutKind::DeepseekRowMajor,
+                );
                 assert_eq!(out.tokens, oracle_tokens);
                 assert_eq!(out.data.vision_token_indices, oracle_indices);
-                assert_eq!(out.tokens.len(), expected_cap, "expected tight padding=3,last=2 len");
-                assert_eq!(
-                    out.tokens.capacity(),
-                    expected_cap,
-                    "tokens Vec must not reallocate on worst-case padding=3, last=2"
+                assert_eq!(out.tokens.len(), expected_cap, "{layout:?}: exact tight len");
+                assert!(
+                    out.tokens.capacity() >= expected_cap && out.tokens.capacity() < expected_cap * 2,
+                    "{layout:?}: tokens Vec reallocated (cap={} expected={expected_cap})",
+                    out.tokens.capacity()
                 );
-                assert_eq!(
-                    out.data.vision_token_indices.capacity(),
-                    expected_cap,
-                    "vision_token_indices Vec must not reallocate on worst-case padding=3, last=2"
+                assert!(
+                    out.data.vision_token_indices.capacity() >= expected_cap
+                        && out.data.vision_token_indices.capacity() < expected_cap * 2,
+                    "{layout:?}: vision_token_indices Vec reallocated (cap={} expected={expected_cap})",
+                    out.data.vision_token_indices.capacity()
                 );
             }
         }

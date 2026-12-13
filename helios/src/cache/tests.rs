@@ -4166,6 +4166,16 @@ fn owned_id_set_dense_sparse_fallback_and_publish_rollback_are_atomic() {
         assert!(!cache.owned_pages.contains(&PageId(6)));
         assert!(!cache.owned_pages.contains(&PageId(7)));
     }
+
+    // 8. `OwnedIdSet::Bitset::insert` returns `false` without panicking on out-of-range word IDs.
+    let mut dense = OwnedIdSet::<PageId>::with_capacity(16);
+    assert!(dense.insert(PageId(0)));
+    assert!(!dense.insert(PageId(0)));
+    assert!(!dense.insert(PageId(64)));
+    assert!(!dense.insert(PageId(u32::MAX)));
+    assert_eq!(dense.len(), 1);
+    assert!(dense.contains(&PageId(0)));
+    assert!(!dense.contains(&PageId(64)));
 }
 
 #[test]
