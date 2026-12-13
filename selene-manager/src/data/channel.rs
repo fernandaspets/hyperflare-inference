@@ -24,8 +24,8 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -184,6 +184,7 @@ struct Inner {
     events: mpsc::UnboundedSender<Event>,
     state: Mutex<State>,
     next: AtomicU64,
+    active_handlers: AtomicUsize,
     handle: Handle,
     /// Tests hold back `Closed` to play a handler whose exit cannot be observed.
     #[cfg(test)]
@@ -198,9 +199,11 @@ pub struct Hub {
 }
 
 fn random_token() -> io::Result<[u8; TOKEN_BYTES]> {
-    use std::io::Read;
+    static RNG: OnceLock<&'static dyn rustls::crypto::SecureRandom> = OnceLock::new();
+    let rng = *RNG.get_or_init(|| rustls::crypto::ring::default_provider().secure_random);
     let mut token = [0u8; TOKEN_BYTES];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+    rng.fill(&mut token)
+        .map_err(|_| io::Error::other("system CSPRNG failed to generate transfer token"))?;
     Ok(token)
 }
 
@@ -237,6 +240,7 @@ impl Hub {
                 ..State::default()
             }),
             next: AtomicU64::new(1),
+            active_handlers: AtomicUsize::new(0),
             handle: handle.clone(),
             #[cfg(test)]
             closed_delay: Mutex::new(Duration::ZERO),
@@ -423,14 +427,7 @@ impl Hub {
 
     /// Transfers with a live handler, for tests and metrics.
     pub fn handlers(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .transfers
-            .values()
-            .filter(|entry| entry.queues.lock().unwrap().attached)
-            .count()
+        self.inner.active_handlers.load(Ordering::Relaxed)
     }
 }
 
@@ -512,6 +509,7 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
             return;
         }
         entry.queues.lock().unwrap().attached = true;
+        inner.active_handlers.fetch_add(1, Ordering::Relaxed);
         (transfer, entry)
     };
     let mut stopped = entry.stopped.subscribe();
@@ -553,6 +551,7 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
         tokio::time::sleep(delay).await;
     }
     entry.queues.lock().unwrap().attached = false;
+    inner.active_handlers.fetch_sub(1, Ordering::Relaxed);
     if let End::Failed(reason) = result {
         let _ = inner.events.send(Event::Failed { transfer, reason });
     }
@@ -637,6 +636,70 @@ async fn open_rdma(
     Ok(pair)
 }
 
+/// Filter a packed window manifest in place for a transfer leg (`rank = None` for
+/// unsliced `world == 1`, `Some(r)` for rank `r` of a multi-rank leg) and coalesce
+/// adjacent non-empty units into contiguous `(offset, length)` byte spans in `runs`.
+/// Preserves `flare_selene::shared::packed::leg_units` offset accumulation and
+/// overflow-truncation semantics without cloning `PackedUnit`s or allocating `Vec`s.
+fn prepare_packed_leg(
+    mut manifest: flare_selene::shared::wire::PackedWindow,
+    rank: Option<u32>,
+    runs: &mut Vec<(u64, u64)>,
+) -> (u64, flare_selene::shared::wire::PackedWindow, bool) {
+    runs.clear();
+    let Some(target_rank) = rank else {
+        let mut offset = 0u64;
+        let mut valid_len = manifest.units.len();
+        for (idx, u) in manifest.units.iter().enumerate() {
+            match offset.checked_add(u.stored_length) {
+                Some(next) => offset = next,
+                None => {
+                    valid_len = idx;
+                    break;
+                }
+            }
+        }
+        if valid_len < manifest.units.len() {
+            manifest.units.truncate(valid_len);
+        }
+        if offset > 0 {
+            runs.push((0, offset));
+        }
+        let had_any = !manifest.units.is_empty();
+        return (offset, manifest, had_any);
+    };
+
+    let mut offset = 0u64;
+    let mut total = 0u64;
+    let mut overflowed = false;
+    manifest.units.retain(|u| {
+        if overflowed {
+            return false;
+        }
+        let at = offset;
+        let Some(next) = at.checked_add(u.stored_length) else {
+            overflowed = true;
+            return false;
+        };
+        offset = next;
+        if target_rank == u.stored_rank || u.replicas.contains(&target_rank) {
+            let len = u.stored_length;
+            total += len;
+            if len > 0 {
+                match runs.last_mut() {
+                    Some((start, rlen)) if *start + *rlen == at => *rlen += len,
+                    _ => runs.push((at, len)),
+                }
+            }
+            true
+        } else {
+            false
+        }
+    });
+    let had_any = !manifest.units.is_empty();
+    (total, manifest, had_any)
+}
+
 async fn send_windows(
     inner: &Inner,
     transfer: u64,
@@ -644,6 +707,8 @@ async fn send_windows(
     conn: &mut Box<dyn Conn>,
     mut rdma: Option<&mut Box<dyn Pair>>,
 ) -> io::Result<()> {
+    let mut packed_runs: Vec<(u64, u64)> = Vec::new();
+    let mut gather_scratch: Vec<u8> = Vec::new();
     loop {
         let next = {
             let mut queues = entry.queues.lock().unwrap();
@@ -666,18 +731,16 @@ async fn send_windows(
             let _ = timeout(GOODBYE, conn.shutdown()).await;
             return Ok(());
         };
-        if let Some(manifest) = &window.packed {
+        if let Some(manifest) = window.packed {
             let rank = entry
                 .slicing
                 .as_ref()
                 .filter(|(layout, _)| layout.world() > 1)
                 .map(|(_, r)| *r as u32);
-            let parts: Vec<_> = flare_selene::shared::packed::leg_units(manifest, rank).collect();
+            let (leg_length, units, had_any) =
+                prepare_packed_leg(manifest, rank, &mut packed_runs);
             let mut shape = window.shape;
-            shape.length = parts.iter().map(|(_, u)| u.stored_length).sum();
-            let units = flare_selene::shared::wire::PackedWindow {
-                units: parts.iter().map(|(_, u)| (*u).clone()).collect(),
-            };
+            shape.length = leg_length;
             if let Some(channel) = rdma.as_mut() {
                 let ToManager::Credit { offset, length } = within(
                     IO_TIMEOUT,
@@ -691,36 +754,9 @@ async fn send_windows(
                 if shape.length > length || !offset.is_multiple_of(4096) {
                     return Err(invalid("a window does not fit the slot the instance lent"));
                 }
-                // Coalesce contiguous runs of `parts` and RDMA-write each run into the lent slot
-                // at `offset + dst_cursor` (1 write when world == 1; exact rank gather when world > 1).
+                // Coalesced contiguous runs (1 write when world == 1; exact rank gather when world > 1).
                 let mut dst_cursor = 0u64;
-                let mut run: Option<(u64, u64)> = None;
-                for &(at, u) in &parts {
-                    let len = u.stored_length;
-                    if len == 0 {
-                        continue;
-                    }
-                    match run {
-                        Some((start, rlen)) if start + rlen == at => {
-                            run = Some((start, rlen + len));
-                        }
-                        Some((start, rlen)) => {
-                            channel.write(
-                                window.region,
-                                window.offset + start,
-                                rlen,
-                                offset + dst_cursor,
-                            )?;
-                            rdma_done(channel).await?;
-                            dst_cursor += rlen;
-                            run = Some((at, len));
-                        }
-                        None => {
-                            run = Some((at, len));
-                        }
-                    }
-                }
-                if let Some((start, rlen)) = run {
+                for &(start, rlen) in &packed_runs {
                     channel.write(
                         window.region,
                         window.offset + start,
@@ -728,6 +764,7 @@ async fn send_windows(
                         offset + dst_cursor,
                     )?;
                     rdma_done(channel).await?;
+                    dst_cursor += rlen;
                 }
                 within(IO_TIMEOUT, "the instance stopped reading", async {
                     ToInstance::Window(Window::packed_in_slot(shape, units, offset))
@@ -742,12 +779,17 @@ async fn send_windows(
                     ToInstance::Window(Window::packed(shape, units))
                         .write(conn)
                         .await?;
-                    for (at, u) in parts {
+                    if packed_runs.is_empty() && had_any {
+                        // SAFETY: zero-length bounds check preserves validation when all units are empty.
+                        let _ =
+                            unsafe { inner.regions.bytes_read(window.region, window.offset, 0)? };
+                    }
+                    for &(start, rlen) in &packed_runs {
                         // SAFETY: the granted extent stays immutable until this handler fences.
                         let data = unsafe {
                             inner
                                 .regions
-                                .bytes_read(window.region, window.offset + at, u.stored_length)?
+                                .bytes_read(window.region, window.offset + start, rlen)?
                         };
                         conn.write_all(data).await?;
                     }
@@ -782,7 +824,6 @@ async fn send_windows(
             NO_SLOT
         };
         // SAFETY: the handler owns this window until `Closed`; the slice is only read.
-        let packed;
         let payload: &[u8] = if slot != NO_SLOT {
             &[]
         } else {
@@ -805,12 +846,14 @@ async fn send_windows(
                             layout.window_bytes(pages, row),
                         )?
                     };
-                    let mut bytes = vec![0u8; window.shape.length as usize];
+                    let len = window.shape.length as usize;
+                    if gather_scratch.len() < len {
+                        gather_scratch.resize(len, 0);
+                    }
                     layout
-                        .gather(*rank, whole, pages, row, &mut bytes)
+                        .gather(*rank, whole, pages, row, &mut gather_scratch[..len])
                         .map_err(|error| invalid(error.to_string()))?;
-                    packed = bytes;
-                    &packed
+                    &gather_scratch[..len]
                 }
             }
         };
@@ -872,24 +915,29 @@ async fn receive_windows(
     let (mut reader, mut writer) = tokio::io::split(conn);
     let (expect, mut expected) = mpsc::unbounded_channel::<GrantOut>();
     let writing = async {
+        let mut grants = Vec::new();
         loop {
-            let grants: Vec<GrantOut> = entry.queues.lock().unwrap().grants.drain(..).collect();
+            {
+                let mut queues = entry.queues.lock().unwrap();
+                grants.extend(queues.grants.drain(..));
+            }
             if grants.is_empty() {
                 entry.wake.notified().await;
                 continue;
             }
-            for grant in grants {
-                // Tell the reader first: the instance may answer before this write returns.
-                let _ = expect.send(grant);
-                within(IO_TIMEOUT, "the instance stopped reading", async {
+            within(IO_TIMEOUT, "the instance stopped reading", async {
+                for grant in grants.drain(..) {
+                    // Tell the reader first: the instance may answer before this write returns.
+                    let _ = expect.send(grant);
                     ToInstance::Grant(grant.shape).write(&mut writer).await?;
-                    writer.flush().await
-                })
-                .await?;
-            }
+                }
+                writer.flush().await
+            })
+            .await?;
         }
     };
     let reading = async {
+        let mut scatter_scratch: Vec<u8> = Vec::new();
         while let Some(grant) = expected.recv().await {
             let frame = within(
                 IO_TIMEOUT,
@@ -934,21 +982,25 @@ async fn receive_windows(
                     if grant.shape.length != layout.slice_bytes(*rank, pages, row) {
                         return Err(invalid("a rank window's length is not its slice's"));
                     }
-                    let mut packed = vec![0u8; grant.shape.length as usize];
+                    let len = grant.shape.length as usize;
+                    if scatter_scratch.len() < len {
+                        scatter_scratch.resize(len, 0);
+                    }
+                    let buf = &mut scatter_scratch[..len];
                     within(
                         IO_TIMEOUT,
                         "the instance stopped writing",
-                        reader.read_exact(&mut packed),
+                        reader.read_exact(buf),
                     )
                     .await?;
-                    let (base, len) = inner.regions.ptr_mut(
+                    let (base, region_len) = inner.regions.ptr_mut(
                         grant.region,
                         grant.offset,
                         layout.window_bytes(pages, row),
                     )?;
                     // SAFETY: the put owns the granted window until fenced, and each rank
-                    // writes only its own disjoint slices within `base..base + len`.
-                    unsafe { layout.scatter_disjoint(*rank, base, len, pages, row, &packed) }
+                    // writes only its own disjoint slices within `base..base + region_len`.
+                    unsafe { layout.scatter_disjoint(*rank, base, region_len, pages, row, buf) }
                         .map_err(|error| invalid(error.to_string()))?;
                 }
             }
@@ -1895,6 +1947,700 @@ mod tests {
             assert_eq!(moved.windows, [0, 1]);
             assert_eq!(moved.bytes, [0, payload.len() as u64]);
         });
+    }
+
+    fn reference_prepare_packed_leg(
+        manifest: &flare_selene::shared::wire::PackedWindow,
+        rank: Option<u32>,
+    ) -> (
+        u64,
+        flare_selene::shared::wire::PackedWindow,
+        Vec<(u64, u64)>,
+        bool,
+    ) {
+        let parts: Vec<_> = flare_selene::shared::packed::leg_units(manifest, rank).collect();
+        let total = parts.iter().map(|(_, u)| u.stored_length).sum();
+        let units = flare_selene::shared::wire::PackedWindow {
+            units: parts.iter().map(|(_, u)| (*u).clone()).collect(),
+        };
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut run: Option<(u64, u64)> = None;
+        for &(at, u) in &parts {
+            let len = u.stored_length;
+            if len == 0 {
+                continue;
+            }
+            match run {
+                Some((start, rlen)) if start + rlen == at => {
+                    run = Some((start, rlen + len));
+                }
+                Some((start, rlen)) => {
+                    runs.push((start, rlen));
+                    run = Some((at, len));
+                }
+                None => run = Some((at, len)),
+            }
+        }
+        if let Some(r) = run {
+            runs.push(r);
+        }
+        (total, units, runs, !parts.is_empty())
+    }
+
+    #[test]
+    fn packed_leg_preparation_stream_coalescing_reused_scratch_and_handlers_match_reference() {
+        use flare_selene::shared::wire::{PackedUnit, PackedWindow};
+
+        // 1. Differential parity of `prepare_packed_leg` across world=1, multi-rank with
+        //    replicas/gaps, zero-length units, empty manifests, and u64::MAX overflow truncation.
+        let mut units = Vec::new();
+        for i in 0..48u32 {
+            let len = if i % 11 == 0 {
+                0
+            } else {
+                256 + u64::from((i * 37) % 1024)
+            };
+            let stored_rank = match i % 6 {
+                0 | 1 => 0,
+                2 | 3 => 1,
+                4 => 2,
+                _ => 3,
+            };
+            let replicas = if i % 7 == 0 && stored_rank != 1 {
+                vec![1]
+            } else if i % 13 == 0 && stored_rank != 2 {
+                vec![2, 3]
+            } else {
+                Vec::new()
+            };
+            units.push(PackedUnit {
+                kind: 0,
+                logical_index: u64::from(i),
+                original_length: 4096,
+                stored_length: len,
+                representation: 1,
+                stored_rank,
+                replicas,
+                stored_crc: i.wrapping_mul(17),
+                original_crc: i.wrapping_mul(31),
+                profile: vec![(i & 0xff) as u8; 32],
+                ..Default::default()
+            });
+        }
+        let mixed_manifest = PackedWindow { units };
+        let empty_manifest = PackedWindow { units: Vec::new() };
+        let zero_only_manifest = PackedWindow {
+            units: vec![
+                PackedUnit {
+                    stored_rank: 0,
+                    stored_length: 0,
+                    ..Default::default()
+                },
+                PackedUnit {
+                    stored_rank: 1,
+                    stored_length: 0,
+                    ..Default::default()
+                },
+            ],
+        };
+        let overflow_manifest = PackedWindow {
+            units: vec![
+                PackedUnit {
+                    stored_rank: 0,
+                    stored_length: u64::MAX - 16,
+                    ..Default::default()
+                },
+                PackedUnit {
+                    stored_rank: 1,
+                    stored_length: 16,
+                    ..Default::default()
+                },
+                PackedUnit {
+                    stored_rank: 1,
+                    stored_length: 32,
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let mut runs = Vec::new();
+        for manifest in [
+            &mixed_manifest,
+            &empty_manifest,
+            &zero_only_manifest,
+            &overflow_manifest,
+        ] {
+            for rank in [None, Some(0), Some(1), Some(2), Some(3)] {
+                let (ref_len, ref_win, ref_runs, ref_any) =
+                    reference_prepare_packed_leg(manifest, rank);
+                let (got_len, got_win, got_any) =
+                    prepare_packed_leg(manifest.clone(), rank, &mut runs);
+                assert_eq!(got_len, ref_len, "length mismatch for rank={rank:?}");
+                assert_eq!(got_win, ref_win, "manifest mismatch for rank={rank:?}");
+                assert_eq!(runs, ref_runs, "runs mismatch for rank={rank:?}");
+                assert_eq!(got_any, ref_any, "had_any mismatch for rank={rank:?}");
+            }
+        }
+
+        // 2. CSPRNG tokens are non-zero and distinct.
+        let mut tokens = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let t = random_token().unwrap();
+            assert_ne!(t, [0u8; TOKEN_BYTES]);
+            assert!(tokens.insert(t));
+        }
+
+        // 3. End-to-end TCP packed stream coalescing (unsliced world=1 and sliced world=4 rank=1),
+        //    reused gather/scatter scratch across varying window sizes, batched grants, and O(1) handlers().
+        bounded(async {
+            let regions = regions();
+            let (hub, mut events, address) = start(regions.clone(), None);
+            assert_eq!(hub.handlers(), 0);
+
+            // Populate arena with exact bytes for `mixed_manifest`.
+            let total_bytes: usize = mixed_manifest
+                .units
+                .iter()
+                .map(|u| u.stored_length as usize)
+                .sum();
+            let source_bytes: Vec<u8> = (0..total_bytes)
+                .map(|i| ((i * 29 + 7) % 251) as u8)
+                .collect();
+            fill(&regions, Region::Arena, 4096, &source_bytes);
+
+            // 3a. Unsliced packed stream (world=1 -> single coalesced write).
+            let (t_w1, tok_w1) = hub.open(Kind::Get).unwrap();
+            let mut conn_w1 = connect(&address, &tok_w1).await;
+            while hub.handlers() != 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            hub.push_window(
+                t_w1,
+                WindowOut {
+                    packed: Some(mixed_manifest.clone()),
+                    shape: Shape {
+                        index: 0,
+                        record: 0,
+                        first_page: 0,
+                        page_count: 4,
+                        row: false,
+                        length: total_bytes as u64,
+                    },
+                    page_xxh3: Vec::new(),
+                    row_xxh3: 0,
+                    region: Region::Arena,
+                    offset: 4096,
+                },
+            );
+            hub.finish(t_w1);
+            let ToInstance::Window(win) = ToInstance::read(&mut conn_w1, 64).await.unwrap() else {
+                panic!("expected packed window");
+            };
+            assert_eq!(win.shape.length, total_bytes as u64);
+            assert_eq!(win.packed.as_ref(), Some(&mixed_manifest));
+            let mut got = vec![0u8; total_bytes];
+            conn_w1.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, source_bytes);
+            assert_eq!(
+                ToInstance::read(&mut conn_w1, 64).await.unwrap(),
+                ToInstance::End
+            );
+            assert!(matches!(
+                next(&mut events).await,
+                Event::Sent { transfer, index: 0 } if transfer == t_w1
+            ));
+            assert!(matches!(
+                next(&mut events).await,
+                Event::Closed { transfer } if transfer == t_w1
+            ));
+            assert_eq!(hub.handlers(), 0);
+
+            // 3b. Multi-rank packed stream (world=4, rank=1 -> coalesced runs with replicas + gaps).
+            let layout4 = rank_layout(4);
+            let (t_r1, tok_r1) = hub.open_rank(Kind::Get, layout4, 1).unwrap();
+            let mut conn_r1 = connect(&address, &tok_r1).await;
+            hub.push_window(
+                t_r1,
+                WindowOut {
+                    packed: Some(mixed_manifest.clone()),
+                    shape: Shape {
+                        index: 0,
+                        record: 0,
+                        first_page: 0,
+                        page_count: 4,
+                        row: false,
+                        length: total_bytes as u64,
+                    },
+                    page_xxh3: Vec::new(),
+                    row_xxh3: 0,
+                    region: Region::Arena,
+                    offset: 4096,
+                },
+            );
+            hub.finish(t_r1);
+            let (exp_len, exp_win, exp_runs, _) =
+                reference_prepare_packed_leg(&mixed_manifest, Some(1));
+            let mut exp_bytes = Vec::with_capacity(exp_len as usize);
+            for (start, len) in exp_runs {
+                exp_bytes.extend_from_slice(&source_bytes[start as usize..(start + len) as usize]);
+            }
+            let ToInstance::Window(win) = ToInstance::read(&mut conn_r1, 64).await.unwrap() else {
+                panic!("expected rank-1 packed window");
+            };
+            assert_eq!(win.shape.length, exp_len);
+            assert_eq!(win.packed.as_ref(), Some(&exp_win));
+            let mut got_r1 = vec![0u8; exp_len as usize];
+            conn_r1.read_exact(&mut got_r1).await.unwrap();
+            assert_eq!(got_r1, exp_bytes);
+            assert_eq!(
+                ToInstance::read(&mut conn_r1, 64).await.unwrap(),
+                ToInstance::End
+            );
+            assert!(matches!(
+                next(&mut events).await,
+                Event::Sent { transfer, index: 0 } if transfer == t_r1
+            ));
+            assert!(matches!(
+                next(&mut events).await,
+                Event::Closed { transfer } if transfer == t_r1
+            ));
+
+            // 3c. Multi-window sliced Get and Put with varying sizes (small -> large -> small -> large)
+            //     verifying reused gather_scratch / scatter_scratch and batched grant flush.
+            let layout2 = rank_layout(2);
+            let specs = [(1u32, false), (4u32, true), (2u32, false), (4u32, true)];
+            let mut window_offsets = Vec::new();
+            let mut cursor = 0u64;
+            let mut expected_whole = Vec::new();
+            for (idx, &(pages, row)) in specs.iter().enumerate() {
+                let wlen = layout2.window_bytes(pages, row) as usize;
+                let data: Vec<u8> = (0..wlen)
+                    .map(|j| (((idx + 1) * 41 + j * 13) % 251) as u8)
+                    .collect();
+                fill(&regions, Region::Staging, cursor, &data);
+                window_offsets.push((cursor, wlen));
+                expected_whole.push(data);
+                cursor += wlen as u64;
+            }
+
+            // Sliced Get across all 4 varying-size windows on rank 0 and rank 1.
+            let mut gathered_per_rank = [Vec::new(), Vec::new()];
+            for rank in 0..2usize {
+                let (t_get, tok_get) = hub.open_rank(Kind::Get, layout2.clone(), rank).unwrap();
+                let mut conn = connect(&address, &tok_get).await;
+                for (idx, &(pages, row)) in specs.iter().enumerate() {
+                    let slen = layout2.slice_bytes(rank, pages, row);
+                    hub.push_window(
+                        t_get,
+                        WindowOut {
+                            packed: None,
+                            shape: Shape {
+                                index: idx as u32,
+                                record: 0,
+                                first_page: 0,
+                                page_count: pages,
+                                row,
+                                length: slen,
+                            },
+                            page_xxh3: vec![(idx + 1) as u64; pages as usize],
+                            row_xxh3: u64::from(row),
+                            region: Region::Staging,
+                            offset: window_offsets[idx].0,
+                        },
+                    );
+                }
+                hub.finish(t_get);
+                for (idx, &(pages, row)) in specs.iter().enumerate() {
+                    let ToInstance::Window(win) = ToInstance::read(&mut conn, 64).await.unwrap()
+                    else {
+                        panic!("expected sliced window {idx}");
+                    };
+                    let slen = layout2.slice_bytes(rank, pages, row) as usize;
+                    assert_eq!(win.shape.length as usize, slen);
+                    let mut buf = vec![0u8; slen];
+                    conn.read_exact(&mut buf).await.unwrap();
+                    let mut ref_buf = vec![0u8; slen];
+                    layout2
+                        .gather(rank, &expected_whole[idx], pages, row, &mut ref_buf)
+                        .unwrap();
+                    assert_eq!(buf, ref_buf, "gather mismatch rank={rank} win={idx}");
+                    gathered_per_rank[rank].push(buf);
+                }
+                assert_eq!(
+                    ToInstance::read(&mut conn, 64).await.unwrap(),
+                    ToInstance::End
+                );
+                for idx in 0..specs.len() {
+                    assert!(matches!(
+                        next(&mut events).await,
+                        Event::Sent { transfer, index } if transfer == t_get && index == idx as u32
+                    ));
+                }
+                assert!(matches!(
+                    next(&mut events).await,
+                    Event::Closed { transfer } if transfer == t_get
+                ));
+            }
+
+            // Sliced Put reassembling all 4 varying-size windows into Region::Arena with batched grants.
+            fill(&regions, Region::Arena, 0, &vec![0u8; cursor as usize]);
+            let mut put_transfers = Vec::new();
+            let mut put_conns = Vec::new();
+            for rank in 0..2usize {
+                let (t_put, tok_put) = hub.open_rank(Kind::Put, layout2.clone(), rank).unwrap();
+                let conn = connect(&address, &tok_put).await;
+                // Push all 4 grants before waking/reading so the batched grant flush executes.
+                for (idx, &(pages, row)) in specs.iter().enumerate() {
+                    let slen = layout2.slice_bytes(rank, pages, row);
+                    hub.push_grant(
+                        t_put,
+                        GrantOut {
+                            shape: Shape {
+                                index: idx as u32,
+                                record: 0,
+                                first_page: 0,
+                                page_count: pages,
+                                row,
+                                length: slen,
+                            },
+                            region: Region::Arena,
+                            offset: window_offsets[idx].0,
+                            packed: false,
+                        },
+                    );
+                }
+                put_transfers.push(t_put);
+                put_conns.push(conn);
+            }
+            for rank in 0..2usize {
+                for (idx, &(pages, row)) in specs.iter().enumerate() {
+                    let ToInstance::Grant(g) =
+                        ToInstance::read(&mut put_conns[rank], 64).await.unwrap()
+                    else {
+                        panic!("expected grant {idx}");
+                    };
+                    assert_eq!(g.index, idx as u32);
+                    ToManager::Filled {
+                        index: idx as u32,
+                        row_xxh3: row.then_some(7),
+                        page_xxh3: vec![3; pages as usize],
+                    }
+                    .write(&mut put_conns[rank])
+                    .await
+                    .unwrap();
+                    put_conns[rank]
+                        .write_all(&gathered_per_rank[rank][idx])
+                        .await
+                        .unwrap();
+                }
+                put_conns[rank].flush().await.unwrap();
+            }
+            let mut filled_count = 0usize;
+            while filled_count < specs.len() * 2 {
+                if matches!(next(&mut events).await, Event::Filled { .. }) {
+                    filled_count += 1;
+                }
+            }
+            for &t_put in &put_transfers {
+                if !hub.stop(t_put) {
+                    assert!(matches!(
+                        next(&mut events).await,
+                        Event::Closed { transfer } if transfer == t_put
+                    ));
+                }
+            }
+            assert_eq!(hub.handlers(), 0);
+            for (idx, &(off, wlen)) in window_offsets.iter().enumerate() {
+                // SAFETY: all put handlers are fenced and closed above.
+                let assembled = unsafe {
+                    regions
+                        .bytes_read(Region::Arena, off, wlen as u64)
+                        .unwrap()
+                };
+                assert_eq!(
+                    assembled,
+                    &expected_whole[idx][..],
+                    "scattered window {idx} mismatch"
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_channel_packed_leg_token_and_stream_ab() {
+        use flare_selene::shared::wire::{PackedUnit, PackedWindow};
+        use std::hint::black_box;
+        use std::io::Read as _;
+        use std::time::Instant;
+
+        // 1. random_token: old /dev/urandom open+read+close vs cached SystemRandom (2,000 iters).
+        let tok_iters = 2_000usize;
+        let mut base_ms = [0.0f64; 3];
+        let mut opt_ms = [0.0f64; 3];
+        for run in 0..3 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..tok_iters {
+                let mut token = [0u8; TOKEN_BYTES];
+                std::fs::File::open("/dev/urandom")
+                    .unwrap()
+                    .read_exact(&mut token)
+                    .unwrap();
+                acc = acc.wrapping_add(u64::from(token[0]));
+            }
+            black_box(acc);
+            base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..tok_iters {
+                let token = random_token().unwrap();
+                acc = acc.wrapping_add(u64::from(token[0]));
+            }
+            black_box(acc);
+            opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+        }
+        base_ms.sort_by(|a, b| a.total_cmp(b));
+        opt_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "random_token ({} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x",
+            tok_iters,
+            base_ms[1],
+            base_ms[0],
+            base_ms[2],
+            opt_ms[1],
+            opt_ms[0],
+            opt_ms[2],
+            base_ms[1] / opt_ms[1],
+        );
+
+        // 2. prepare_packed_leg (world=1 and world=4 rank=1, 256 units/window, 2,000 iters).
+        let base_manifest = PackedWindow {
+            units: (0..256u32)
+                .map(|i| PackedUnit {
+                    kind: 0,
+                    logical_index: u64::from(i),
+                    original_length: 4096,
+                    stored_length: 1024 + u64::from((i * 17) % 1024),
+                    representation: 1,
+                    stored_rank: (i / 4) % 4,
+                    replicas: if i % 16 == 0 { vec![1] } else { Vec::new() },
+                    stored_crc: i,
+                    original_crc: i ^ 0x55,
+                    profile: vec![3u8; 32],
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let prep_iters = 2_000usize;
+        for (label, rank) in [("world1_256u", None), ("world4_rank1_256u", Some(1u32))] {
+            let mut b_ms = [0.0f64; 3];
+            let mut o_ms = [0.0f64; 3];
+            let mut b_chk = 0u64;
+            let mut o_chk = 0u64;
+            let mut runs = Vec::new();
+            for run in 0..3 {
+                // Pre-clone manifests outside the timed region so we measure pure leg prep, not fixture setup.
+                let base_inputs: Vec<PackedWindow> =
+                    (0..prep_iters).map(|_| base_manifest.clone()).collect();
+                let opt_inputs: Vec<PackedWindow> =
+                    (0..prep_iters).map(|_| base_manifest.clone()).collect();
+
+                let t0 = Instant::now();
+                let mut acc = 0u64;
+                for m in base_inputs {
+                    let (len, win, r, _) = reference_prepare_packed_leg(black_box(&m), rank);
+                    acc = acc.wrapping_add(len + win.units.len() as u64 + r.len() as u64);
+                }
+                b_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+                b_chk = acc;
+
+                let t1 = Instant::now();
+                let mut acc = 0u64;
+                for m in opt_inputs {
+                    let (len, win, _) = prepare_packed_leg(black_box(m), rank, &mut runs);
+                    acc = acc.wrapping_add(len + win.units.len() as u64 + runs.len() as u64);
+                }
+                o_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+                o_chk = acc;
+            }
+            assert_eq!(b_chk, o_chk);
+            b_ms.sort_by(|a, b| a.total_cmp(b));
+            o_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "prepare_packed_leg[{}] ({} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+                label,
+                prep_iters,
+                b_ms[1],
+                b_ms[0],
+                b_ms[2],
+                o_ms[1],
+                o_ms[0],
+                o_ms[2],
+                b_ms[1] / o_ms[1],
+                o_chk,
+            );
+        }
+
+        // 3. Packed stream loopback TCP writes: per-unit write_all (256 syscalls/window) vs
+        //    coalesced contiguous-run write_all (1 syscall/window) over 64 windows.
+        bounded(async {
+            let total_bytes: usize = base_manifest
+                .units
+                .iter()
+                .map(|u| u.stored_length as usize)
+                .sum();
+            let payload: Vec<u8> = (0..total_bytes).map(|i| (i % 251) as u8).collect();
+            let windows = 64usize;
+            let mut b_ms = [0.0f64; 3];
+            let mut o_ms = [0.0f64; 3];
+            let mut b_chk = 0u64;
+            let mut o_chk = 0u64;
+
+            for run in 0..3 {
+                // Baseline: 256 per-unit write_all calls per window over TCP_NODELAY loopback.
+                {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let reader_task = tokio::spawn(async move {
+                        let (mut sock, _) = listener.accept().await.unwrap();
+                        let _ = sock.set_nodelay(true);
+                        let mut buf = vec![0u8; total_bytes];
+                        let mut chk = 0u64;
+                        for _ in 0..windows {
+                            sock.read_exact(&mut buf).await.unwrap();
+                            chk = chk
+                                .wrapping_add(u64::from(buf[0]) + u64::from(buf[total_bytes - 1]));
+                        }
+                        chk
+                    });
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    let _ = client.set_nodelay(true);
+                    let t0 = Instant::now();
+                    for _ in 0..windows {
+                        let parts: Vec<_> =
+                            flare_selene::shared::packed::leg_units(&base_manifest, None).collect();
+                        for (at, u) in parts {
+                            let s = at as usize;
+                            let e = s + u.stored_length as usize;
+                            client.write_all(&payload[s..e]).await.unwrap();
+                        }
+                        client.flush().await.unwrap();
+                    }
+                    b_chk = reader_task.await.unwrap();
+                    b_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+                }
+
+                // Optimized: coalesced contiguous run (1 write_all per window).
+                {
+                    let opt_manifests: Vec<PackedWindow> =
+                        (0..windows).map(|_| base_manifest.clone()).collect();
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let reader_task = tokio::spawn(async move {
+                        let (mut sock, _) = listener.accept().await.unwrap();
+                        let _ = sock.set_nodelay(true);
+                        let mut buf = vec![0u8; total_bytes];
+                        let mut chk = 0u64;
+                        for _ in 0..windows {
+                            sock.read_exact(&mut buf).await.unwrap();
+                            chk = chk
+                                .wrapping_add(u64::from(buf[0]) + u64::from(buf[total_bytes - 1]));
+                        }
+                        chk
+                    });
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    let _ = client.set_nodelay(true);
+                    let mut runs = Vec::new();
+                    let t1 = Instant::now();
+                    for m in opt_manifests {
+                        let (_, _, _) = prepare_packed_leg(m, None, &mut runs);
+                        for &(start, rlen) in &runs {
+                            let s = start as usize;
+                            let e = s + rlen as usize;
+                            client.write_all(&payload[s..e]).await.unwrap();
+                        }
+                        client.flush().await.unwrap();
+                    }
+                    o_chk = reader_task.await.unwrap();
+                    o_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+            assert_eq!(b_chk, o_chk);
+            b_ms.sort_by(|a, b| a.total_cmp(b));
+            o_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "packed_stream_tcp[world1_256u_x_{}w] ({} KiB/win): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+                windows,
+                total_bytes / 1024,
+                b_ms[1],
+                b_ms[0],
+                b_ms[2],
+                o_ms[1],
+                o_ms[0],
+                o_ms[2],
+                b_ms[1] / o_ms[1],
+                o_chk,
+            );
+        });
+
+        // 4. Sliced rank gather scratch reuse (4 ranks, 128 pages/window = 1 MiB slice, 128 windows).
+        let layout = rank_layout(4);
+        let pages = 128u32;
+        let row = true;
+        let wlen = layout.window_bytes(pages, row) as usize;
+        let slen = layout.slice_bytes(1, pages, row) as usize;
+        let whole: Vec<u8> = (0..wlen).map(|i| ((i * 7) % 251) as u8).collect();
+        let g_iters = 128usize;
+        let mut g_base_ms = [0.0f64; 3];
+        let mut g_opt_ms = [0.0f64; 3];
+        let mut g_base_chk = 0u64;
+        let mut g_opt_chk = 0u64;
+        for run in 0..3 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..g_iters {
+                let mut bytes = vec![0u8; slen];
+                layout
+                    .gather(1, black_box(&whole), pages, row, &mut bytes)
+                    .unwrap();
+                acc = acc.wrapping_add(u64::from(bytes[0]) + u64::from(bytes[slen - 1]));
+            }
+            g_base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+            g_base_chk = acc;
+
+            let t1 = Instant::now();
+            let mut acc = 0u64;
+            let mut scratch = Vec::new();
+            for _ in 0..g_iters {
+                if scratch.len() < slen {
+                    scratch.resize(slen, 0);
+                }
+                layout
+                    .gather(1, black_box(&whole), pages, row, &mut scratch[..slen])
+                    .unwrap();
+                acc = acc.wrapping_add(u64::from(scratch[0]) + u64::from(scratch[slen - 1]));
+            }
+            g_opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+            g_opt_chk = acc;
+        }
+        assert_eq!(g_base_chk, g_opt_chk);
+        g_base_ms.sort_by(|a, b| a.total_cmp(b));
+        g_opt_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "sliced_gather_scratch[{}KiB_x_{}w]: base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+            slen / 1024,
+            g_iters,
+            g_base_ms[1],
+            g_base_ms[0],
+            g_base_ms[2],
+            g_opt_ms[1],
+            g_opt_ms[0],
+            g_opt_ms[2],
+            g_base_ms[1] / g_opt_ms[1],
+            g_opt_chk,
+        );
     }
 
     #[cfg(feature = "rdma")]
