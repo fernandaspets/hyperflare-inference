@@ -275,6 +275,7 @@ impl RequestScheduler {
             };
             let fits = self.free_pages.len() + reclaim_pages >= need_pages
                 && self.free_snapshots.len() + reclaim_snapshots >= snapshots;
+            #[cfg(debug_assertions)]
             debug_assert_eq!(
                 fits,
                 self.cache

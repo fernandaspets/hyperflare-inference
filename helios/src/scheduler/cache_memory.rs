@@ -43,8 +43,11 @@ thread_local! {
 }
 
 /// Reusable scratch buffers for read-only backing, cache-reclaimability, and
-/// snapshot-fit projections. Buffers grow on demand to pool/cache capacity and
-/// stay resident across calls to avoid per-call heap churn.
+/// snapshot-fit projections. All buffers — including `surviving_children` and
+/// `reclaimable` — grow on demand and retain their high-water capacity across
+/// calls to avoid per-call heap churn on fixed-size serving pools. If pool or
+/// cache limits ever become dynamically reconfigurable downward, shrink or
+/// reset these buffers when limits decrease.
 #[derive(Default)]
 pub(super) struct ProjectionScratch {
     available: Vec<bool>,
@@ -3890,6 +3893,12 @@ impl RequestScheduler {
         snapshots: usize,
         skip_free_snapshots: usize,
     ) -> bool {
+        debug_assert!(
+            skip_free_snapshots == 0
+                || (available_pages == self.free_pages.len()
+                    && scratch.retiring_snapshots.is_empty()),
+            "skip_free_snapshots requires zero extra page/snapshot supply beyond self.free_pages"
+        );
         if available_pages < pages {
             return false;
         }

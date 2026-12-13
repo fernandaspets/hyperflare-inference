@@ -12,7 +12,7 @@ use crate::cache::PageId;
 /// Maximum binary buddy order (`2^8 = 256` pages per aligned block).
 const MAX_ORDER: usize = 8;
 
-/// Pages spanned by a single `PagePool` level-2 summary word (`64` `u64`
+/// Pages spanned by a single `PagePool` level-1 summary word (`64` `u64`
 /// availability words × `64` pages/word = `4,096` pages, occupying `512 B` of
 /// order-0 bitset).
 pub(super) const SUMMARY_WORD_PAGES: usize = (u64::BITS as usize) * (u64::BITS as usize);
