@@ -124,6 +124,10 @@ pub fn prepare_image_inputs(
 /// Owned-token fast path for server request preparation: takes `rendered.token_ids`
 /// without cloning on text-only `None` / `Deepseek` / `DeepseekRowMajor` prompts while
 /// preserving exact validation and output parity with [`prepare_image_inputs`].
+///
+/// Destructive contract: on `Ok(_)`, `rendered.token_ids` may have been moved into the
+/// returned [`PreparedInput::tokens`] (leaving `rendered.token_ids` empty on text-only
+/// fast paths); on `Err(_)`, `rendered.token_ids` is preserved intact.
 pub(crate) fn prepare_image_inputs_owned(
     config: &ModelConfig,
     frontend: &Frontend,
@@ -141,24 +145,26 @@ pub(crate) fn prepare_image_inputs_owned(
     {
         return Err("prompt contains an input token outside the prepared frontend contract".into());
     }
-    let prepared = match config.contract.frontend.image_layout {
+    let (prepared, took_tokens) = match config.contract.frontend.image_layout {
         Some(ImageLayoutKind::DeepseekRowMajor) => {
-            crate::frontend::images::layouts::deepseek::prepare_row_major_input_owned(
+            let p = crate::frontend::images::layouts::deepseek::prepare_row_major_input_owned(
                 config.contract.vocabulary,
                 frontend,
                 processor,
                 rendered,
                 &images,
-            )?
+            )?;
+            (p, images.is_empty())
         }
         Some(ImageLayoutKind::Deepseek) => {
-            crate::frontend::images::layouts::deepseek::prepare_input_owned(
+            let p = crate::frontend::images::layouts::deepseek::prepare_input_owned(
                 config.contract.vocabulary,
                 frontend,
                 processor,
                 rendered,
                 &images,
-            )?
+            )?;
+            (p, images.is_empty())
         }
         None => {
             if !images.is_empty() {
@@ -170,20 +176,31 @@ pub(crate) fn prepare_image_inputs_owned(
             } else {
                 vec![]
             };
-            PreparedInput {
-                tokens,
-                token_expansions: vec![],
-                data: PromptData {
-                    positions,
-                    ..Default::default()
+            (
+                PreparedInput {
+                    tokens,
+                    token_expansions: vec![],
+                    data: PromptData {
+                        positions,
+                        ..Default::default()
+                    },
+                    conditioning: vec![],
+                    conditioned_inputs: vec![],
                 },
-                conditioning: vec![],
-                conditioned_inputs: vec![],
-            }
+                true,
+            )
         }
         _ => return prepare_image_inputs(config, frontend, processor, rendered, inputs),
     };
-    finalize_prepared_image_inputs(config, processor, inputs, &images, prepared)
+    match finalize_prepared_image_inputs_or_return(config, processor, inputs, &images, prepared) {
+        Ok(out) => Ok(out),
+        Err((err, prepared)) => {
+            if took_tokens {
+                rendered.token_ids = prepared.tokens;
+            }
+            Err(err)
+        }
+    }
 }
 
 fn finalize_prepared_image_inputs(
@@ -191,29 +208,62 @@ fn finalize_prepared_image_inputs(
     processor: Option<&ImageProcessor>,
     inputs: Vec<crate::frontend::images::ImageInput>,
     images: &[crate::frontend::images::ImageDescription],
-    mut prepared: PreparedInput,
+    prepared: PreparedInput,
 ) -> Result<PreparedInput> {
+    finalize_prepared_image_inputs_or_return(config, processor, inputs, images, prepared)
+        .map_err(|(err, _)| err)
+}
+
+fn finalize_prepared_image_inputs_or_return(
+    config: &ModelConfig,
+    processor: Option<&ImageProcessor>,
+    inputs: Vec<crate::frontend::images::ImageInput>,
+    images: &[crate::frontend::images::ImageDescription],
+    mut prepared: PreparedInput,
+) -> std::result::Result<PreparedInput, (crate::Error, PreparedInput)> {
     if prepared.token_expansions.len() != inputs.len() {
-        return Err("image expansions do not match input descriptions".into());
+        return Err((
+            "image expansions do not match input descriptions".into(),
+            prepared,
+        ));
     }
     if !images.is_empty() {
-        let processor = std::sync::Arc::new(processor.ok_or("image processing is unavailable")?.clone());
+        let processor = match processor {
+            Some(p) => std::sync::Arc::new(p.clone()),
+            None => return Err(("image processing is unavailable".into(), prepared)),
+        };
         let geometry = images.iter().map(|i| i.geometry).collect::<Vec<_>>();
         let mut feature_offset = 0;
         let mut expansion_offset = 0;
-        for ((input, geometry), (original, additional)) in inputs.into_iter().zip(&geometry)
-            .zip(&prepared.token_expansions) {
+        for ((input, geometry), (original, additional)) in inputs
+            .into_iter()
+            .zip(&geometry)
+            .zip(&prepared.token_expansions)
+        {
             let start = original + expansion_offset;
-            prepared.conditioned_inputs.push(crate::frontend::images::PreparedImageInput::new(
-                input, start..start + additional + 1,
-                feature_offset..feature_offset + geometry.tokens, processor.clone(),
-            ));
+            prepared
+                .conditioned_inputs
+                .push(crate::frontend::images::PreparedImageInput::new(
+                    input,
+                    start..start + additional + 1,
+                    feature_offset..feature_offset + geometry.tokens,
+                    processor.clone(),
+                ));
             feature_offset += geometry.tokens;
             expansion_offset += additional;
         }
     }
-    super::validate_prompt_data(config, &prepared.tokens, &prepared.data)?;
-    validate_conditioned_inputs(config, &prepared.tokens, &prepared.data, &prepared.conditioned_inputs)?;
+    if let Err(err) = super::validate_prompt_data(config, &prepared.tokens, &prepared.data) {
+        return Err((err, prepared));
+    }
+    if let Err(err) = validate_conditioned_inputs(
+        config,
+        &prepared.tokens,
+        &prepared.data,
+        &prepared.conditioned_inputs,
+    ) {
+        return Err((err, prepared));
+    }
     Ok(prepared)
 }
 
@@ -533,6 +583,10 @@ mod tests {
     use serde_json::json;
 
     fn image_frontend() -> Frontend {
+        image_frontend_with_defaults(Map::new())
+    }
+
+    fn image_frontend_with_defaults(template_defaults: Map<String, Value>) -> Frontend {
         use crate::frontend::{Asset, FrontendAssets};
         use sha2::{Digest, Sha256};
         static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -557,7 +611,7 @@ mod tests {
         let frontend = Frontend::load(FrontendAssets {
             tokenizer: asset("tokenizer.json", tokenizer.to_string(false).unwrap().as_bytes()),
             tokens: Default::default(), chat_template: Some(asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}")),
-        }, Map::new()).unwrap();
+        }, template_defaults).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         frontend
     }
@@ -1414,8 +1468,104 @@ mod tests {
             assert_eq!(owned_out.data.spans, borrowed_out.data.spans);
             assert!(owned_out.token_expansions.is_empty());
 
-            // 2. Exact error precedence: out-of-vocab beats placeholder-count mismatch even when
-            //    the unmatched placeholder appears earlier in the prompt.
+            // Independent reference oracle implementing DeepSeek image block expansion.
+            let legacy_deepseek_reference =
+                |token_ids: &[u32],
+                 images: &[crate::frontend::images::ImageDescription],
+                 row_major: bool|
+                 -> (
+                    Vec<u32>,
+                    Vec<i32>,
+                    Vec<std::ops::Range<usize>>,
+                    Vec<(usize, usize)>,
+                    Vec<crate::cache::ConditioningEvent>,
+                ) {
+                    let vocabulary = config.contract.vocabulary;
+                    let base = vocabulary as u32;
+                    let mut tokens = Vec::new();
+                    let mut indices = Vec::new();
+                    let mut spans = Vec::new();
+                    let mut token_expansions = Vec::new();
+                    let mut conditioning = Vec::new();
+                    let mut image_index = 0usize;
+                    let mut feature_offset = 0usize;
+                    for (source_index, &token) in token_ids.iter().enumerate() {
+                        if token != placeholder_id {
+                            tokens.push(token);
+                            indices.push(-1);
+                            continue;
+                        }
+                        let source = &images[image_index];
+                        let height = (source.geometry.grid_thw[1] as usize).div_ceil(3);
+                        let width = (source.geometry.grid_thw[2] as usize).div_ceil(3);
+                        let start = tokens.len();
+                        let padding = if row_major {
+                            let mut bt = vec![base];
+                            let mut bi = vec![-1i32];
+                            for row in 0..height {
+                                for col in 0..width {
+                                    bt.push(base + 1);
+                                    bi.push((feature_offset + row * width + col) as i32);
+                                }
+                                bt.push(base + 2);
+                                bi.push(-1);
+                            }
+                            bt.push(base + 3);
+                            bi.push(-1);
+                            tokens.extend(bt);
+                            indices.extend(bi);
+                            0
+                        } else {
+                            let pad = 3 - start % 4;
+                            let mut bt = vec![base + 1; pad];
+                            let mut bi = vec![-1i32; pad];
+                            bt.push(base);
+                            bi.push(-1);
+                            let rows = height.next_multiple_of(2);
+                            for pair in 0..rows / 2 {
+                                for col in 0..=width {
+                                    for row in pair * 2..pair * 2 + 2 {
+                                        let feat = row < height && col < width;
+                                        bt.push(
+                                            base + if row >= height {
+                                                1
+                                            } else if feat {
+                                                2
+                                            } else {
+                                                3
+                                            },
+                                        );
+                                        bi.push(if feat {
+                                            (feature_offset + row * width + col) as i32
+                                        } else {
+                                            -1
+                                        });
+                                    }
+                                }
+                            }
+                            let last = rows / 2 * (width + 1) % 2 * 2;
+                            bt.extend(std::iter::repeat_n(base + 1, last));
+                            bi.extend(std::iter::repeat_n(-1, last));
+                            bt.push(base + 4);
+                            bi.push(-1);
+                            tokens.extend(bt);
+                            indices.extend(bi);
+                            pad
+                        };
+                        spans.push(start + padding..tokens.len());
+                        conditioning.push(crate::cache::ConditioningEvent {
+                            position: start as u64,
+                            identity: source.identity,
+                        });
+                        feature_offset += source.geometry.tokens;
+                        image_index += 1;
+                        token_expansions.push((source_index, tokens.len() - start - 1));
+                    }
+                    (tokens, indices, spans, token_expansions, conditioning)
+                };
+
+            // 2. Exact error precedence + non-destructive error contract: out-of-vocab beats
+            //    placeholder-count mismatch, and failed calls leave `rendered.token_ids` intact.
             let mut both_errors = RenderedPrompt {
                 message_boundaries: vec![],
                 token_ids: vec![placeholder_id, 65, 1000],
@@ -1435,6 +1585,11 @@ mod tests {
             .unwrap()
             .to_string();
             assert!(err.contains("invalid DeepSeek image placeholder or prompt vocabulary"), "{err}");
+            assert_eq!(
+                both_errors.token_ids,
+                vec![placeholder_id, 65, 1000],
+                "{layout:?}: validation error must leave rendered.token_ids intact"
+            );
 
             let mut count_err = RenderedPrompt {
                 message_boundaries: vec![],
@@ -1455,8 +1610,42 @@ mod tests {
             .unwrap()
             .to_string();
             assert!(err.contains("image placeholder count does not match input images"), "{err}");
+            assert_eq!(
+                count_err.token_ids,
+                vec![65, placeholder_id, 66],
+                "{layout:?}: placeholder mismatch must leave rendered.token_ids intact"
+            );
 
-            // 3. Multi-image parity covering adjacent placeholders and all position % 4 phases.
+            // Post-layout finalize error on text-only `None` layout also restores `rendered.token_ids`.
+            let mut none_layout_cfg = config.clone();
+            none_layout_cfg.contract.frontend.image_layout = None;
+            none_layout_cfg.contract.input_vocabulary = 50;
+            let mut finalize_err = RenderedPrompt {
+                message_boundaries: vec![],
+                token_ids: vec![10, 65, 20],
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            assert!(
+                prepare_image_inputs_owned(
+                    &none_layout_cfg,
+                    &frontend,
+                    Some(&processor),
+                    &mut finalize_err,
+                    vec![],
+                )
+                .is_err()
+            );
+            assert_eq!(
+                finalize_err.token_ids,
+                vec![10, 65, 20],
+                "{layout:?}: finalize error must restore moved rendered.token_ids"
+            );
+
+            // 3. Multi-image parity against both borrowed path AND independent legacy reference
+            //    oracle, covering adjacent placeholders and all `position % 4` phases.
             let mut multi_tokens = vec![65, 66, placeholder_id, placeholder_id, 67, placeholder_id, 68];
             multi_tokens.extend(std::iter::repeat_n(69u32, 3));
             multi_tokens.push(placeholder_id);
@@ -1472,6 +1661,14 @@ mod tests {
                     })
                     .collect()
             };
+            let multi_inputs_a = make_inputs();
+            let multi_descs: Vec<_> = multi_inputs_a.iter().map(|i| i.description.clone()).collect();
+            let (ref_tokens, ref_indices, ref_spans, ref_expansions, ref_cond) =
+                legacy_deepseek_reference(
+                    &multi_tokens,
+                    &multi_descs,
+                    layout == ImageLayoutKind::DeepseekRowMajor,
+                );
             let mut multi_owned = RenderedPrompt {
                 message_boundaries: vec![],
                 token_ids: multi_tokens.clone(),
@@ -1493,7 +1690,7 @@ mod tests {
                 &frontend,
                 Some(&processor),
                 &mut multi_owned,
-                make_inputs(),
+                multi_inputs_a,
             )
             .unwrap();
             let b = prepare_image_inputs(
@@ -1505,12 +1702,68 @@ mod tests {
             )
             .unwrap();
             assert_eq!(a.tokens, b.tokens, "{layout:?}");
+            assert_eq!(a.tokens, ref_tokens, "{layout:?}: owned vs independent legacy oracle");
             assert_eq!(a.data.positions, b.data.positions, "{layout:?}");
             assert_eq!(a.data.vision_token_indices, b.data.vision_token_indices, "{layout:?}");
+            assert_eq!(a.data.vision_token_indices, ref_indices, "{layout:?}: indices vs oracle");
             assert_eq!(a.data.spans, b.data.spans, "{layout:?}");
+            assert_eq!(a.data.spans, ref_spans, "{layout:?}: spans vs oracle");
             assert_eq!(a.token_expansions, b.token_expansions, "{layout:?}");
+            assert_eq!(a.token_expansions, ref_expansions, "{layout:?}: expansions vs oracle");
             assert_eq!(a.conditioning, b.conditioning, "{layout:?}");
+            assert_eq!(a.conditioning, ref_cond, "{layout:?}: conditioning vs oracle");
             assert_eq!(a.conditioned_inputs.len(), 4, "{layout:?}");
+
+            // 4. Exact worst-case pre-allocation test (`padding == 3, last == 2` on Deepseek4:
+            //    `64x64` -> `grid_thw=[1,28,28]` -> `height=10, width=10`, `rows/2=5` odd,
+            //    `width+1=11` odd -> `last=2`; placeholder at index 4 (`4 % 4 == 0`) -> `padding=3`).
+            //    Because the replaced placeholder is already counted in `token_ids.len()`,
+            //    `cap = token_ids.len() + rows * (width + 1) + 6` equals `tokens.len()` exactly
+            //    with zero reallocation and zero spare over-allocation.
+            if layout == ImageLayoutKind::Deepseek {
+                let height = (geometry.grid_thw[1] as usize).div_ceil(3);
+                let width = (geometry.grid_thw[2] as usize).div_ceil(3);
+                let rows = height.next_multiple_of(2);
+                assert_eq!(rows / 2 * (width + 1) % 2 * 2, 2, "expected last == 2 geometry");
+                let exact_tokens = vec![65u32, 66, 67, 68, placeholder_id];
+                let expected_cap = exact_tokens.len() + rows * (width + 1) + 6;
+                let image = RgbImage::new(64, 64, vec![7u8; 64 * 64 * 3]).unwrap();
+                let desc = processor.describe_image(&image).unwrap();
+                let mut exact_rendered = RenderedPrompt {
+                    message_boundaries: vec![],
+                    token_ids: exact_tokens.clone(),
+                    text: String::new(),
+                    image_sources: vec![],
+                    image_checkpoint_hints: vec![],
+                    ordinary: vec![],
+                };
+                let out = prepare_image_inputs_owned(
+                    &config,
+                    &frontend,
+                    Some(&processor),
+                    &mut exact_rendered,
+                    vec![ImageInput {
+                        description: desc.clone(),
+                        source: ImageSource::Decoded(std::sync::Arc::new(image)),
+                    }],
+                )
+                .unwrap();
+                let (oracle_tokens, oracle_indices, _, _, _) =
+                    legacy_deepseek_reference(&exact_tokens, &[desc], false);
+                assert_eq!(out.tokens, oracle_tokens);
+                assert_eq!(out.data.vision_token_indices, oracle_indices);
+                assert_eq!(out.tokens.len(), expected_cap, "expected tight padding=3,last=2 len");
+                assert_eq!(
+                    out.tokens.capacity(),
+                    expected_cap,
+                    "tokens Vec must not reallocate on worst-case padding=3, last=2"
+                );
+                assert_eq!(
+                    out.data.vision_token_indices.capacity(),
+                    expected_cap,
+                    "vision_token_indices Vec must not reallocate on worst-case padding=3, last=2"
+                );
+            }
         }
     }
 
@@ -1562,7 +1815,8 @@ mod tests {
         assert!(fast_null.content.tools.is_empty());
         assert!(!opts_null.contains_key("tools"));
 
-        // Absent `tools` matches `prepare_output` fallback.
+        // Absent `tools` matches `prepare_output` fallback (both without and WITH a
+        // non-empty `template_default("tools")` fixture exercising `prompt.rs:354-358`).
         let mut opts_absent = json!({"add_generation_prompt": true})
             .as_object()
             .unwrap()
@@ -1570,6 +1824,48 @@ mod tests {
         let ref_absent = prepare_output(&config, &frontend, &rendered, &messages, &opts_absent, false, &[]).unwrap();
         let fast_absent = prepare_output_taking_options(&config, &frontend, &rendered, &messages, &mut opts_absent, false, &[]).unwrap();
         assert_eq!(fast_absent.content.tools, ref_absent.content.tools);
+
+        let default_tools = json!([
+            {"type": "function", "function": {"name": "default_lookup", "description": "template default tool", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}}
+        ]);
+        let mut defaults = Map::new();
+        defaults.insert("tools".into(), default_tools);
+        let frontend_with_defaults = image_frontend_with_defaults(defaults);
+        assert!(frontend_with_defaults.template_default("tools").is_some());
+
+        // Absent `tools` in options -> picks up `template_default("tools")`.
+        let mut opts_default_absent = json!({"add_generation_prompt": true})
+            .as_object()
+            .unwrap()
+            .clone();
+        let ref_def = prepare_output(&config, &frontend_with_defaults, &rendered, &messages, &opts_default_absent, false, &[]).unwrap();
+        let fast_def = prepare_output_taking_options(&config, &frontend_with_defaults, &rendered, &messages, &mut opts_default_absent, false, &[]).unwrap();
+        assert_eq!(fast_def.content.tools, ref_def.content.tools);
+        assert!(
+            !fast_def.content.tools.is_empty(),
+            "expected template_default(\"tools\") to populate non-empty tools"
+        );
+
+        // Explicit `tools: null` overrides `template_default("tools")` -> empty tools.
+        let mut opts_default_null = json!({"add_generation_prompt": true, "tools": null})
+            .as_object()
+            .unwrap()
+            .clone();
+        let ref_def_null = prepare_output(&config, &frontend_with_defaults, &rendered, &messages, &opts_default_null, false, &[]).unwrap();
+        let fast_def_null = prepare_output_taking_options(&config, &frontend_with_defaults, &rendered, &messages, &mut opts_default_null, false, &[]).unwrap();
+        assert_eq!(fast_def_null.content.tools, ref_def_null.content.tools);
+        assert!(fast_def_null.content.tools.is_empty());
+
+        // Explicit `tools: [...]` overrides `template_default("tools")` and moves out of options.
+        let mut opts_default_override = json!({"add_generation_prompt": true, "tools": tool_list})
+            .as_object()
+            .unwrap()
+            .clone();
+        let ref_def_ov = prepare_output(&config, &frontend_with_defaults, &rendered, &messages, &opts_default_override, false, &[]).unwrap();
+        let fast_def_ov = prepare_output_taking_options(&config, &frontend_with_defaults, &rendered, &messages, &mut opts_default_override, false, &[]).unwrap();
+        assert_eq!(fast_def_ov.content.tools, ref_def_ov.content.tools);
+        assert_ne!(fast_def_ov.content.tools, fast_def.content.tools);
+        assert!(!opts_default_override.contains_key("tools"));
     }
 
     #[test]

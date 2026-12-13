@@ -62,6 +62,27 @@ fn push_image_block(
     padding
 }
 
+enum TokenSource<'a> {
+    Borrowed(&'a [u32]),
+    Owned(&'a mut Vec<u32>),
+}
+
+impl TokenSource<'_> {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Borrowed(tokens) => tokens,
+            Self::Owned(tokens) => tokens.as_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<u32> {
+        match self {
+            Self::Borrowed(tokens) => tokens.to_vec(),
+            Self::Owned(tokens) => std::mem::take(tokens),
+        }
+    }
+}
+
 pub(crate) fn prepare_input(
     vocabulary: usize,
     frontend: &Frontend,
@@ -73,14 +94,17 @@ pub(crate) fn prepare_input(
         vocabulary,
         frontend,
         processor,
-        &rendered.token_ids,
-        None,
+        TokenSource::Borrowed(&rendered.token_ids),
         images,
         push_image_block,
         false,
     )
 }
 
+/// Owned-token variant of [`prepare_input`]. Validates `rendered.token_ids` before
+/// taking ownership so any error leaves `rendered.token_ids` intact; on text-only
+/// success (`images.is_empty()`), moves `rendered.token_ids` out via `std::mem::take`
+/// to avoid cloning.
 pub(crate) fn prepare_input_owned(
     vocabulary: usize,
     frontend: &Frontend,
@@ -88,18 +112,15 @@ pub(crate) fn prepare_input_owned(
     rendered: &mut RenderedPrompt,
     images: &[ImageDescription],
 ) -> Result<PreparedInput> {
-    let owned = std::mem::take(&mut rendered.token_ids);
-    let result = prepare(
+    prepare(
         vocabulary,
         frontend,
         processor,
-        &[],
-        Some(owned),
+        TokenSource::Owned(&mut rendered.token_ids),
         images,
         push_image_block,
         false,
-    );
-    result
+    )
 }
 
 pub(crate) fn prepare_row_major_input(
@@ -113,14 +134,17 @@ pub(crate) fn prepare_row_major_input(
         vocabulary,
         frontend,
         processor,
-        &rendered.token_ids,
-        None,
+        TokenSource::Borrowed(&rendered.token_ids),
         images,
         push_row_major_block,
         true,
     )
 }
 
+/// Owned-token variant of [`prepare_row_major_input`]. Validates `rendered.token_ids`
+/// before taking ownership so any error leaves `rendered.token_ids` intact; on
+/// text-only success (`images.is_empty()`), moves `rendered.token_ids` out via
+/// `std::mem::take` to avoid cloning.
 pub(crate) fn prepare_row_major_input_owned(
     vocabulary: usize,
     frontend: &Frontend,
@@ -128,13 +152,11 @@ pub(crate) fn prepare_row_major_input_owned(
     rendered: &mut RenderedPrompt,
     images: &[ImageDescription],
 ) -> Result<PreparedInput> {
-    let owned = std::mem::take(&mut rendered.token_ids);
     prepare(
         vocabulary,
         frontend,
         processor,
-        &[],
-        Some(owned),
+        TokenSource::Owned(&mut rendered.token_ids),
         images,
         push_row_major_block,
         true,
@@ -167,18 +189,16 @@ fn push_row_major_block(
     0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare(
     vocabulary: usize,
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
-    borrowed_tokens: &[u32],
-    owned_tokens: Option<Vec<u32>>,
+    source_tokens: TokenSource<'_>,
     images: &[ImageDescription],
     push_block: PushBlockFn,
     row_major: bool,
 ) -> Result<PreparedInput> {
-    let token_ids: &[u32] = owned_tokens.as_deref().unwrap_or(borrowed_tokens);
+    let token_ids = source_tokens.as_slice();
     let placeholder = frontend.image_placeholder_token_id()?;
     // Single-pass validation preserving exact error precedence: out-of-vocabulary
     // tokens are rejected before placeholder-count mismatches.
@@ -195,13 +215,11 @@ fn prepare(
         return Err("image placeholder count does not match input images".into());
     }
     // Fast path for text-only prompts on vision-enabled DeepSeek cores: zero-copy
-    // token ownership transfer (when owned) and a single allocation for `-1` indices.
+    // token ownership transfer (when owned, strictly after validation succeeds) and
+    // a single allocation for `-1` indices.
     if images.is_empty() {
         let len = token_ids.len();
-        let tokens = match owned_tokens {
-            Some(tokens) => tokens,
-            None => borrowed_tokens.to_vec(),
-        };
+        let tokens = source_tokens.into_vec();
         return Ok(PreparedInput {
             tokens,
             token_expansions: Vec::new(),
@@ -216,6 +234,11 @@ fn prepare(
     let processed = processor
         .ok_or("image processing is unavailable")?
         .describe_inputs(images)?;
+    // Each image replaces 1 placeholder token already counted in `token_ids.len()`,
+    // so net token growth per image is `block_len - 1`:
+    // - row_major: `(height * (width + 1) + 2) - 1 = height * (width + 1) + 1` (exact)
+    // - non-row-major: `(rows * (width + 1) + 2 + padding + last) - 1` with
+    //   `padding <= 3` and `last <= 2`, giving tight upper bound `rows * (width + 1) + 6`.
     let extra_capacity: usize = processed
         .geometry
         .iter()

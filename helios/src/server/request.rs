@@ -360,7 +360,6 @@ pub(super) fn prepare_validated_inference_with_prefix(
             None => None,
         }
     };
-    let mut message_boundaries = std::mem::take(&mut rendered.message_boundaries);
     let crate::model::PreparedInput {
         tokens,
         token_expansions,
@@ -374,6 +373,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
         &mut rendered,
         images,
     )?;
+    let mut message_boundaries = std::mem::take(&mut rendered.message_boundaries);
     if !token_expansions.is_empty() {
         let mut expansions = token_expansions.iter().peekable();
         let mut additional = 0;
