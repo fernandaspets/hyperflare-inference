@@ -848,17 +848,17 @@ impl ActionCosts {
         saved_at_unix_s: u64,
     ) -> CostCurveSnapshot {
         let mut entries = Vec::new();
-        for &(key, ref est) in &self.entries {
+        for (idx, &(key, ref est)) in self.entries.iter().enumerate() {
             if est.nanos == 0 || est.needs_refresh {
                 continue;
             }
-            let (replays_arr, replays_len) = est.replays.ring.chronological();
+            let (replays_arr, replays_len) = self.replays[idx].ring.chronological();
             let replay_samples: Vec<u64> = replays_arr[..replays_len]
                 .iter()
                 .copied()
                 .filter(|&ns| ns > 0)
                 .collect();
-            let prefill = est.prefill.as_ref().map(|m| CachedPrefillModel {
+            let prefill = self.prefill_model(est).map(|m| CachedPrefillModel {
                 zero_fill: export_bucket(&m.zero_fill),
                 strata: std::array::from_fn(|i| export_bucket(&m.strata[i])),
             });
@@ -914,7 +914,7 @@ impl ActionCosts {
             if cached.nanos == 0 {
                 continue;
             }
-            let Some(&idx) = self.index.get(&cached.key) else {
+            let Some(idx) = self.index.get(&cached.key, &self.entries) else {
                 skipped_unmatched_entries += 1;
                 continue;
             };
@@ -924,8 +924,11 @@ impl ActionCosts {
                     skipped_existing_entries += 1;
                     continue;
                 }
+                let prefill_slot = est.prefill_slot;
                 let old = est.nanos;
-                let old_pred = est.prefill.as_ref().and_then(|m| m.predictor);
+                let old_pred = (prefill_slot != super::NO_PREFILL_MODEL)
+                    .then(|| self.prefill_models[prefill_slot as usize].predictor)
+                    .flatten();
                 let mut replays = ReplayTimes::default();
                 if cached.replay_samples.is_empty() {
                     replays.observe(cached.nanos, false);
@@ -934,9 +937,9 @@ impl ActionCosts {
                         replays.observe(sample, i > 0);
                     }
                 }
-                est.replays = replays;
-                let restored_ns = if let Some(ref existing_model) = est.prefill {
-                    let cap = existing_model.capacity;
+                self.replays[idx] = replays;
+                let restored_ns = if prefill_slot != super::NO_PREFILL_MODEL {
+                    let cap = self.prefill_models[prefill_slot as usize].capacity;
                     let (restored_model, fitted_ns) = match cached.prefill.as_ref() {
                         Some(cm) => restore_prefill_model(cap, cm, cached.nanos),
                         None => {
@@ -950,7 +953,7 @@ impl ActionCosts {
                             (m, cached.nanos)
                         }
                     };
-                    est.prefill = Some(restored_model);
+                    self.prefill_models[prefill_slot as usize] = restored_model;
                     fitted_ns
                 } else {
                     cached.nanos
@@ -959,7 +962,9 @@ impl ActionCosts {
                 est.observed_at_ns = observed_at_ns;
                 est.last_attempt_ns = 0;
                 est.needs_refresh = needs_refresh;
-                let new_pred = est.prefill.as_ref().and_then(|m| m.predictor);
+                let new_pred = (prefill_slot != super::NO_PREFILL_MODEL)
+                    .then(|| self.prefill_models[prefill_slot as usize].predictor)
+                    .flatten();
                 let pred_changed = match (old_pred, new_pred) {
                     (Some(a), Some(b)) => !a.bit_eq(b),
                     (None, None) => false,
