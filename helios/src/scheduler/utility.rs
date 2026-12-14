@@ -229,13 +229,16 @@ pub(super) fn best_cohort(offers: &[(usize, f64)], capacity: usize) -> crate::ex
 }
 
 /// Reusable scratch buffers for [`best_two_stage_cohort_with_scratch`], eliminating
-/// six heap allocations per candidate graph shape during continuation valuation.
+/// per-shape heap allocations and inner-loop `LaneMask` copies during continuation valuation.
 #[derive(Default)]
 pub(super) struct TwoStageScratch {
     rows: Vec<(usize, f64)>,
-    prepared: Vec<(crate::execution::LaneMask, f64)>,
-    runnable: Vec<(crate::execution::LaneMask, f64)>,
-    terminal: Vec<(crate::execution::LaneMask, f64)>,
+    prepared_slots: Vec<u16>,
+    prepared_sums: Vec<f64>,
+    runnable_slots: Vec<u16>,
+    runnable_sums: Vec<f64>,
+    terminal_slots: Vec<u16>,
+    terminal_sums: Vec<f64>,
 }
 
 /// Test-only convenience wrapper around [`best_two_stage_cohort_with_scratch`]
@@ -293,15 +296,18 @@ pub(super) fn best_two_stage_cohort_with_scratch(
     let fill_prefixes = |offers: &[(usize, f64)],
                          max_take: usize,
                          rows: &mut Vec<(usize, f64)>,
-                         out: &mut Vec<(LaneMask, f64)>| {
+                         out_slots: &mut Vec<u16>,
+                         out_sums: &mut Vec<f64>|
+     -> LaneMask {
         debug_assert!(offers.len() <= REQUEST_LANES);
-        out.clear();
+        out_slots.clear();
+        out_sums.clear();
         if max_take == 0 || offers.is_empty() {
             #[cfg(debug_assertions)]
             for &(slot, value) in offers {
                 debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
             }
-            return;
+            return LaneMask::EMPTY;
         }
         rows.clear();
         rows.extend_from_slice(offers);
@@ -311,45 +317,99 @@ pub(super) fn best_two_stage_cohort_with_scratch(
             rows.truncate(max_take);
         }
         rows.sort_unstable_by(rank);
-        out.reserve(rows.len());
-        let mut prefix = (LaneMask::EMPTY, 0.0);
+        out_slots.reserve(rows.len());
+        out_sums.reserve(rows.len());
+        let mut all_mask = LaneMask::EMPTY;
+        let mut sum = 0.0;
         for &(slot, value) in rows.iter() {
             debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
-            prefix.0.insert(slot);
-            prefix.1 += value;
-            out.push(prefix);
+            all_mask.insert(slot);
+            sum += value;
+            out_slots.push(slot as u16);
+            out_sums.push(sum);
         }
+        all_mask
     };
-    fill_prefixes(preparing, max_count, &mut scratch.rows, &mut scratch.prepared);
-    fill_prefixes(ready, max_ready, &mut scratch.rows, &mut scratch.runnable);
-    fill_prefixes(
+    let all_prepared = fill_prefixes(
+        preparing,
+        max_count,
+        &mut scratch.rows,
+        &mut scratch.prepared_slots,
+        &mut scratch.prepared_sums,
+    );
+    let _all_runnable = fill_prefixes(
+        ready,
+        max_ready,
+        &mut scratch.rows,
+        &mut scratch.runnable_slots,
+        &mut scratch.runnable_sums,
+    );
+    let all_terminal = fill_prefixes(
         finishing,
         max_finishing,
         &mut scratch.rows,
-        &mut scratch.terminal,
+        &mut scratch.terminal_slots,
+        &mut scratch.terminal_sums,
     );
-    let prefix = |rows: &[(LaneMask, f64)], count: usize| {
-        count
-            .checked_sub(1)
-            .map_or((LaneMask::EMPTY, 0.0), |i| rows[i])
+    let prep_fin_disjoint = (all_prepared & all_terminal).is_empty();
+    let prefix_sum = |sums: &[f64], count: usize| count.checked_sub(1).map_or(0.0, |i| sums[i]);
+    let mask_from_prefix = |slots: &[u16], count: usize| {
+        let mut mask = LaneMask::EMPTY;
+        for &slot in &slots[..count] {
+            mask.insert(slot as usize);
+        }
+        mask
     };
-    let mut best: Option<(LaneMask, LaneMask, f64)> = None;
+    let prep_union_ones = |count: usize, fin_count: usize| -> u32 {
+        if prep_fin_disjoint {
+            (count + fin_count) as u32
+        } else {
+            let mut mask = mask_from_prefix(&scratch.prepared_slots, count);
+            for &slot in &scratch.terminal_slots[..fin_count] {
+                mask.insert(slot as usize);
+            }
+            mask.count_ones()
+        }
+    };
+    // Track `(count, ready_count, fin_count, total_value, lazy_union_ones)`.
+    let mut best: Option<(usize, usize, usize, f64, Option<u32>)> = None;
     for count in minimum_preparing..=max_count {
-        let (unlocked, a) = prefix(&scratch.prepared, count);
-        let (ready_mask, b) = prefix(&scratch.runnable, ready.len().min(execution_capacity - count));
-        let (finished, c) = prefix(
-            &scratch.terminal,
-            finishing.len().min(preparation_capacity - count),
-        );
-        let candidate = (unlocked | finished, unlocked | ready_mask, a + b + c);
-        if best.is_none_or(|old| {
-            candidate.2.total_cmp(&old.2).is_gt()
-                || (candidate.2 == old.2 && candidate.0.count_ones() > old.0.count_ones())
-        }) {
-            best = Some(candidate);
+        let ready_count = ready.len().min(execution_capacity - count);
+        let fin_count = finishing.len().min(preparation_capacity - count);
+        let total = prefix_sum(&scratch.prepared_sums, count)
+            + prefix_sum(&scratch.runnable_sums, ready_count)
+            + prefix_sum(&scratch.terminal_sums, fin_count);
+        match best {
+            None => {
+                best = Some((count, ready_count, fin_count, total, None));
+            }
+            Some((old_count, _, old_fin, old_total, old_ones)) => {
+                if total.total_cmp(&old_total).is_gt() {
+                    best = Some((count, ready_count, fin_count, total, None));
+                } else if total == old_total {
+                    let prev_ones = old_ones.unwrap_or_else(|| prep_union_ones(old_count, old_fin));
+                    let cand_ones = prep_union_ones(count, fin_count);
+                    if cand_ones > prev_ones {
+                        best = Some((count, ready_count, fin_count, total, Some(cand_ones)));
+                    } else if old_ones.is_none() {
+                        best = Some((old_count, best.unwrap().1, old_fin, old_total, Some(prev_ones)));
+                    }
+                }
+            }
         }
     }
-    best
+    best.map(|(count, ready_count, fin_count, total, _)| {
+        let unlocked = mask_from_prefix(&scratch.prepared_slots, count);
+        let mut stage_one = unlocked;
+        for &slot in &scratch.terminal_slots[..fin_count] {
+            stage_one.insert(slot as usize);
+        }
+        let mut stage_two = unlocked;
+        for &slot in &scratch.runnable_slots[..ready_count] {
+            stage_two.insert(slot as usize);
+        }
+        (stage_one, stage_two, total)
+    })
 }
 
 #[cfg(test)]
@@ -804,5 +864,46 @@ mod tests {
             "| best_two_stage_128_256_32_k64 | {ref2_us:.3} | {opt2_us:.3} | {:.2}x |",
             ref2_us / opt2_us.max(1e-9)
         );
+    }
+
+    #[test]
+    fn best_two_stage_cohort_matches_reference_on_overlaps_ties_and_512_lanes() {
+        let mut scratch = TwoStageScratch::default();
+        // Overlapping preparing & finishing slots with exact value ties where union cardinality breaks ties.
+        let prep = [(0, 1.0), (1, 1.0), (2, 1.0), (3, 0.0)];
+        let ready = [(4, 1.0), (5, 1.0), (6, 0.0)];
+        let fin = [(1, 1.0), (2, 1.0), (7, 1.0), (8, 0.0)];
+        for prep_cap in 0..=6 {
+            for exec_cap in 0..=6 {
+                for min_prep in 0..=4 {
+                    let got = best_two_stage_cohort_with_scratch(
+                        &prep, &ready, &fin, prep_cap, exec_cap, min_prep, &mut scratch,
+                    );
+                    let expected = reference_best_two_stage_cohort(
+                        &prep, &ready, &fin, prep_cap, exec_cap, min_prep,
+                    );
+                    assert_eq!(
+                        got.map(|(a, b, v)| (a, b, v.to_bits())),
+                        expected.map(|(a, b, v)| (a, b, v.to_bits())),
+                        "overlap/tie mismatch prep_cap={prep_cap} exec_cap={exec_cap} min_prep={min_prep}"
+                    );
+                }
+            }
+        }
+        // Full 512-lane disjoint & zero-value plateau stress.
+        let prep512: Vec<(usize, f64)> = (0..256).map(|i| (i, if i < 64 { 0.0 } else { (i % 7) as f64 * 0.5 })).collect();
+        let ready512: Vec<(usize, f64)> = (256..512).map(|i| (i, (i % 5) as f64 * 0.5)).collect();
+        let fin512: Vec<(usize, f64)> = (128..384).map(|i| (i, 0.5)).collect();
+        for &(pc, ec, mp) in &[(256, 256, 0), (512, 512, 1), (128, 384, 16), (384, 128, 0)] {
+            let got = best_two_stage_cohort_with_scratch(
+                &prep512, &ready512, &fin512, pc, ec, mp, &mut scratch,
+            );
+            let expected = reference_best_two_stage_cohort(&prep512, &ready512, &fin512, pc, ec, mp);
+            assert_eq!(
+                got.map(|(a, b, v)| (a, b, v.to_bits())),
+                expected.map(|(a, b, v)| (a, b, v.to_bits())),
+                "512-lane mismatch pc={pc} ec={ec} mp={mp}"
+            );
+        }
     }
 }

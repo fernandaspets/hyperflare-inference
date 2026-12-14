@@ -1859,6 +1859,8 @@ impl RequestScheduler {
         let mut dirty_slots_buf: Vec<usize> = Vec::new();
         let mut evicted_log: Vec<u32> = Vec::new();
         let mut evicted_mark: Vec<u32> = Vec::new();
+        let mut approx_bounds: Vec<(f64, f64)> = Vec::new();
+        let mut prefix_max_ub: Vec<f64> = Vec::new();
         let alpha = self.policy.adaptive_verification_alpha;
         let alpha_clamped = alpha.min(1.0);
         let max_cohort_lanes = available.len().min(self.limits.request_slots);
@@ -2139,15 +2141,77 @@ impl RequestScheduler {
                             let mut mask = LaneMask::EMPTY;
                             let mut ord_best_len = 0usize;
                             let mut ord_best_value = f64::NEG_INFINITY;
+                            approx_bounds.clear();
+                            let mut approx_sum = 0.0f64;
+                            let mut cum_abs = 0.0f64;
+                            let mut all_finite = true;
                             for (count, &slot) in active_order.iter().enumerate() {
                                 mask.insert(slot);
-                                let mut value = 0.0f64;
-                                for s in bits(mask) {
-                                    value += lane_terms[s];
+                                let term = lane_terms[slot];
+                                if all_finite && term.is_finite() {
+                                    approx_sum += term;
+                                    cum_abs += term.abs();
+                                    let margin = 4.0
+                                        * ((2 * count + 3) as f64)
+                                        * f64::EPSILON
+                                        * cum_abs
+                                        + 2.0 * f64::MIN_POSITIVE;
+                                    if approx_sum.is_finite() && margin.is_finite() {
+                                        approx_bounds.push((approx_sum, margin));
+                                    } else {
+                                        all_finite = false;
+                                        approx_bounds.push((approx_sum, f64::INFINITY));
+                                    }
+                                } else {
+                                    all_finite = false;
+                                    approx_bounds.push((approx_sum, f64::INFINITY));
                                 }
-                                if ord_best_len == 0 || value >= ord_best_value {
-                                    ord_best_value = value;
-                                    ord_best_len = count + 1;
+                            }
+                            if !all_finite {
+                                mask = LaneMask::EMPTY;
+                                for (count, &slot) in active_order.iter().enumerate() {
+                                    mask.insert(slot);
+                                    let mut value = 0.0f64;
+                                    for s in bits(mask) {
+                                        value += lane_terms[s];
+                                    }
+                                    if ord_best_len == 0 || value >= ord_best_value {
+                                        ord_best_value = value;
+                                        ord_best_len = count + 1;
+                                    }
+                                }
+                            } else if !active_order.is_empty() {
+                                prefix_max_ub.clear();
+                                let mut running_ub = f64::NEG_INFINITY;
+                                let mut best_lb = f64::NEG_INFINITY;
+                                for &(approx, margin) in &approx_bounds {
+                                    running_ub = running_ub.max(approx + margin);
+                                    prefix_max_ub.push(running_ub);
+                                    best_lb = best_lb.max(approx - margin);
+                                }
+                                let mut cur = active_order.len();
+                                for count in (0..active_order.len()).rev() {
+                                    if ord_best_len > 0 && prefix_max_ub[count] < best_lb {
+                                        break;
+                                    }
+                                    let (approx, margin) = approx_bounds[count];
+                                    if approx + margin < best_lb {
+                                        continue;
+                                    }
+                                    let target = count + 1;
+                                    while cur > target {
+                                        cur -= 1;
+                                        mask = mask.without(active_order[cur]);
+                                    }
+                                    let mut value = 0.0f64;
+                                    for s in bits(mask) {
+                                        value += lane_terms[s];
+                                    }
+                                    if ord_best_len == 0 || value > ord_best_value {
+                                        ord_best_value = value;
+                                        ord_best_len = target;
+                                        best_lb = best_lb.max(value);
+                                    }
                                 }
                             }
                             if ord_best_len > 0
@@ -2183,9 +2247,14 @@ impl RequestScheduler {
                         lane_term_lens.fill(0);
                         evicted_log.clear();
                         evicted_mark.clear();
+                        approx_bounds.clear();
                         let mut mask = LaneMask::EMPTY;
                         let mut ord_best_len = 0usize;
                         let mut ord_best_value = f64::NEG_INFINITY;
+                        let mut approx_sum = 0.0f64;
+                        let mut cum_abs = 0.0f64;
+                        let mut op_count = 0usize;
+                        let mut all_finite = true;
                         if ranking.slots_by_rank.len() <= BITSET_FRONTIER_CAP {
                             bitset_frontier.reset(ranking.slots_by_rank.len());
                             for (count, &slot) in active_order.iter().enumerate() {
@@ -2207,20 +2276,44 @@ impl RequestScheduler {
                                 evicted_mark.push(evicted_log.len() as u32);
                                 for &s in &dirty_slots_buf {
                                     let len = host_lengths[s];
-                                    if lane_term_lens[s] != len {
-                                        lane_term_lens[s] = len;
-                                        lane_terms[s] =
+                                    let prev_len = lane_term_lens[s];
+                                    if prev_len != len {
+                                        let old_term = if prev_len != 0 { lane_terms[s] } else { 0.0 };
+                                        let new_term =
                                             values[s].decode(ranking.expected(s, len), duration_ms);
+                                        lane_term_lens[s] = len;
+                                        lane_terms[s] = new_term;
+                                        if all_finite && new_term.is_finite() {
+                                            if prev_len != 0 {
+                                                approx_sum = (approx_sum - old_term) + new_term;
+                                                cum_abs += old_term.abs() + new_term.abs();
+                                                op_count += 2;
+                                            } else {
+                                                approx_sum += new_term;
+                                                cum_abs += new_term.abs();
+                                                op_count += 1;
+                                            }
+                                        } else {
+                                            all_finite = false;
+                                        }
                                     }
                                 }
-                                let mut value = 0.0f64;
-                                for s in bits(mask) {
-                                    value += lane_terms[s];
-                                }
-                                if ord_best_len == 0 || value >= ord_best_value {
-                                    ord_best_value = value;
-                                    ord_best_len = count + 1;
-                                }
+                                let margin = if all_finite {
+                                    let m = 4.0
+                                        * ((op_count + count + 2) as f64)
+                                        * f64::EPSILON
+                                        * cum_abs
+                                        + 2.0 * f64::MIN_POSITIVE;
+                                    if approx_sum.is_finite() && m.is_finite() {
+                                        m
+                                    } else {
+                                        all_finite = false;
+                                        f64::INFINITY
+                                    }
+                                } else {
+                                    f64::INFINITY
+                                };
+                                approx_bounds.push((approx_sum, margin));
                             }
                         } else {
                             frontier.clear();
@@ -2244,19 +2337,126 @@ impl RequestScheduler {
                                 evicted_mark.push(evicted_log.len() as u32);
                                 for &s in &dirty_slots_buf {
                                     let len = host_lengths[s];
+                                    let prev_len = lane_term_lens[s];
+                                    if prev_len != len {
+                                        let old_term = if prev_len != 0 { lane_terms[s] } else { 0.0 };
+                                        let new_term =
+                                            values[s].decode(ranking.expected(s, len), duration_ms);
+                                        lane_term_lens[s] = len;
+                                        lane_terms[s] = new_term;
+                                        if all_finite && new_term.is_finite() {
+                                            if prev_len != 0 {
+                                                approx_sum = (approx_sum - old_term) + new_term;
+                                                cum_abs += old_term.abs() + new_term.abs();
+                                                op_count += 2;
+                                            } else {
+                                                approx_sum += new_term;
+                                                cum_abs += new_term.abs();
+                                                op_count += 1;
+                                            }
+                                        } else {
+                                            all_finite = false;
+                                        }
+                                    }
+                                }
+                                let margin = if all_finite {
+                                    let m = 4.0
+                                        * ((op_count + count + 2) as f64)
+                                        * f64::EPSILON
+                                        * cum_abs
+                                        + 2.0 * f64::MIN_POSITIVE;
+                                    if approx_sum.is_finite() && m.is_finite() {
+                                        m
+                                    } else {
+                                        all_finite = false;
+                                        f64::INFINITY
+                                    }
+                                } else {
+                                    f64::INFINITY
+                                };
+                                approx_bounds.push((approx_sum, margin));
+                            }
+                        }
+                        if !all_finite {
+                            // Non-finite term fallback: replay exact forward scan to preserve NaN/Inf tie behavior.
+                            host_lengths.fill(0);
+                            lane_term_lens.fill(0);
+                            mask = LaneMask::EMPTY;
+                            let mut prev_mark = 0usize;
+                            for (count, &slot) in active_order.iter().enumerate() {
+                                mask.insert(slot);
+                                host_lengths[slot] = 1 + ranking.slot_ranks(slot).len();
+                                let cur_mark = evicted_mark[count] as usize;
+                                for &evicted_slot in &evicted_log[prev_mark..cur_mark] {
+                                    host_lengths[evicted_slot as usize] -= 1;
+                                }
+                                prev_mark = cur_mark;
+                                let mut value = 0.0f64;
+                                for s in bits(mask) {
+                                    let len = host_lengths[s];
                                     if lane_term_lens[s] != len {
                                         lane_term_lens[s] = len;
                                         lane_terms[s] =
                                             values[s].decode(ranking.expected(s, len), duration_ms);
                                     }
-                                }
-                                let mut value = 0.0f64;
-                                for s in bits(mask) {
                                     value += lane_terms[s];
                                 }
                                 if ord_best_len == 0 || value >= ord_best_value {
                                     ord_best_value = value;
                                     ord_best_len = count + 1;
+                                }
+                            }
+                        } else if !active_order.is_empty() {
+                            // Guaranteed 0-ULP bit-exact evaluation: only prefixes whose upper
+                            // bound `approx + margin` can reach the guaranteed lower bound
+                            // `best_lb` are summed via exact ascending-slot `bits(mask)` left-fold.
+                            // Walking backward with strict `>` preserves the forward largest-count tie-break.
+                            prefix_max_ub.clear();
+                            let mut running_ub = f64::NEG_INFINITY;
+                            let mut best_lb = f64::NEG_INFINITY;
+                            for &(approx, margin) in &approx_bounds {
+                                running_ub = running_ub.max(approx + margin);
+                                prefix_max_ub.push(running_ub);
+                                best_lb = best_lb.max(approx - margin);
+                            }
+                            let mut cur = active_order.len();
+                            for count in (0..active_order.len()).rev() {
+                                if ord_best_len > 0 && prefix_max_ub[count] < best_lb {
+                                    break;
+                                }
+                                let (approx, margin) = approx_bounds[count];
+                                if approx + margin < best_lb {
+                                    continue;
+                                }
+                                let target = count + 1;
+                                while cur > target {
+                                    cur -= 1;
+                                    let prev_mark = evicted_mark[cur - 1] as usize;
+                                    let cur_mark = evicted_mark[cur] as usize;
+                                    for &evicted_slot in &evicted_log[prev_mark..cur_mark] {
+                                        let es = evicted_slot as usize;
+                                        host_lengths[es] += 1;
+                                        lane_term_lens[es] = 0;
+                                    }
+                                    let removed = active_order[cur];
+                                    mask = mask.without(removed);
+                                    host_lengths[removed] = 0;
+                                    lane_term_lens[removed] = 0;
+                                }
+                                let mut value = 0.0f64;
+                                for s in bits(mask) {
+                                    let len = host_lengths[s];
+                                    if lane_term_lens[s] != len {
+                                        lane_term_lens[s] = len;
+                                        lane_terms[s] =
+                                            values[s].decode(ranking.expected(s, len), duration_ms);
+                                    }
+                                    value += lane_terms[s];
+                                }
+                                if ord_best_len == 0 || value > ord_best_value {
+                                    ord_best_value = value;
+                                    ord_best_len = target;
+                                    best_lb = best_lb.max(value);
                                 }
                             }
                         }
@@ -2276,14 +2476,14 @@ impl RequestScheduler {
                             }) {
                                 best = Some((ord_mask, ord_best_value));
                                 best_ones = ord_ones;
+                                best_host_lengths.fill(0);
+                                for &slot in &active_order[..ord_best_len] {
+                                    best_host_lengths[slot] = 1 + ranking.slot_ranks(slot).len();
+                                }
                                 let mark = evicted_mark[ord_best_len - 1] as usize;
-                                for &evicted_slot in &evicted_log[mark..] {
-                                    host_lengths[evicted_slot as usize] += 1;
+                                for &evicted_slot in &evicted_log[..mark] {
+                                    best_host_lengths[evicted_slot as usize] -= 1;
                                 }
-                                for &added_slot in &active_order[ord_best_len..] {
-                                    host_lengths[added_slot] = 0;
-                                }
-                                best_host_lengths.copy_from_slice(host_lengths);
                                 has_best_host_lengths = true;
                             }
                         }
@@ -4180,5 +4380,75 @@ mod tests {
         let surp_us = t_surp.elapsed().as_secs_f64() * 1e6 / rebuild_iters as f64;
         eprintln!("BENCH_ROUNDS_AB observe_c512: {obs_us:.1}us");
         eprintln!("BENCH_ROUNDS_AB surplus_build_d7: {surp_us:.1}us");
+    }
+
+    #[test]
+    fn packed_round_candidates_pruned_host_path_matches_reference_on_ties_and_interior_peaks() {
+        for &(lanes, scenario) in &[
+            (64usize, "uniform_zero_plateau"),
+            (128, "steep_interior_peak"),
+            (256, "near_ulp_ties"),
+            (512, "steep_interior_peak"),
+        ] {
+            let (scheduler, handles) = build_rounds_harness(lanes, "host");
+            let (mut values, age, _) = scheduler.lane_values(0);
+            match scenario {
+                "uniform_zero_plateau" => {
+                    for v in &mut values {
+                        *v = LaneValue::default();
+                    }
+                }
+                "steep_interior_peak" => {
+                    // Mix high-value and zero/tiny-value lanes so constrained eviction peaks mid-order.
+                    for (idx, &h) in handles.iter().enumerate() {
+                        if idx % 3 == 0 {
+                            values[h.slot as usize] = LaneValue::default();
+                        }
+                    }
+                }
+                "near_ulp_ties" => {
+                    // Identical lane values create exact-sum ties across prefixes and orderings.
+                    let template = values[handles[0].slot as usize];
+                    for &h in &handles {
+                        values[h.slot as usize] = template;
+                    }
+                }
+                _ => {}
+            }
+            for optimistic in [false, true] {
+                let mut out = Vec::new();
+                let mut ref_out = Vec::new();
+                let mut c_new = CurveCache::with_slots(optimistic, scheduler.slots.len());
+                let mut c_ref = CurveCache::with_slots(optimistic, scheduler.slots.len());
+                scheduler.packed_round_candidates_with_curves(
+                    &mut out,
+                    &values,
+                    age,
+                    optimistic,
+                    &mut c_new,
+                );
+                reference_packed_round_candidates(
+                    &scheduler,
+                    &mut ref_out,
+                    &values,
+                    age,
+                    optimistic,
+                    &mut c_ref,
+                );
+                assert_eq!(out.len(), ref_out.len(), "lanes={lanes} scenario={scenario}");
+                for (i, (a, b)) in out.iter().zip(&ref_out).enumerate() {
+                    assert_eq!(a.mask, b.mask, "mask mismatch lanes={lanes} scenario={scenario} idx={i}");
+                    assert_eq!(
+                        a.host_lengths, b.host_lengths,
+                        "host_lengths mismatch lanes={lanes} scenario={scenario} idx={i}"
+                    );
+                    assert_eq!(
+                        a.rate.score.to_bits(),
+                        b.rate.score.to_bits(),
+                        "score mismatch lanes={lanes} scenario={scenario} idx={i}"
+                    );
+                }
+            }
+        }
     }
 }
