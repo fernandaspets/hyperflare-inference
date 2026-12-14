@@ -1220,12 +1220,27 @@ fn sample_lane_confidence(
 }
 
 /// Builds a rank's wide [`DpEpRankProposal`] from live `RequestScheduler` state.
+#[cfg(test)]
 fn build_wide_proposal(
     rank: &RankState,
     catalog: &DpEpCatalog,
     spec_width: usize,
     enable_split_spec: bool,
 ) -> DpEpRankProposal {
+    build_wide_proposal_with_plans(rank, catalog, spec_width, enable_split_spec).0
+}
+
+/// Builds a rank's wide [`DpEpRankProposal`] together with cached prefill plans matching
+/// `dp_ep_runtime::select_wide_prefill_proposals_with_plans_for_scheduler`.
+fn build_wide_proposal_with_plans(
+    rank: &RankState,
+    catalog: &DpEpCatalog,
+    spec_width: usize,
+    enable_split_spec: bool,
+) -> (
+    DpEpRankProposal,
+    crate::server::runtime::dp_ep_runtime::CachedPrefillPlans,
+) {
     let summary = rank.scheduler.dp_ep_ready_summary();
     let mut proposal = DpEpRankProposal {
         prefill_wait_waves: rank.prefill_wait_waves,
@@ -1272,19 +1287,21 @@ fn build_wide_proposal(
         }
     }
 
+    let mut cached_plans = crate::server::runtime::dp_ep_runtime::CachedPrefillPlans::default();
     if summary.ready_prefill_lanes > 0 {
         // Call the live production wide prefill selector directly with the exact
         // `rank.prefill_chunk_size` configured on `rank.scheduler` so `dp_ep_trace_sim`
         // shares `EncoderOnly` backlog uncapping, collective-class proposal ordering,
         // strict `joiner_cap`, `TerminalPrefill` completion tiers, and zero-completion
         // rejection without maintaining a separate mirror or re-deriving chunk limits.
-        let (primary, alt) =
-            crate::server::runtime::dp_ep_runtime::select_wide_prefill_proposals_for_scheduler(
+        let (primary, alt, plans) =
+            crate::server::runtime::dp_ep_runtime::select_wide_prefill_proposals_with_plans_for_scheduler(
                 &rank.scheduler,
                 rank.prefill_chunk_size,
                 catalog,
                 summary,
             );
+        cached_plans = plans;
         let bypass_for = |pf: Option<PrefillProposal>| -> usize {
             let class_bypass = pf.map_or(0, |p| match catalog.graph(p.graph_index).collective_class {
                 CollectiveClass::FullMainOnly => rank.full_main_bypass_waves,
@@ -1299,7 +1316,7 @@ fn build_wide_proposal(
         proposal.alt_prefill_bypass_waves = bypass_for(alt);
     }
 
-    proposal
+    (proposal, cached_plans)
 }
 
 /// Updates per-rank fairness wait and class-bypass counters after one collective wave,
@@ -2274,14 +2291,15 @@ pub fn run_simulation(
         }
 
         // 6. Build per-rank proposals & elect fleet collective wave via live `decide_dp_ep_wave`.
-        let proposals: Vec<DpEpRankProposal> = ranks
-            .iter()
-            .map(|r| {
-                r.scheduler.with_checkpoint_planning_scope(|| {
-                    build_wide_proposal(r, &catalog, spec_width, cfg.enable_split_spec)
-                })
-            })
-            .collect();
+        let mut proposals = Vec::with_capacity(ranks.len());
+        let mut cached_plans = Vec::with_capacity(ranks.len());
+        for r in &ranks {
+            let (prop, plans) = r.scheduler.with_checkpoint_planning_scope(|| {
+                build_wide_proposal_with_plans(r, &catalog, spec_width, cfg.enable_split_spec)
+            });
+            proposals.push(prop);
+            cached_plans.push(plans);
+        }
         let decision = decide_dp_ep_wave(&catalog, &proposals, false);
 
         if matches!(decision, DpEpWaveDecision::Idle | DpEpWaveDecision::Stop) {
@@ -2646,6 +2664,7 @@ pub fn run_simulation(
                                 &catalog,
                                 graph_index,
                                 packed,
+                                &mut cached_plans[r_idx],
                                 &profile,
                                 false,
                                 now_ns + prop_gpu_ns,
@@ -2740,6 +2759,7 @@ pub fn run_simulation(
                                 &catalog,
                                 graph_index,
                                 packed,
+                                &mut cached_plans[r_idx],
                                 &profile,
                                 use_narrow_timing,
                                 now_ns,
@@ -2807,6 +2827,7 @@ pub fn run_simulation(
                             &catalog,
                             graph_index,
                             packed,
+                            &mut cached_plans[r_idx],
                             &profile,
                             use_narrow_timing,
                             now_ns,
@@ -3075,6 +3096,7 @@ fn execute_prefill_on_rank(
     catalog: &DpEpCatalog,
     graph_index: usize,
     packed: bool,
+    cached_plans: &mut crate::server::runtime::dp_ep_runtime::CachedPrefillPlans,
     profile: &HardwareProfile,
     narrow: bool,
     step_start_ns: u64,
@@ -3082,20 +3104,24 @@ fn execute_prefill_on_rank(
     fleet_emitted_tokens: &mut u64,
 ) -> Result<(u64, bool)> {
     let g = catalog.graph(graph_index);
-    let maybe_plan = if packed {
-        rank.scheduler
-            .plan_packed_prefill_for_proposal(
-                g.kind,
-                g.batch_capacity,
-                g.token_capacity,
-                g.packed_token_capacity,
-            )
-            .map(|p| p.into_scheduled_plan(&rank.scheduler))
-    } else {
-        rank.scheduler
-            .plan_single_prefill_for_proposal(g.kind, g.token_capacity)
-            .map(|p| p.into_scheduled_plan(&rank.scheduler))
-    };
+    let maybe_plan = cached_plans
+        .take_for_graph(graph_index, &rank.scheduler)
+        .or_else(|| {
+            if packed {
+                rank.scheduler
+                    .plan_packed_prefill_for_proposal(
+                        g.kind,
+                        g.batch_capacity,
+                        g.token_capacity,
+                        g.packed_token_capacity,
+                    )
+                    .map(|p| p.into_scheduled_plan(&rank.scheduler))
+            } else {
+                rank.scheduler
+                    .plan_single_prefill_for_proposal(g.kind, g.token_capacity)
+                    .map(|p| p.into_scheduled_plan(&rank.scheduler))
+            }
+        });
 
     let Some(mut plan) = maybe_plan else {
         return Ok((0, false));
