@@ -46,8 +46,14 @@ const MAX_HOST_SNAPSHOT_BYTES_PER_RANK: u64 = 32 * (1 << 30);
     allow(dead_code)
 )]
 pub(crate) const MIN_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 64;
-/// Maximum fraction of available host RAM (`MemAvailable / world_size`) dedicated per rank (1/4).
-const HOST_RAM_BUDGET_DIVISOR: u64 = 4;
+/// Minimum unpinned host RAM headroom preserved across the local host (16 GiB, matching
+/// Engram's `MLOCK_MIN_HEADROOM_RESERVE_BYTES`) before allocating pinned host-DRAM
+/// state snapshots.
+const HOST_SNAPSHOT_MIN_HEADROOM_BYTES: u64 = 16 * (1 << 30);
+/// Maximum fraction of uncommitted post-Engram, post-offload available host RAM dedicated
+/// across all local DP-EP ranks (`1 / 2`), leaving at least 50% and at least
+/// [`HOST_SNAPSHOT_MIN_HEADROOM_BYTES`] unpinned for OS, page cache, and runtime buffers.
+const HOST_RAM_BUDGET_DIVISOR: u64 = 2;
 /// Upper bound on carved physical GPU transfer scratch rows per rank.
 pub(crate) const MAX_TRANSFER_ROWS: usize = 32;
 /// Never exclude more than `1 / 8` (12.5%) of a rank's KV pages for carved transfer rows.
@@ -118,6 +124,10 @@ pub(crate) struct HostSnapshotPlan {
     /// Upper exclusive bound on KV page IDs safe to hand to `RequestScheduler`; every carved
     /// transfer row's VMM alias range is either empty or starts at `>= usable_kv_pages`.
     pub(crate) usable_kv_pages: u32,
+    /// Concurrency-scaled desired host-DRAM snapshot slots per rank before host-RAM,
+    /// per-rank byte-cap, and signed `i32` state-row clamping.
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    pub(crate) desired_host_rows: u32,
     /// Target number of virtual host-DRAM snapshot slots per rank (`limits.snapshots`).
     pub(crate) target_host_rows: u32,
     /// True when boot-time cache sizing allocated dedicated unaliased GPU transfer rows
@@ -433,8 +443,42 @@ pub(crate) fn compute_transfer_row_bounds(
     (desired_transfer >= min_required_batch).then_some((min_required_batch, desired_transfer))
 }
 
+/// Returns the concurrency-scaled target number of pinned host-DRAM snapshot rows per
+/// DP-EP rank before host-RAM, per-rank byte-cap, and `i32` state-row clamping.
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+fn host_snapshot_scaled_target_rows(max_active: usize) -> u32 {
+    u32::try_from(max_active)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE)
+        .clamp(
+            DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK,
+            MAX_HOST_SNAPSHOT_ROWS_PER_RANK,
+        )
+}
+
+/// Computes the fleet-wide pinned host-DRAM snapshot byte budget from uncommitted
+/// post-Engram, post-offload available host RAM, preserving at least 50% and at least
+/// [`HOST_SNAPSHOT_MIN_HEADROOM_BYTES`] unpinned.
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+fn host_snapshot_fleet_budget_bytes(available_host_bytes: u64) -> u64 {
+    available_host_bytes
+        .saturating_sub(HOST_SNAPSHOT_MIN_HEADROOM_BYTES)
+        .min(available_host_bytes / HOST_RAM_BUDGET_DIVISOR)
+}
+
 /// Computes the target number of pinned host-DRAM snapshot rows per DP-EP rank from
-/// per-rank concurrency, row byte size, world size, and available host RAM.
+/// per-rank concurrency, row byte size, world size, and uncommitted available host RAM.
+///
+/// Callers pass `available_host_bytes` net of already-committed or pending Engram weight
+/// locks and host prefix-cache allocations. The budget takes at most `1 / 2` of that
+/// uncommitted headroom while keeping at least [`HOST_SNAPSHOT_MIN_HEADROOM_BYTES`] unpinned
+/// across the local host, and enforces [`MAX_HOST_SNAPSHOT_BYTES_PER_RANK`] per rank.
 ///
 /// Returns `None` when available host RAM or signed `i32` state-row headroom cannot
 /// accommodate [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`]. Shared between boot-time cache
@@ -451,17 +495,11 @@ pub(crate) fn host_snapshot_target_rows(
     available_host_bytes: u64,
 ) -> Option<u32> {
     let row_bytes_u64 = u64::try_from(row_bytes).ok().filter(|&n| n > 0)?;
-    let per_rank_budget = (available_host_bytes / world_size.max(1)) / HOST_RAM_BUDGET_DIVISOR;
-    let budget = per_rank_budget.min(MAX_HOST_SNAPSHOT_BYTES_PER_RANK);
-    let affordable_rows = (budget / row_bytes_u64).min(u64::from(u32::MAX)) as u32;
+    let fleet_budget = host_snapshot_fleet_budget_bytes(available_host_bytes);
+    let per_rank_budget = (fleet_budget / world_size.max(1)).min(MAX_HOST_SNAPSHOT_BYTES_PER_RANK);
+    let affordable_rows = (per_rank_budget / row_bytes_u64).min(u64::from(u32::MAX)) as u32;
     let max_id_rows = (i32::MAX as u32).saturating_sub(execution_rows);
-    let scaled_target = u32::try_from(max_active)
-        .unwrap_or(u32::MAX)
-        .saturating_mul(HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE)
-        .clamp(
-            DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK,
-            MAX_HOST_SNAPSHOT_ROWS_PER_RANK,
-        );
+    let scaled_target = host_snapshot_scaled_target_rows(max_active);
     let target_host_rows = scaled_target.min(affordable_rows).min(max_id_rows);
     (target_host_rows >= MIN_HOST_SNAPSHOT_ROWS_PER_RANK).then_some(target_host_rows)
 }
@@ -623,6 +661,7 @@ impl HostSnapshotPlan {
         }
 
         // Size per-rank pinned host rows from per-rank concurrency and available host RAM.
+        let desired_host_rows = host_snapshot_scaled_target_rows(config.limits.max_active);
         let target_host_rows = host_snapshot_target_rows(
             config.limits.max_active,
             execution_rows,
@@ -732,12 +771,56 @@ impl HostSnapshotPlan {
             physical_rows,
             transfer_state_rows,
             usable_kv_pages,
+            desired_host_rows,
             target_host_rows,
             dedicated_unaliased,
             #[cfg(test)]
             max_scheduled_batch,
             bindings,
         })
+    }
+
+    /// Formats a startup diagnostic warning when `target_host_rows` was clamped below
+    /// `desired_host_rows` by available host RAM, the per-rank byte cap, or `i32` row-index
+    /// headroom. Returns `None` when the concurrency-scaled target fits uncapped.
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    pub(crate) fn format_budget_clamp_warning(
+        &self,
+        world_size: u64,
+        available_host_bytes: Option<u64>,
+    ) -> Option<String> {
+        if self.target_host_rows >= self.desired_host_rows {
+            return None;
+        }
+        let ranks = world_size.max(1);
+        let gib = (1u64 << 30) as f64;
+        let target_gib = (self.target_host_rows as f64 * self.row_bytes as f64) / gib;
+        let desired_gib = (self.desired_host_rows as f64 * self.row_bytes as f64) / gib;
+        let fleet_slots = u64::from(self.target_host_rows).saturating_mul(ranks);
+        let max_id_rows = (i32::MAX as u32).saturating_sub(self.execution_rows);
+        let cause = if self.target_host_rows == max_id_rows {
+            "signed i32 state-row index headroom".to_owned()
+        } else if let Some(avail) = available_host_bytes {
+            let per_rank_ram = host_snapshot_fleet_budget_bytes(avail) / ranks;
+            if per_rank_ram < MAX_HOST_SNAPSHOT_BYTES_PER_RANK {
+                format!(
+                    "post-reserve available host RAM ({:.1} GiB)",
+                    avail as f64 / gib
+                )
+            } else {
+                format!(
+                    "the {:.0} GiB/rank host-snapshot byte cap",
+                    MAX_HOST_SNAPSHOT_BYTES_PER_RANK as f64 / gib
+                )
+            }
+        } else {
+            "host-snapshot capacity bounds".to_owned()
+        };
+        Some(format!(
+            "DP-EP host-DRAM state-snapshot pool clamped to {}/{} rows/rank \
+             ({target_gib:.1}/{desired_gib:.1} GiB/rank, {fleet_slots} fleet slots) by {cause}",
+            self.target_host_rows, self.desired_host_rows
+        ))
     }
 
     /// Rewrites `config` for this rank's scheduler with the active host-overflow capacities.
@@ -2497,18 +2580,50 @@ mod tests {
         let (cfg_512, man_512) = dp_ep_fixture(128, 92_387, 2_797, 33, row_bytes, true);
         let plan_512 = HostSnapshotPlan::plan(&cfg_512, &man_512, Some(512u64 << 30)).unwrap();
         assert_eq!(plan_512.target_host_rows, DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK);
+        assert_eq!(plan_512.desired_host_rows, DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK);
+        assert!(plan_512.format_budget_clamp_warning(4, Some(512u64 << 30)).is_none());
 
-        // C2048 (512/rank): scales above 4,096 to 5,644 on 256 GiB and 8,192 on 512 GiB.
+        // C2048 (512/rank): on 128 GiB uncommitted RAM, 50% budget (16 GiB/rank) yields 5,644 rows
+        // with a RAM-clamp warning; on 225 GiB post-Engram RAM (512 GiB host after 188.8 GiB
+        // mapped Engram) and on 256 GiB / 512 GiB, reaches the full 8,192 rows/rank target
+        // (92.9 GiB fleet) while keeping >50% of uncommitted host RAM unpinned.
         let (cfg_2048, man_2048) = dp_ep_fixture(512, 92_387, 2_797, 33, row_bytes, true);
-        let plan_2048_256g =
-            HostSnapshotPlan::plan(&cfg_2048, &man_2048, Some(256u64 << 30)).unwrap();
+        let plan_2048_128g =
+            HostSnapshotPlan::plan(&cfg_2048, &man_2048, Some(128u64 << 30)).unwrap();
         let expected_16g_rows = ((16u64 << 30) / row_bytes as u64) as u32;
-        assert_eq!(plan_2048_256g.target_host_rows, expected_16g_rows);
-        assert!(plan_2048_256g.target_host_rows > DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK);
+        assert_eq!(plan_2048_128g.target_host_rows, expected_16g_rows);
+        assert_eq!(plan_2048_128g.desired_host_rows, 512 * HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE);
+        assert!(plan_2048_128g.target_host_rows > DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK);
+        let clamp_warn = plan_2048_128g
+            .format_budget_clamp_warning(4, Some(128u64 << 30))
+            .expect("128 GiB post-reserve RAM clamps C2048 below 8,192 rows/rank and must warn");
+        assert!(
+            clamp_warn.contains("5644/8192 rows/rank") && clamp_warn.contains("post-reserve available host RAM"),
+            "unexpected RAM-clamp warning: {clamp_warn}"
+        );
+
+        let plan_2048_225g =
+            HostSnapshotPlan::plan(&cfg_2048, &man_2048, Some(225u64 << 30)).unwrap();
+        assert_eq!(
+            plan_2048_225g.target_host_rows,
+            512 * HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE
+        );
+        assert!(
+            plan_2048_225g
+                .format_budget_clamp_warning(4, Some(225u64 << 30))
+                .is_none(),
+            "uncapped C2048 plan must not emit a clamp warning"
+        );
 
         let plan_2048_512g =
             HostSnapshotPlan::plan(&cfg_2048, &man_2048, Some(512u64 << 30)).unwrap();
         assert_eq!(plan_2048_512g.target_host_rows, 512 * HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE);
+
+        // Tight host RAM at or below the 16 GiB unpinned headroom floor declines overflow cleanly.
+        assert!(
+            HostSnapshotPlan::plan(&cfg_2048, &man_2048, Some(HOST_SNAPSHOT_MIN_HEADROOM_BYTES))
+                .is_none()
+        );
 
         // C4096 (1024/rank) on 512 GiB: bounded cleanly by 32 GiB/rank per-rank byte cap.
         let (cfg_4096, man_4096) = dp_ep_fixture(1024, 92_387, 2_797, 33, row_bytes, true);
@@ -2517,6 +2632,66 @@ mod tests {
         let expected_32g_rows = (MAX_HOST_SNAPSHOT_BYTES_PER_RANK / row_bytes as u64) as u32;
         assert_eq!(plan_4096_512g.target_host_rows, expected_32g_rows);
         assert!(plan_4096_512g.target_host_rows <= MAX_HOST_SNAPSHOT_ROWS_PER_RANK);
+        let cap_warn = plan_4096_512g
+            .format_budget_clamp_warning(4, Some(512u64 << 30))
+            .expect("C4096 bounded by 32 GiB/rank cap must report the byte cap");
+        assert!(
+            cap_warn.contains("32 GiB/rank host-snapshot byte cap"),
+            "unexpected byte-cap warning: {cap_warn}"
+        );
+    }
+
+    #[test]
+    fn host_snapshot_budget_headroom_floor_crossover_and_clamp_warnings() {
+        let gib = 1u64 << 30;
+        let row_bytes = 3_043_840usize;
+        let exec_rows = 1 + 512 * 4;
+
+        // At or below the 16 GiB unpinned floor: fleet budget is 0 -> None.
+        assert_eq!(host_snapshot_fleet_budget_bytes(16 * gib), 0);
+        assert!(host_snapshot_target_rows(512, exec_rows, row_bytes, 4, 16 * gib).is_none());
+
+        // Between 16 GiB and 32 GiB (e.g. 26 GiB): floor dominates, keeping 16 GiB unpinned
+        // and yielding 10 GiB fleet (2.5 GiB/rank = 881 rows/rank).
+        assert_eq!(host_snapshot_fleet_budget_bytes(26 * gib), 10 * gib);
+        let rows_26g = host_snapshot_target_rows(512, exec_rows, row_bytes, 4, 26 * gib).unwrap();
+        assert_eq!(rows_26g, (((10 * gib) / 4) / row_bytes as u64) as u32);
+
+        // At 32 GiB: exact 50% crossover (16 GiB fleet, 16 GiB unpinned).
+        assert_eq!(host_snapshot_fleet_budget_bytes(32 * gib), 16 * gib);
+        let rows_32g = host_snapshot_target_rows(512, exec_rows, row_bytes, 4, 32 * gib).unwrap();
+        assert_eq!(rows_32g, (((16 * gib) / 4) / row_bytes as u64) as u32);
+
+        // 186 GiB uncommitted RAM: 50% (93 GiB) meets C2048's 8,192 rows/rank (92.89 GiB)
+        // while keeping 93.1 GiB unpinned; 225 GiB (512 GiB host post-Engram) keeps 132.1 GiB.
+        assert_eq!(
+            host_snapshot_target_rows(512, exec_rows, row_bytes, 4, 186 * gib),
+            Some(8_192)
+        );
+        assert_eq!(
+            host_snapshot_target_rows(512, exec_rows, row_bytes, 4, 241_510_440_960),
+            Some(8_192)
+        );
+
+        // Exercise i32 state-row headroom clamp and None-availability fallback in warning formatter.
+        let (cfg, man) = dp_ep_fixture(512, 92_387, 2_797, 33, row_bytes, true);
+        let mut plan = HostSnapshotPlan::plan(&cfg, &man, Some(128 * gib)).unwrap();
+        let fallback_warn = plan
+            .format_budget_clamp_warning(4, None)
+            .expect("clamped plan with None availability must still warn");
+        assert!(
+            fallback_warn.contains("host-snapshot capacity bounds"),
+            "unexpected fallback warning: {fallback_warn}"
+        );
+        plan.execution_rows = (i32::MAX as u32) - 200;
+        plan.target_host_rows = 200;
+        let i32_warn = plan
+            .format_budget_clamp_warning(4, Some(512 * gib))
+            .expect("i32-clamped plan must report signed i32 headroom");
+        assert!(
+            i32_warn.contains("signed i32 state-row index headroom"),
+            "unexpected i32 warning: {i32_warn}"
+        );
     }
 
     #[test]
@@ -3505,6 +3680,7 @@ Max locked memory         67108864             67108864             bytes
             physical_rows: 128 + transfer_rows.len() as u32 + 4,
             transfer_state_rows: transfer_rows,
             usable_kv_pages: 4096,
+            desired_host_rows: host_rows,
             target_host_rows: host_rows,
             dedicated_unaliased: false,
             max_scheduled_batch: batch_cap,

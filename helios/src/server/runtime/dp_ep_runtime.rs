@@ -2559,6 +2559,13 @@ fn run_dp_ep_rank_thread(
                     eprintln!(
                         "warning: DP-EP rank {rank} host-DRAM state-snapshot overflow fell back to GPU VMM snapshots (insufficient pinned host memory)"
                     );
+                } else if rank == 0
+                    && let Some(warning) = plan.format_budget_clamp_warning(
+                        config.parallelism.world_size() as u64,
+                        available_host_bytes,
+                    )
+                {
+                    eprintln!("warning: {warning}");
                 }
                 debug_assert_eq!(enabled, exec.host_snapshot_overflow_info().is_some());
             }
@@ -12119,6 +12126,40 @@ pub(super) mod tests {
             .unwrap()
             .expect("384 GiB host post-mlock keeps identical host snapshots without double-subtract");
         assert_eq!(plan_done.target_host_rows, plan_start.target_host_rows);
+
+        // 5. 512 GiB host at C2048 (`512/rank`, 3,043,840 B/row) with 189 GiB pending mapped
+        //    Engram (`MemAvailable = 414 GiB` -> `225 GiB` post-Engram available): must reach
+        //    the full concurrency-scaled `8,192` rows/rank (32,768 fleet slots, 92.9 GiB)
+        //    without RAM clamping, leaving >132 GiB unpinned.
+        let mut cfg_c2048 = config.clone();
+        cfg_c2048.limits.request_slots = 512;
+        cfg_c2048.limits.max_active = 512;
+        let mut man_c2048 = base_manifest.clone();
+        let c2048_total_rows = 1 + 512 + snapshots as usize;
+        if let Some(pool) = man_c2048
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "state_pool")
+        {
+            pool.shape = vec![c2048_total_rows, row_bytes];
+            pool.nbytes = c2048_total_rows * row_bytes;
+        }
+        if let Some(cache) = man_c2048.cache.as_mut() {
+            cache.row_capacity = c2048_total_rows as u64;
+        }
+        let avail_c2048 =
+            effective_dp_ep_available_host_memory_bytes(Some(414 * gib), 189 * gib);
+        assert_eq!(avail_c2048, Some(225 * gib));
+        let plan_c2048 = HostSnapshotPlan::plan_required(&cfg_c2048, &man_c2048, avail_c2048)
+            .unwrap()
+            .expect("512 GiB host post-Engram must activate full C2048 host snapshots");
+        assert_eq!(plan_c2048.target_host_rows, 8_192);
+        assert_eq!(plan_c2048.desired_host_rows, 8_192);
+        assert!(
+            plan_c2048
+                .format_budget_clamp_warning(4, avail_c2048)
+                .is_none()
+        );
     }
 
     #[test]
