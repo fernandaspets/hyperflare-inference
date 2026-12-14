@@ -31,7 +31,7 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hasher},
     sync::{
         Arc,
@@ -1019,10 +1019,14 @@ enum JobGate<'g, 'a> {
 /// Measures active per-rank execution time starting after `job` is dequeued
 /// from `jobs` and ending before sending [`RankReply`], subtracting any time
 /// spent blocked in [`TimedGate::enter_offload_batch`] (or coalesced lease
-/// acquisition). When the attached [`super::CopyEngineGate`] configures a
-/// per-turn quantum above [`BATCH_BYTES`] (DP-EP), consecutive queued raw
-/// same-priority jobs share one bounded [`super::copy_gate::OffloadBatchGuard`]
-/// lease up to `quantum` bytes without reordering or mixing priorities.
+/// acquisition). Queued inbound restores (`Direction::In`, urgent) are drained
+/// ahead of queued outbound captures (`Direction::Out`, background) while
+/// preserving strict FIFO order within each direction. When the attached
+/// [`super::CopyEngineGate`] configures a per-turn quantum above
+/// [`BATCH_BYTES`] (DP-EP), consecutive queued raw same-priority jobs share
+/// one bounded [`super::copy_gate::OffloadBatchGuard`] lease up to `quantum`
+/// bytes, and background bursts yield immediately after their current job when
+/// any urgent inbound restore is queued locally or waiting at the gate.
 fn serve_jobs_with_coalescing<'g, F>(
     rank: usize,
     copy_gate: Option<&'g super::CopyEngineGate>,
@@ -1034,12 +1038,53 @@ fn serve_jobs_with_coalescing<'g, F>(
 ) where
     F: FnMut(&Job, JobGate<'g, '_>) -> (Result<()>, u64),
 {
-    let mut peeked: Option<Job> = None;
+    let mut urgent_queue: VecDeque<Job> = VecDeque::new();
+    let mut background_queue: VecDeque<Job> = VecDeque::new();
+    let mut channel_closed = false;
+
+    let push_job = |job: Job, urgent: &mut VecDeque<Job>, background: &mut VecDeque<Job>| {
+        if job.direction == Direction::In {
+            urgent.push_back(job);
+        } else {
+            background.push_back(job);
+        }
+    };
+    let drain_ready = |rx: &Receiver<Job>,
+                       urgent: &mut VecDeque<Job>,
+                       background: &mut VecDeque<Job>,
+                       closed: &mut bool| {
+        if *closed {
+            return;
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(job) => push_job(job, urgent, background),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *closed = true;
+                    break;
+                }
+            }
+        }
+    };
+
     loop {
-        let job = match peeked.take() {
+        drain_ready(&jobs, &mut urgent_queue, &mut background_queue, &mut channel_closed);
+        let job = match urgent_queue
+            .pop_front()
+            .or_else(|| background_queue.pop_front())
+        {
             Some(job) => job,
+            None if channel_closed => break,
             None => match jobs.recv() {
-                Ok(job) => job,
+                Ok(first) => {
+                    push_job(first, &mut urgent_queue, &mut background_queue);
+                    drain_ready(&jobs, &mut urgent_queue, &mut background_queue, &mut channel_closed);
+                    urgent_queue
+                        .pop_front()
+                        .or_else(|| background_queue.pop_front())
+                        .expect("pushed at least one received job")
+                }
                 Err(_) => break,
             },
         };
@@ -1074,7 +1119,6 @@ fn serve_jobs_with_coalescing<'g, F>(
         let mut lease: Option<super::copy_gate::OffloadBatchGuard<'g>> = None;
         let mut leased_bytes: usize = 0;
         let mut current = job;
-        let mut channel_closed = false;
         loop {
             let started = Instant::now();
             let mut gate_wait = Duration::ZERO;
@@ -1107,28 +1151,41 @@ fn serve_jobs_with_coalescing<'g, F>(
             if failed || lease.is_none() || leased_bytes >= quantum || gate.is_poisoned() {
                 break;
             }
-            match jobs.try_recv() {
-                Ok(next) => {
-                    let next_bytes = raw_job_bytes(page_record_bytes, row_bytes, &next);
-                    if next.codec.is_none()
-                        && offload_priority(next.direction) == priority
-                        && leased_bytes.saturating_add(next_bytes) <= quantum
-                    {
-                        current = next;
+            drain_ready(&jobs, &mut urgent_queue, &mut background_queue, &mut channel_closed);
+            match priority {
+                super::OffloadPriority::Urgent => {
+                    let can_chain = urgent_queue.front().is_some_and(|next| {
+                        next.codec.is_none()
+                            && leased_bytes
+                                .saturating_add(raw_job_bytes(page_record_bytes, row_bytes, next))
+                                <= quantum
+                    });
+                    if can_chain {
+                        current = urgent_queue.pop_front().expect("checked front");
                     } else {
-                        peeked = Some(next);
                         break;
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    channel_closed = true;
-                    break;
+                super::OffloadPriority::Background => {
+                    if !urgent_queue.is_empty() || gate.has_urgent_waiting() {
+                        break;
+                    }
+                    let can_chain = background_queue.front().is_some_and(|next| {
+                        next.codec.is_none()
+                            && leased_bytes
+                                .saturating_add(raw_job_bytes(page_record_bytes, row_bytes, next))
+                                <= quantum
+                    });
+                    if can_chain {
+                        current = background_queue.pop_front().expect("checked front");
+                    } else {
+                        break;
+                    }
                 }
             }
         }
         drop(lease);
-        if channel_closed && peeked.is_none() {
+        if channel_closed && urgent_queue.is_empty() && background_queue.is_empty() {
             break;
         }
     }
@@ -4065,7 +4122,8 @@ mod tests {
         };
 
         // Block the gate while queueing 10 Urgent (80 MiB total), 1 Background (8 MiB),
-        // and 1 Urgent (8 MiB), then drop the sender to verify peeked jobs still drain on disconnect.
+        // and 1 Urgent (8 MiB), then drop the sender to verify urgent prioritization and
+        // clean drain of queued background jobs on disconnect.
         let peer_guard = gate.enter_peer_graph().unwrap();
         for id in 1..=10 {
             tx.send(make_8mib_job(id, Direction::In)).unwrap();
@@ -4082,9 +4140,13 @@ mod tests {
 
         let replies: Vec<RankReply> = reply_rx.iter().collect();
         assert_eq!(replies.len(), 12, "all 12 queued jobs must reply before disconnect");
-        for (idx, reply) in replies.iter().enumerate() {
+        let expected_order: [u64; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 11];
+        for (reply, &expected_id) in replies.iter().zip(&expected_order) {
             assert!(reply.result.is_ok(), "job {} failed: {:?}", reply.id.0, reply.result);
-            assert_eq!(reply.id.0, (idx + 1) as u64, "FIFO reply order must hold");
+            assert_eq!(
+                reply.id.0, expected_id,
+                "urgent jobs must precede queued background while preserving per-direction FIFO"
+            );
             assert_eq!(reply.bytes, 8 << 20);
             assert!(
                 reply.active_elapsed < hold,
@@ -4097,20 +4159,220 @@ mod tests {
 
         let log = trace.lock().unwrap();
         assert_eq!(log.len(), 12);
-        // Lease 1: jobs 1..=8 (64 MiB == DP_EP_OFFLOAD_QUANTUM_BYTES)
+        // Lease 1: urgent jobs 1..=8 (64 MiB == DP_EP_OFFLOAD_QUANTUM_BYTES)
         for (i, &(lease_id, prio, job_id, leased)) in log[0..8].iter().enumerate() {
             assert_eq!(lease_id, 1);
             assert_eq!(prio, crate::offload::OffloadPriority::Urgent);
             assert_eq!(job_id, (i + 1) as u64);
             assert_eq!(leased, (i + 1) * (8 << 20));
         }
-        // Lease 2: jobs 9..=10 (16 MiB), then stops at Background job 11.
+        // Lease 2: urgent jobs 9, 10, 12 (24 MiB) drained ahead of queued background job 11.
         assert_eq!(log[8], (2, crate::offload::OffloadPriority::Urgent, 9, 8 << 20));
         assert_eq!(log[9], (2, crate::offload::OffloadPriority::Urgent, 10, 16 << 20));
-        // Lease 3: Background job 11 (8 MiB), then stops at Urgent job 12.
-        assert_eq!(log[10], (3, crate::offload::OffloadPriority::Background, 11, 8 << 20));
-        // Lease 4: Urgent job 12 (8 MiB) drained cleanly even after channel disconnect.
-        assert_eq!(log[11], (4, crate::offload::OffloadPriority::Urgent, 12, 8 << 20));
+        assert_eq!(log[10], (2, crate::offload::OffloadPriority::Urgent, 12, 24 << 20));
+        // Lease 3: Background job 11 (8 MiB) drained cleanly even after channel disconnect.
+        assert_eq!(log[11], (3, crate::offload::OffloadPriority::Background, 11, 8 << 20));
+    }
+
+    #[test]
+    fn dp_ep_background_burst_yields_to_arriving_urgent_local_and_peer_waiters() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        // 1. Local Urgent job arriving while Background job 1 is running breaks Background
+        //    coalescing immediately and runs ahead of queued Background jobs 2 and 3.
+        let gate = Arc::new(crate::offload::CopyEngineGate::for_dp_ep(4));
+        let (tx, rx) = mpsc::sync_channel::<Job>(16);
+        let (reply_tx, reply_rx) = mpsc::channel::<RankReply>();
+        let bg1_entered = Arc::new(AtomicBool::new(false));
+        let release_bg1 = Arc::new(AtomicBool::new(false));
+        let trace = Arc::new(Mutex::new(Vec::<(usize, crate::offload::OffloadPriority, u64)>::new()));
+        let bg1_entered_w = Arc::clone(&bg1_entered);
+        let release_bg1_w = Arc::clone(&release_bg1);
+        let trace_w = Arc::clone(&trace);
+        let gate_w = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            let mut lease_seq = 0usize;
+            serve_jobs_with_coalescing(
+                0,
+                Some(gate_w.as_ref()),
+                1 << 20,
+                0,
+                rx,
+                reply_tx,
+                |job, job_gate| match job_gate {
+                    JobGate::Coalesced {
+                        gate,
+                        lease,
+                        leased_bytes,
+                        ..
+                    } => {
+                        let priority = offload_priority(job.direction);
+                        if lease.is_none() {
+                            *lease = Some(gate.enter_offload_batch(priority).unwrap());
+                            *leased_bytes = 0;
+                            lease_seq += 1;
+                        }
+                        if job.id.0 == 1 {
+                            bg1_entered_w.store(true, Ordering::Release);
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while !release_bg1_w.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                        let bytes = raw_job_bytes(1 << 20, 0, job);
+                        *leased_bytes = leased_bytes.saturating_add(bytes);
+                        trace_w.lock().unwrap().push((lease_seq, priority, job.id.0));
+                        (Ok(()), bytes as u64)
+                    }
+                    JobGate::Single(_) => panic!("expected coalesced path"),
+                },
+            );
+        });
+
+        let make_job = |id: u64, direction: Direction| {
+            let mut j = job(direction);
+            j.id = JobId(id);
+            j.window = 0;
+            j.pages = (0..4)
+                .map(|i| (PageId(i), 0x1000 + (i as usize) * 0x1000))
+                .collect();
+            j.row = None;
+            j
+        };
+
+        tx.send(make_job(1, Direction::Out)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bg1_entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "bg1 never entered");
+            std::thread::yield_now();
+        }
+        // Queue 2 more background jobs then 1 urgent inbound restore while bg1 is running.
+        tx.send(make_job(2, Direction::Out)).unwrap();
+        tx.send(make_job(3, Direction::Out)).unwrap();
+        tx.send(make_job(4, Direction::In)).unwrap();
+        drop(tx);
+        release_bg1.store(true, Ordering::Release);
+        worker.join().unwrap();
+
+        let replies: Vec<RankReply> = reply_rx.iter().collect();
+        let ids: Vec<u64> = replies.iter().map(|r| r.id.0).collect();
+        assert_eq!(
+            ids,
+            vec![1, 4, 2, 3],
+            "urgent job 4 must preempt queued background jobs 2 and 3 after bg1 completes"
+        );
+        let log = trace.lock().unwrap();
+        assert_eq!(log[0], (1, crate::offload::OffloadPriority::Background, 1));
+        assert_eq!(log[1], (2, crate::offload::OffloadPriority::Urgent, 4));
+        assert_eq!(log[2], (3, crate::offload::OffloadPriority::Background, 2));
+        assert_eq!(log[3], (3, crate::offload::OffloadPriority::Background, 3));
+
+        // 2. A peer rank blocked waiting for an Urgent offload lease (`gate.has_urgent_waiting()`)
+        //    also halts this rank's Background coalescing after its current job finishes.
+        let gate2 = Arc::new(crate::offload::CopyEngineGate::for_dp_ep(4));
+        let (tx2, rx2) = mpsc::sync_channel::<Job>(16);
+        let (reply_tx2, reply_rx2) = mpsc::channel::<RankReply>();
+        let bg_in_flight = Arc::new(AtomicBool::new(false));
+        let release_bg = Arc::new(AtomicBool::new(false));
+        let trace2 = Arc::new(Mutex::new(Vec::<(usize, u64)>::new()));
+        let bg_in_flight_w = Arc::clone(&bg_in_flight);
+        let release_bg_w = Arc::clone(&release_bg);
+        let trace2_w = Arc::clone(&trace2);
+        let gate2_w = Arc::clone(&gate2);
+        let worker2 = std::thread::spawn(move || {
+            let mut lease_seq = 0usize;
+            serve_jobs_with_coalescing(
+                0,
+                Some(gate2_w.as_ref()),
+                1 << 20,
+                0,
+                rx2,
+                reply_tx2,
+                |job, job_gate| match job_gate {
+                    JobGate::Coalesced {
+                        gate,
+                        lease,
+                        leased_bytes,
+                        ..
+                    } => {
+                        if lease.is_none() {
+                            *lease = Some(
+                                gate.enter_offload_batch(offload_priority(job.direction))
+                                    .unwrap(),
+                            );
+                            *leased_bytes = 0;
+                            lease_seq += 1;
+                        }
+                        if job.id.0 == 1 {
+                            bg_in_flight_w.store(true, Ordering::Release);
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while !release_bg_w.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                        let bytes = raw_job_bytes(1 << 20, 0, job);
+                        *leased_bytes = leased_bytes.saturating_add(bytes);
+                        trace2_w.lock().unwrap().push((lease_seq, job.id.0));
+                        (Ok(()), bytes as u64)
+                    }
+                    JobGate::Single(_) => panic!("expected coalesced path"),
+                },
+            );
+        });
+
+        tx2.send(make_job(1, Direction::Out)).unwrap();
+        tx2.send(make_job(2, Direction::Out)).unwrap();
+        drop(tx2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bg_in_flight.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "bg job 1 never entered");
+            std::thread::yield_now();
+        }
+        // Have a peer request wait for a peer-graph turn and an urgent offload waiter block on
+        // the gate (so `has_urgent_waiting()` becomes true while worker2 holds its Background lease).
+        let peer_gate = Arc::clone(&gate2);
+        let peer_waiter = std::thread::spawn(move || {
+            let _pg = peer_gate.enter_peer_graph().unwrap();
+        });
+        let urgent_gate = Arc::clone(&gate2);
+        let urgent_waiter = std::thread::spawn(move || {
+            // Poll briefly until `peer_waiter` registers `peer_graphs_waiting > 0` so our Urgent
+            // call enters the waiting queue (`urgent_waiting > 0`).
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !urgent_gate
+                .would_wait_offload(crate::offload::OffloadPriority::Urgent)
+                .unwrap()
+                && Instant::now() < dl
+            {
+                std::thread::yield_now();
+            }
+            let _ul = urgent_gate
+                .enter_offload_batch(crate::offload::OffloadPriority::Urgent)
+                .unwrap();
+        });
+        gate2.wait_offload_waiting(1, Duration::from_secs(5));
+        assert!(gate2.has_urgent_waiting());
+        release_bg.store(true, Ordering::Release);
+        worker2.join().unwrap();
+        peer_waiter.join().unwrap();
+        urgent_waiter.join().unwrap();
+
+        let replies2: Vec<RankReply> = reply_rx2.iter().collect();
+        assert_eq!(replies2.len(), 2);
+        let log2 = trace2.lock().unwrap();
+        assert_eq!(log2[0], (1, 1));
+        assert_eq!(
+            log2[1],
+            (2, 2),
+            "peer Urgent waiter at CopyEngineGate must break Background coalescing so job 2 re-acquires a fresh lease"
+        );
     }
 
     #[test]

@@ -2822,6 +2822,20 @@ const MAX_LIGHTWEIGHT_LOCAL_STEPS_WHEN_PEER_WAITING: usize = 8;
 /// after a single step.
 const MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING: u64 = 4_000_000;
 
+/// Hard wall-clock ceiling for draining freshly started local host-DRAM KV restores before
+/// crossing `agree_wave()`. Covers cross-rank tail skew from the just-completed collective wave
+/// plus PCIe Gen5 DRAM H2D DMA (`~0.5–2 ms`), preventing completed restores from sitting
+/// unpolled across a `150–400 ms` collective wave (which otherwise inflates `Reply::elapsed`,
+/// depresses `MemoryStore::inbound_rate`, and triggers `worth_restore` `cost_rejected`).
+const PRE_WAVE_DRAM_INBOUND_HARD_CAP: Duration = Duration::from_millis(12);
+
+/// Active wait budget once `CopyEngineGate` reports clear of active peer-copy graphs so a
+/// genuinely slow restore exits promptly and falls back to asynchronous wave overlap without
+/// stalling subsequent waves.
+const PRE_WAVE_DRAM_INBOUND_ACTIVE_BUDGET: Duration = Duration::from_millis(6);
+const PRE_WAVE_DRAM_INBOUND_SPIN_LIMIT: Duration = Duration::from_micros(500);
+const PRE_WAVE_DRAM_INBOUND_SLEEP: Duration = Duration::from_micros(100);
+
 #[inline]
 fn should_yield_before_next_rank_local(
     peer_waiting: bool,
@@ -2835,6 +2849,146 @@ fn should_yield_before_next_rank_local(
     next_kind == GraphKind::Vision
         || local_steps >= MAX_LIGHTWEIGHT_LOCAL_STEPS_WHEN_PEER_WAITING
         || elapsed_ns >= MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_dp_ep_rank_local_steps<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    dual_ingress: Option<&DualModeIngress>,
+    progress: &mut bool,
+    local_steps: &mut usize,
+    local_drain_start: &mut Option<Instant>,
+) -> Result<()> {
+    while let Some(local_plan) = worker.scheduler.plan_rank_local() {
+        if *local_steps > 0 {
+            let elapsed_ns = local_drain_start
+                .map_or(0, |t0| t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+            if should_yield_before_next_rank_local(
+                coordinator.any_waiting_at_wave(),
+                local_plan.kind,
+                *local_steps,
+                elapsed_ns,
+            ) {
+                break;
+            }
+        } else {
+            *local_drain_start = Some(Instant::now());
+        }
+        let graph = crate::model::catalog::select_shape_with_drafts(
+            worker.config,
+            backend.manifest(),
+            local_plan.kind,
+            local_plan.batch_capacity,
+            local_plan.token_capacity,
+            local_plan.prefill_capacity(),
+            local_plan.packed_token_capacity,
+            local_plan.draft_tokens,
+            crate::execution::SamplingMode::General,
+        )?;
+        execute_active_single_phase(worker, backend, coordinator, graph, &local_plan)?;
+        let published = worker.publish()?;
+        *local_steps += 1;
+        if worker.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if published || local_plan.kind == GraphKind::Snapshot {
+            if let Some(dual) = dual_ingress {
+                let wide_items = dual.drain_wide_for_rank(rank, coordinator);
+                if !wide_items.is_empty() {
+                    worker.enqueue(wide_items);
+                }
+            }
+            match worker.admit()? {
+                std::ops::ControlFlow::Continue(admitted) => {
+                    *progress |= admitted;
+                    if admitted && worker.publish()? {
+                        if let Some(dual) = dual_ingress {
+                            let wide_items = dual.drain_wide_for_rank(rank, coordinator);
+                            if !wide_items.is_empty() {
+                                worker.enqueue(wide_items);
+                            }
+                        }
+                        if matches!(worker.admit()?, std::ops::ControlFlow::Break(())) {
+                            worker.stop.store(true, Ordering::Release);
+                            coordinator.wake_all();
+                            break;
+                        }
+                    }
+                }
+                std::ops::ControlFlow::Break(()) => {
+                    worker.stop.store(true, Ordering::Release);
+                    coordinator.wake_all();
+                    break;
+                }
+            }
+        }
+        if coordinator.any_waiting_at_wave() && local_plan.kind == GraphKind::Vision {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Polls freshly started local host-DRAM KV restores for a bounded pre-wave window so fast
+/// PCIe H2D transfers complete, record accurate sub-wave `Reply::elapsed`, and hydrate via
+/// rank-local `Restore`/`Resume` into the upcoming collective wave instead of sitting unpolled
+/// across a multi-hundred-millisecond collective wave. Always clears the tracked key set before
+/// returning so slow restores fall back to asynchronous overlap and never stall later waves.
+///
+/// Returns `(store_progressed, any_fresh_restore_completed)`.
+fn drain_fresh_dram_inbound_before_wave<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &B,
+    coordinator: &DpEpCoordinator,
+    fleet_metrics: &DpEpFleetMetrics,
+) -> Result<(bool, bool)> {
+    if !worker.retain_active_fresh_dram_inbound() {
+        return Ok((false, false));
+    }
+    let initial_count = worker.fresh_dram_inbound_len();
+    let hard_started = Instant::now();
+    let mut gate_clear_since: Option<Instant> = None;
+    let mut progress = false;
+    loop {
+        progress |= service_dp_ep_store(rank, worker, backend, coordinator, fleet_metrics)?;
+        if !worker.retain_active_fresh_dram_inbound() {
+            break;
+        }
+        if worker.stop.load(Ordering::Acquire)
+            || coordinator.is_aborted().is_some()
+            || backend
+                .copy_gate()
+                .is_some_and(crate::offload::CopyEngineGate::is_poisoned)
+        {
+            break;
+        }
+        if hard_started.elapsed() >= PRE_WAVE_DRAM_INBOUND_HARD_CAP {
+            break;
+        }
+        let gate_clear = backend.copy_gate().is_none_or(|gate| {
+            !gate
+                .would_wait_offload(crate::offload::OffloadPriority::Urgent)
+                .unwrap_or(true)
+        });
+        if gate_clear {
+            let clear_at = *gate_clear_since.get_or_insert_with(Instant::now);
+            if clear_at.elapsed() >= PRE_WAVE_DRAM_INBOUND_ACTIVE_BUDGET {
+                break;
+            }
+        }
+        if hard_started.elapsed() < PRE_WAVE_DRAM_INBOUND_SPIN_LIMIT {
+            std::hint::spin_loop();
+        } else {
+            thread::sleep(PRE_WAVE_DRAM_INBOUND_SLEEP);
+        }
+    }
+    let completed_any = worker.fresh_dram_inbound_len() < initial_count;
+    worker.clear_fresh_dram_inbound();
+    Ok((progress, completed_any))
 }
 
 /// Applies pre-cycle Narrow cancellations *before* latched host-KV fetch completions so
@@ -2978,6 +3132,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
     split_chain: Option<&DpEpSplitChain>,
 ) -> Result<()> {
     worker.split_catalog = SplitCatalog::from_manifest(backend.manifest());
+    worker.enable_fresh_dram_inbound_tracking();
     let mut prefill_wait_waves = 0usize;
     let mut prefill_bypass_waves = 0usize;
     let mut full_main_bypass_waves = 0usize;
@@ -2997,6 +3152,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         if mode == ExecutionMode::Narrow
             && let Some(dual) = dual_ingress
         {
+            worker.clear_fresh_dram_inbound();
             // Drain all strictly rank-local `Snapshot` captures before publishing once in slot order
             // so uneven snapshot retention cannot desync phase, active counts, or `worker.parked`.
             if drain_narrow_local_snapshots_and_publish(rank, worker, backend, coordinator, dual)? {
@@ -3357,72 +3513,48 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         // wave instead of stalling across multiple collective waves.
         let mut local_steps = 0usize;
         let mut local_drain_start: Option<Instant> = None;
-        while let Some(local_plan) = worker.scheduler.plan_rank_local() {
-            if local_steps > 0 {
-                let elapsed_ns = local_drain_start
-                    .map_or(0, |t0| t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
-                if should_yield_before_next_rank_local(
-                    coordinator.any_waiting_at_wave(),
-                    local_plan.kind,
-                    local_steps,
-                    elapsed_ns,
-                ) {
-                    break;
-                }
-            } else {
-                local_drain_start = Some(Instant::now());
-            }
-            let graph = crate::model::catalog::select_shape_with_drafts(
-                worker.config,
-                backend.manifest(),
-                local_plan.kind,
-                local_plan.batch_capacity,
-                local_plan.token_capacity,
-                local_plan.prefill_capacity(),
-                local_plan.packed_token_capacity,
-                local_plan.draft_tokens,
-                crate::execution::SamplingMode::General,
+        drain_dp_ep_rank_local_steps(
+            rank,
+            worker,
+            backend,
+            coordinator,
+            dual_ingress,
+            &mut progress,
+            &mut local_steps,
+            &mut local_drain_start,
+        )?;
+        // When admission started a fresh local host-DRAM restore, give PCIe Gen5 H2D a bounded
+        // pre-wave window to finish while `peer_graphs_active` drains at the wave boundary, then
+        // immediately run `Restore`/`Resume` so the request joins this collective wave instead of
+        // waiting an entire wave unpolled and depressing `inbound_rate`.
+        if !worker.stop.load(Ordering::Acquire) && coordinator.is_aborted().is_none() {
+            let (inbound_progressed, completed_any) = drain_fresh_dram_inbound_before_wave(
+                rank,
+                worker,
+                backend,
+                coordinator,
+                fleet_metrics,
             )?;
-            execute_active_single_phase(worker, backend, coordinator, graph, &local_plan)?;
-            let published = worker.publish()?;
-            local_steps += 1;
-            if worker.stop.load(Ordering::Acquire) {
-                break;
+            progress |= inbound_progressed;
+            if completed_any && !worker.stop.load(Ordering::Acquire) {
+                let mut post_inbound_steps = 0usize;
+                let mut post_inbound_start: Option<Instant> = None;
+                drain_dp_ep_rank_local_steps(
+                    rank,
+                    worker,
+                    backend,
+                    coordinator,
+                    dual_ingress,
+                    &mut progress,
+                    &mut post_inbound_steps,
+                    &mut post_inbound_start,
+                )?;
+                local_steps += post_inbound_steps;
+                // Do not chain a second pre-wave inbound wait in the same collective cycle.
+                worker.clear_fresh_dram_inbound();
             }
-            if published || local_plan.kind == GraphKind::Snapshot {
-                if let Some(dual) = dual_ingress {
-                    let wide_items = dual.drain_wide_for_rank(rank, coordinator);
-                    if !wide_items.is_empty() {
-                        worker.enqueue(wide_items);
-                    }
-                }
-                match worker.admit()? {
-                    std::ops::ControlFlow::Continue(admitted) => {
-                        progress |= admitted;
-                        if admitted && worker.publish()? {
-                            if let Some(dual) = dual_ingress {
-                                let wide_items = dual.drain_wide_for_rank(rank, coordinator);
-                                if !wide_items.is_empty() {
-                                    worker.enqueue(wide_items);
-                                }
-                            }
-                            if matches!(worker.admit()?, std::ops::ControlFlow::Break(())) {
-                                worker.stop.store(true, Ordering::Release);
-                                coordinator.wake_all();
-                                break;
-                            }
-                        }
-                    }
-                    std::ops::ControlFlow::Break(()) => {
-                        worker.stop.store(true, Ordering::Release);
-                        coordinator.wake_all();
-                        break;
-                    }
-                }
-            }
-            if coordinator.any_waiting_at_wave() && local_plan.kind == GraphKind::Vision {
-                break;
-            }
+        } else {
+            worker.clear_fresh_dram_inbound();
         }
         if local_steps > 0 {
             progress |= service_dp_ep_store(rank, worker, backend, coordinator, fleet_metrics)?;
@@ -25698,6 +25830,351 @@ pub(super) mod tests {
             }
         });
         assert!(shared_closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dp_ep_pre_wave_dram_inbound_drain_completes_fast_restore_before_slow_wave_and_skips_nvme() {
+        use flare_selene::{
+            History, HostHit, HostStore, InboundTicket, PrefixKey, PublishedCheckpoint, StoreEvent,
+            StoreOutcome, StoreStats, index, shared::Tier,
+        };
+
+        /// Mock shared store whose `fetch` completes asynchronously after `fetch_delay` and
+        /// records `poll_elapsed` from `fetch()` to the first `poll()` that observes completion.
+        struct TimedAsyncMockStore {
+            page_tokens: u64,
+            tier: Tier,
+            fetch_delay: Duration,
+            saved: std::collections::HashMap<PrefixKey, u64>,
+            in_flight_fetches: Vec<(PrefixKey, u64, Instant)>,
+            events: Vec<StoreEvent>,
+            stats: StoreStats,
+            poll_elapsed_ms: Arc<Mutex<Vec<u64>>>,
+        }
+        impl HostStore for TimedAsyncMockStore {
+            fn set_target_rank(&mut self, _rank: Option<usize>) {}
+            fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
+                self.stats.lookups += 1;
+                let mut best: Option<HostHit> = None;
+                for (&key, &consumed_tokens) in &self.saved {
+                    if consumed_tokens > resident
+                        && consumed_tokens < before
+                        && history.key_at(consumed_tokens) == Some(key)
+                    {
+                        let pages = ((consumed_tokens / self.page_tokens)
+                            - (resident / self.page_tokens)) as usize;
+                        let candidate = HostHit {
+                            key,
+                            consumed_tokens,
+                            resident_tokens: resident,
+                            pages,
+                            bytes: (pages as u64) * 4096,
+                            tier: self.tier,
+                            pooled: false,
+                            estimated_seconds: 1e-9,
+                            chain: index::Match {
+                                key,
+                                consumed_tokens,
+                                resident_tokens: resident,
+                                nodes: vec![key],
+                                skip_pages: 0,
+                                pages,
+                            },
+                        };
+                        if best
+                            .as_ref()
+                            .is_none_or(|b| candidate.consumed_tokens > b.consumed_tokens)
+                        {
+                            best = Some(candidate);
+                        }
+                    }
+                }
+                if best.is_some() {
+                    self.stats.hits += 1;
+                }
+                best
+            }
+            fn store(&mut self, checkpoint: &PublishedCheckpoint) -> flare_selene::Result<StoreOutcome> {
+                let pages = checkpoint.chain_pages.len();
+                self.saved
+                    .insert(checkpoint.key, checkpoint.key.consumed_tokens);
+                self.stats.stored += 1;
+                self.stats.memory_records = self.saved.len();
+                self.stats.progress += 1;
+                self.events.push(StoreEvent::Stored {
+                    checkpoint: checkpoint.id,
+                    key: checkpoint.key,
+                    result: Ok((pages as u64) * 4096),
+                });
+                Ok(StoreOutcome::Queued)
+            }
+            fn can_fetch(&self, _hit: &HostHit) -> bool {
+                true
+            }
+            fn fetch(&mut self, hit: HostHit, _ticket: InboundTicket) -> flare_selene::Result<()> {
+                self.in_flight_fetches
+                    .push((hit.key, hit.bytes, Instant::now()));
+                Ok(())
+            }
+            fn poll(&mut self, events: &mut Vec<StoreEvent>) -> flare_selene::Result<()> {
+                let mut still_running = Vec::new();
+                for (key, bytes, started) in self.in_flight_fetches.drain(..) {
+                    let elapsed = started.elapsed();
+                    if elapsed >= self.fetch_delay {
+                        self.stats.fetched += 1;
+                        self.stats.bytes_in += bytes;
+                        self.stats.progress += 1;
+                        self.poll_elapsed_ms
+                            .lock()
+                            .unwrap()
+                            .push(elapsed.as_millis() as u64);
+                        self.events.push(StoreEvent::Fetched {
+                            key,
+                            result: Ok(bytes),
+                        });
+                    } else {
+                        still_running.push((key, bytes, started));
+                    }
+                }
+                self.in_flight_fetches = still_running;
+                events.extend(self.events.drain(..));
+                Ok(())
+            }
+            fn stats(&self) -> StoreStats {
+                self.stats
+            }
+            fn close(&mut self) -> flare_selene::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// Wraps `MockRankBackend` to inject a realistic collective-wave duration on Decode/Prefill
+        /// graphs (without slowing rank-local `Snapshot`/`Restore`/`Resume`), testing whether
+        /// `drain_fresh_dram_inbound_before_wave` polls a fast DRAM restore before entering the wave.
+        struct SlowCollectiveBackend {
+            inner: MockRankBackend,
+            collective_delay: Duration,
+            collective_delay_armed: Arc<AtomicBool>,
+        }
+        impl RankBackend for SlowCollectiveBackend {
+            fn manifest(&self) -> &ExecutionManifest {
+                self.inner.manifest()
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                self.inner.next_fence()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn submit_step(
+                &mut self,
+                graph_index: usize,
+                uploads: &[Upload<'_>],
+                requires_empty_queue: bool,
+                blocks_following: bool,
+            ) -> Result<Option<Fence>> {
+                let kind = self.inner.manifest().graphs[graph_index].kind;
+                if self.collective_delay_armed.load(Ordering::Acquire)
+                    && !matches!(
+                        kind,
+                        GraphKind::Snapshot
+                            | GraphKind::Restore
+                            | GraphKind::Resume
+                            | GraphKind::Init
+                            | GraphKind::Vision
+                    )
+                {
+                    thread::sleep(self.collective_delay);
+                }
+                self.inner
+                    .submit_step(graph_index, uploads, requires_empty_queue, blocks_following)
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+        }
+
+        let run_case = |tier: Tier, fetch_delay: Duration| -> Vec<u64> {
+            let (mut config, manifest, frontend) = dp_ep_test_config_and_manifest();
+            let world_size = config.parallelism.world_size();
+            config.limits.pages = 16;
+            config.limits.snapshots = 1;
+            let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+            let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+            let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
+            let fabric = Arc::new(MockEpFabric::new(world_size, 1024));
+            let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+                config.limits.pages * world_size as u32,
+                config.contract.cache.page_tokens,
+                0,
+                config.completion_token_capacity,
+            ));
+            let fleet_metrics = Arc::new(DpEpFleetMetrics::new_with_shared_store(
+                metrics.clone(),
+                world_size,
+                true,
+            ));
+            let stop = Arc::new(AtomicBool::new(false));
+            let collective_delay_armed = Arc::new(AtomicBool::new(false));
+            let poll_elapsed_ms = Arc::new(Mutex::new(Vec::new()));
+            let shared_handles = flare_selene::offload::share_across_dp_ep_ranks(
+                Box::new(TimedAsyncMockStore {
+                    page_tokens: config.contract.cache.page_tokens as u64,
+                    tier,
+                    fetch_delay,
+                    saved: std::collections::HashMap::new(),
+                    in_flight_fetches: Vec::new(),
+                    events: Vec::new(),
+                    stats: StoreStats::default(),
+                    poll_elapsed_ms: Arc::clone(&poll_elapsed_ms),
+                }),
+                world_size,
+            )
+            .unwrap();
+            let mut senders = Vec::with_capacity(world_size);
+            let mut receivers = Vec::with_capacity(world_size);
+            for _ in 0..world_size {
+                let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+                senders.push(tx);
+                receivers.push(rx);
+            }
+            struct StopGuard<'a> {
+                stop: &'a AtomicBool,
+                coord: &'a DpEpCoordinator,
+            }
+            impl Drop for StopGuard<'_> {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Release);
+                    self.coord.wake_all();
+                }
+            }
+            thread::scope(|scope| {
+                let _stop_guard = StopGuard {
+                    stop: &stop,
+                    coord: &coordinator,
+                };
+                let mut threads = Vec::new();
+                for (rank, (rx, store_handle)) in
+                    receivers.into_iter().zip(shared_handles.into_iter()).enumerate()
+                {
+                    let cfg = &config;
+                    let man = manifest.clone();
+                    let fe = &frontend;
+                    let st = &stop;
+                    let met = &metrics;
+                    let fmet = &fleet_metrics;
+                    let coord = &coordinator;
+                    let fab = fabric.clone();
+                    let armed = Arc::clone(&collective_delay_armed);
+                    threads.push(scope.spawn(move || {
+                        let scheduler =
+                            configure_scheduler(cfg, &man, PolicyConfig::default()).unwrap();
+                        let mut worker = new_dp_ep_worker(cfg, fe, st, met, scheduler, rx, 16);
+                        worker.inputs = Some(crate::model::Inputs::new(cfg, &man).unwrap());
+                        worker.attach_store(Some(Box::new(store_handle)));
+                        let mut backend = SlowCollectiveBackend {
+                            inner: MockRankBackend::new(rank, man, cfg, fab, Vec::new()),
+                            collective_delay: Duration::from_millis(80),
+                            collective_delay_armed: armed,
+                        };
+                        run_dp_ep_rank_with_chain(
+                            rank,
+                            &mut worker,
+                            &mut backend,
+                            coord,
+                            fmet,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                        let mut shutdown = Shutdown {
+                            drained: true,
+                            error: None,
+                        };
+                        worker.close_store(&mut shutdown);
+                    }));
+                }
+                let send_req = |rank: usize, tokens: Vec<u32>, max_tokens: u32| {
+                    let prompt = plain_prompt(tokens, max_tokens, None);
+                    let (_, guard) = router.route(&prompt.tokens);
+                    let (mut inc, handle) = make_incoming(prompt, metrics.clone(), guard);
+                    inc._rank_load = None;
+                    inc.host_lookup = true;
+                    senders[rank].send(vec![inc]).unwrap();
+                    coordinator.wake_all();
+                    handle
+                };
+                let wait_done = |mut handle: crate::server::Generation| {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while Instant::now() < deadline {
+                        match handle.events.try_recv() {
+                            Ok(crate::server::GenerationEvent::Finished { .. }) => return,
+                            Ok(crate::server::GenerationEvent::Error(e))
+                            | Ok(crate::server::GenerationEvent::AdmissionRejected(e)) => {
+                                panic!("unexpected request error: {e}");
+                            }
+                            Ok(_) => continue,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    panic!("request did not finish within 10s");
+                };
+
+                // Seed checkpoint A on rank 0 into shared host store, then evict it from rank 0 GPU.
+                let prompt_a: Vec<u32> = vec![65; 160];
+                wait_done(send_req(0, prompt_a.clone(), 2));
+                wait_done(send_req(0, vec![66; 160], 2));
+
+                // Arm 80 ms collective waves, start a peer decode request on rank 1 so a collective
+                // wave would otherwise run immediately while rank 2's restore is pending, and send
+                // extended prompt A to rank 2.
+                collective_delay_armed.store(true, Ordering::Release);
+                let peer_h = send_req(1, vec![68; 32], 3);
+                let mut prompt_a_ext = prompt_a;
+                prompt_a_ext.extend(std::iter::repeat_n(67u32, 20));
+                let restore_h = send_req(2, prompt_a_ext, 2);
+                wait_done(restore_h);
+                wait_done(peer_h);
+
+                stop.store(true, Ordering::Release);
+                coordinator.wake_all();
+                for t in threads {
+                    t.join().unwrap();
+                }
+            });
+            let out = poll_elapsed_ms.lock().unwrap().clone();
+            out
+        };
+
+        // 1. Local DRAM restore taking 2 ms must complete inside the pre-wave drain (well under
+        //    the 80 ms collective wave duration) instead of sitting unpolled across a full wave.
+        let dram_ms = run_case(Tier::Dram, Duration::from_millis(2));
+        assert_eq!(dram_ms.len(), 1, "expected 1 DRAM restore completion");
+        assert!(
+            dram_ms[0] < 40,
+            "fast local DRAM restore should be polled pre-wave (< 40 ms), got {} ms",
+            dram_ms[0]
+        );
+
+        // 2. NVMe restore is never pre-wave spin-waited; it still completes cleanly across waves.
+        let nvme_ms = run_case(Tier::Nvme, Duration::from_millis(2));
+        assert_eq!(nvme_ms.len(), 1, "expected 1 NVMe restore completion");
+
+        // 3. A genuinely slow DRAM restore exceeding the pre-wave cap exits the bounded wait
+        //    cleanly and finishes asynchronously without stalling or dropping the restore.
+        let slow_dram_ms = run_case(Tier::Dram, Duration::from_millis(35));
+        assert_eq!(slow_dram_ms.len(), 1, "expected 1 slow DRAM restore completion");
+        assert!(
+            slow_dram_ms[0] >= 35,
+            "slow DRAM restore must still report genuine >= 35 ms wall elapsed, got {} ms",
+            slow_dram_ms[0]
+        );
     }
 
     #[test]

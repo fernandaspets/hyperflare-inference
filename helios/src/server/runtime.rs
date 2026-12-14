@@ -476,7 +476,11 @@ fn is_permanent_plan_rejection(err: &Error) -> bool {
 }
 
 enum HostAdmission {
-    Admitted(RequestHandle, Option<crate::offload::LookupOutcome>),
+    Admitted(
+        RequestHandle,
+        Option<crate::offload::LookupOutcome>,
+        Option<crate::cache::PrefixKey>,
+    ),
     DeferredStoreInbound,
     DeferredInFlightPrefix {
         leader: RequestHandle,
@@ -2886,6 +2890,11 @@ struct Worker<'a> {
     /// When set, `complete_with_metrics` keeps Prometheus/trace GPU metrics intact while
     /// withholding the peer-stretched timing sample from `scheduler.costs` and `prefill_rate`.
     suppress_cost_observation: bool,
+    /// When set (DP-EP Wide serving), records freshly submitted local host-DRAM inbound
+    /// restore keys during `admit()` so the rank can poll them in a bounded pre-wave window
+    /// instead of stranding completed DMA replies unpolled across a collective wave.
+    track_fresh_dram_inbound: bool,
+    fresh_dram_inbound_keys: Vec<crate::cache::PrefixKey>,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -2995,7 +3004,28 @@ impl<'a> Worker<'a> {
             offload_background_urgent: false,
             dual_catalog: None,
             suppress_cost_observation: false,
+            track_fresh_dram_inbound: false,
+            fresh_dram_inbound_keys: Vec::new(),
         }
+    }
+
+    pub(super) fn enable_fresh_dram_inbound_tracking(&mut self) {
+        self.track_fresh_dram_inbound = true;
+    }
+
+    pub(super) fn retain_active_fresh_dram_inbound(&mut self) -> bool {
+        let scheduler = &self.scheduler;
+        self.fresh_dram_inbound_keys
+            .retain(|key| scheduler.has_inbound_ticket(key));
+        !self.fresh_dram_inbound_keys.is_empty()
+    }
+
+    pub(super) fn fresh_dram_inbound_len(&self) -> usize {
+        self.fresh_dram_inbound_keys.len()
+    }
+
+    pub(super) fn clear_fresh_dram_inbound(&mut self) {
+        self.fresh_dram_inbound_keys.clear();
     }
 
     fn update_offload_gate_urgency(&mut self, executor: &RankExecutor) {
@@ -4996,7 +5026,9 @@ impl<'a> Worker<'a> {
                                 None,
                                 checkpoint_accounting,
                             ) {
-                                Ok(admitted) => Ok(HostAdmission::Admitted(admitted.handle, None)),
+                                Ok(admitted) => {
+                                    Ok(HostAdmission::Admitted(admitted.handle, None, None))
+                                }
                                 Err((error, maybe_plan)) => {
                                     if !prompt_logprobs
                                         && matches!(
@@ -5015,8 +5047,10 @@ impl<'a> Worker<'a> {
                     }
                 };
 
-                let (handle, outcome) = match admission {
-                    Ok(HostAdmission::Admitted(handle, outcome)) => (handle, outcome),
+                let (handle, outcome, fresh_dram_inbound) = match admission {
+                    Ok(HostAdmission::Admitted(handle, outcome, fresh_dram_inbound)) => {
+                        (handle, outcome, fresh_dram_inbound)
+                    }
                     Ok(HostAdmission::DeferredStoreInbound) => {
                         if !has_pool_plan && let Some((plan, plan_gen)) = cached_plan {
                             match source {
@@ -5180,6 +5214,12 @@ impl<'a> Worker<'a> {
                 fifo_scan_start = 0;
                 if outcome.is_some() {
                     incoming.host_lookup_outcome = outcome;
+                }
+                if self.track_fresh_dram_inbound
+                    && let Some(key) = fresh_dram_inbound
+                    && !self.fresh_dram_inbound_keys.contains(&key)
+                {
+                    self.fresh_dram_inbound_keys.push(key);
                 }
                 let from_pending = parked.is_none();
                 incoming.blocked = None;
@@ -9449,7 +9489,7 @@ fn admit_with_host_store(
                         return Err(error);
                     }
                 };
-            return Ok(HostAdmission::Admitted(admitted.handle, None));
+            return Ok(HostAdmission::Admitted(admitted.handle, None, None));
         }
         let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
         let mut outcome = LookupOutcome::NoMatch;
@@ -9558,7 +9598,7 @@ fn admit_with_host_store(
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
-            return Ok(HostAdmission::Admitted(handle, Some(outcome)));
+            return Ok(HostAdmission::Admitted(handle, Some(outcome), None));
         };
         if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
             if store.inbound_in_flight() > 0
@@ -9608,6 +9648,7 @@ fn admit_with_host_store(
             return Ok(HostAdmission::Admitted(
                 handle,
                 Some(LookupOutcome::EnqueueRejected),
+                None,
             ));
         }
         let inbound = crate::scheduler::InboundRequest {
@@ -9681,6 +9722,7 @@ fn admit_with_host_store(
                 return Ok(HostAdmission::Admitted(
                     handle,
                     Some(LookupOutcome::CapacityRejected),
+                    None,
                 ));
             }
             Err((error, _maybe_plan)) => return Err(error),
@@ -9691,10 +9733,13 @@ fn admit_with_host_store(
             return Ok(HostAdmission::Admitted(
                 admitted.handle,
                 Some(LookupOutcome::Admitted),
+                None,
             ));
         };
         let key = ticket.key;
         let row_only = hit.pages == 0;
+        let local_dram_inbound =
+            (hit.tier == flare_selene::Tier::Dram && !hit.pooled).then_some(key);
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
         if row_only {
             row_restore_latency.start(key, source);
@@ -9712,11 +9757,14 @@ fn admit_with_host_store(
                 core_parameters,
                 Some(admitted_accounting),
             )
-            .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
+            .map(|handle| {
+                HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected), None)
+            });
         }
         Ok(HostAdmission::Admitted(
             admitted.handle,
             Some(LookupOutcome::Admitted),
+            local_dram_inbound,
         ))
     })();
     if matches!(result, Ok(HostAdmission::Admitted(..))) && let Some(key) = reused {
