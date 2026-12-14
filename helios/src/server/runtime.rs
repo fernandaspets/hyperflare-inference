@@ -6494,18 +6494,26 @@ impl<'a> Worker<'a> {
         if measured_step.kind != kind {
             return Err("completion graph kind differs from submitted step".into());
         }
-        for (row, lane) in measured_step.lanes.iter().enumerate() {
-            let record = &completion.records[lane.request.slot as usize];
-            if record.status != 0 {
-                crate::model::validate_completion(
-                    self.config,
-                    self.inputs
-                        .as_ref()
-                        .unwrap()
-                        .completion_contract_for_graph(completion.graph_index, &measured_step)?,
-                    measured_step.lane_kind(row),
-                    record,
-                )?;
+        if measured_step
+            .lanes
+            .iter()
+            .any(|lane| completion.records[lane.request.slot as usize].status != 0)
+        {
+            let contract = self
+                .inputs
+                .as_ref()
+                .unwrap()
+                .completion_contract_for_graph(completion.graph_index, &measured_step)?;
+            for (row, lane) in measured_step.lanes.iter().enumerate() {
+                let record = &completion.records[lane.request.slot as usize];
+                if record.status != 0 {
+                    crate::model::validate_completion(
+                        self.config,
+                        contract,
+                        measured_step.lane_kind(row),
+                        record,
+                    )?;
+                }
             }
         }
         if kind.is_prefill() || matches!(kind, GraphKind::Speculative | GraphKind::Decode) {
@@ -6658,24 +6666,6 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let mut burst_counts = vec![0u32; self.active.len()];
-        for token in &generated {
-            burst_counts[token.request.slot as usize] += 1;
-        }
-        for (slot, &count) in burst_counts.iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
-            if let Some(request) = self.active[slot].as_mut()
-                && !request.incoming.shadow_replica
-            {
-                if let Some(prev_ns) = request.carried.last_token_ns {
-                    self.metrics
-                        .record_inter_token_ns(completed_at_ns.saturating_sub(prev_ns));
-                }
-                request.carried.last_token_ns = Some(completed_at_ns);
-            }
-        }
         enum GuardAction {
             Inject(u32),
             Mask(Option<Vec<i32>>),
@@ -6688,6 +6678,68 @@ impl<'a> Worker<'a> {
             remaining: u32,
             action: GuardAction,
         }
+        struct CompleteFollowUps {
+            stopped: Vec<RequestHandle>,
+            transitions: Vec<(usize, RequestHandle, GrammarPark)>,
+            checkpoint_parks: Vec<(usize, RequestHandle, GrammarPark, bool)>,
+            guard_transitions: Vec<GuardTransition>,
+            skip_mask: crate::execution::LaneMask,
+        }
+        impl CompleteFollowUps {
+            fn new() -> Self {
+                Self {
+                    stopped: Vec::new(),
+                    transitions: Vec::new(),
+                    checkpoint_parks: Vec::new(),
+                    guard_transitions: Vec::new(),
+                    skip_mask: crate::execution::LaneMask::EMPTY,
+                }
+            }
+            #[inline]
+            fn is_skipped(&self, slot: usize) -> bool {
+                self.skip_mask.contains(slot)
+            }
+            #[inline]
+            fn push_stopped(&mut self, handle: RequestHandle) {
+                self.skip_mask.insert(handle.slot as usize);
+                self.stopped.push(handle);
+            }
+            #[inline]
+            fn push_transition(&mut self, entry: (usize, RequestHandle, GrammarPark)) {
+                self.skip_mask.insert(entry.0);
+                self.transitions.push(entry);
+            }
+            #[inline]
+            fn push_checkpoint_park(&mut self, entry: (usize, RequestHandle, GrammarPark, bool)) {
+                self.skip_mask.insert(entry.0);
+                self.checkpoint_parks.push(entry);
+            }
+            #[inline]
+            fn push_guard_transition(&mut self, transition: GuardTransition) {
+                self.skip_mask.insert(transition.slot);
+                self.guard_transitions.push(transition);
+            }
+        }
+        let mut follow_ups = CompleteFollowUps::new();
+        if !generated.is_empty() {
+            let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
+            let mut burst_mask = crate::execution::LaneMask::EMPTY;
+            for token in &generated {
+                let slot = token.request.slot as usize;
+                burst_counts[slot] += 1;
+                burst_mask.insert(slot);
+            }
+            for slot in burst_mask.iter() {
+                if let Some(request) = self.active[slot].as_mut()
+                    && !request.incoming.shadow_replica
+                {
+                    if let Some(prev_ns) = request.carried.last_token_ns {
+                        self.metrics
+                            .record_inter_token_ns(completed_at_ns.saturating_sub(prev_ns));
+                    }
+                    request.carried.last_token_ns = Some(completed_at_ns);
+                }
+            }
         let burst_geometry = |live: &crate::scheduler::LiveRequest,
                               slot: usize,
                               kept_in_burst: usize,
@@ -6745,22 +6797,16 @@ impl<'a> Worker<'a> {
                     .and_then(|s| s.matched().map(str::to_owned)),
             });
         };
-        let mut stopped = Vec::new();
-        let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
-        let mut checkpoint_parks: Vec<(usize, RequestHandle, GrammarPark, bool)> = Vec::new();
-        let mut guard_transitions: Vec<GuardTransition> = Vec::new();
         let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
-        let mut positions = vec![0usize; self.active.len()];
+        let mut positions = [0usize; crate::execution::REQUEST_LANES];
+        let mut published_mask = crate::execution::LaneMask::EMPTY;
+        let mut publication_advanced = false;
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
             positions[slot] += 1;
-            if stopped.contains(&token.request)
-                || transitions.iter().any(|(_, h, _)| *h == token.request)
-                || checkpoint_parks.iter().any(|(_, h, _, _)| *h == token.request)
-                || guard_transitions.iter().any(|t| t.handle == token.request)
-            {
+            if follow_ups.is_skipped(slot) {
                 continue;
             }
             if let Some(request) = self.active[slot]
@@ -6825,7 +6871,7 @@ impl<'a> Worker<'a> {
                                 if let Some(reasoning) = &mut request.reasoning {
                                     if let Err(error) = reasoning.push(injected) {
                                         request.incoming.fail(error);
-                                        stopped.push(token.request);
+                                        follow_ups.push_stopped(token.request);
                                         continue;
                                     }
                                 }
@@ -6838,15 +6884,21 @@ impl<'a> Worker<'a> {
                                     Ok(matched) => matched,
                                     Err(error) => {
                                         request.incoming.fail(error);
-                                        stopped.push(token.request);
+                                        follow_ups.push_stopped(token.request);
                                         continue;
                                     }
                                 };
-                                if request.incoming.publications.get() != before {
-                                    self.scheduler
-                                        .advance_to(super::observation::monotonic_ns())?;
+                                if request.incoming.publications.get() != before
+                                    && !published_mask.contains(slot)
+                                {
+                                    if !publication_advanced {
+                                        self.scheduler
+                                            .advance_to(super::observation::monotonic_ns())?;
+                                        publication_advanced = true;
+                                    }
                                     self.scheduler
                                         .published_output(token.request, completion.fence)?;
+                                    published_mask.insert(slot);
                                 }
                                 if stop {
                                     request.incoming.emit_finished(GenerationEvent::Finished {
@@ -6868,14 +6920,14 @@ impl<'a> Worker<'a> {
                                             .as_ref()
                                             .and_then(|s| s.matched().map(str::to_owned)),
                                     });
-                                    stopped.push(token.request);
+                                    follow_ups.push_stopped(token.request);
                                 } else {
                                     if budget_after > 0 {
                                         request.incoming.prompt.reasoning_cut = None;
                                         request.reasoning = None;
                                         self.active_reasoning_config[slot] = None;
                                     }
-                                    guard_transitions.push(GuardTransition {
+                                    follow_ups.push_guard_transition(GuardTransition {
                                         slot,
                                         handle: token.request,
                                         exact_len,
@@ -6893,7 +6945,7 @@ impl<'a> Worker<'a> {
                                     "length",
                                     crate::output::Termination::OutputLimit,
                                 );
-                                stopped.push(token.request);
+                                follow_ups.push_stopped(token.request);
                             }
                             continue;
                         }
@@ -6908,7 +6960,7 @@ impl<'a> Worker<'a> {
                             let (prompt_tokens, reused) =
                                 (live.prompt_tokens, live.reused_prompt_tokens());
                             if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
-                                guard_transitions.push(GuardTransition {
+                                follow_ups.push_guard_transition(GuardTransition {
                                     slot,
                                     handle: token.request,
                                     exact_len,
@@ -6925,7 +6977,7 @@ impl<'a> Worker<'a> {
                                     "length",
                                     crate::output::Termination::OutputLimit,
                                 );
-                                stopped.push(token.request);
+                                follow_ups.push_stopped(token.request);
                             }
                             continue;
                         }
@@ -6947,7 +6999,7 @@ impl<'a> Worker<'a> {
                                 "stop",
                                 crate::output::Termination::ProtocolStop,
                             );
-                            stopped.push(token.request);
+                            follow_ups.push_stopped(token.request);
                             continue;
                         }
                     }
@@ -6971,7 +7023,7 @@ impl<'a> Worker<'a> {
                                 ))
                                 .into(),
                             );
-                            stopped.push(token.request);
+                            follow_ups.push_stopped(token.request);
                             continue;
                         }
                     };
@@ -6991,7 +7043,7 @@ impl<'a> Worker<'a> {
                                 ))
                                 .into(),
                             );
-                            stopped.push(token.request);
+                            follow_ups.push_stopped(token.request);
                             continue;
                         }
                         let live = self.scheduler.request(token.request)?;
@@ -7000,7 +7052,7 @@ impl<'a> Worker<'a> {
                         let remaining = request.incoming.prompt.max_new_tokens.saturating_sub(emitted);
                         let exact_len = live.prompt_tokens + emitted as usize;
                         if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
-                            transitions.push((
+                            follow_ups.push_transition((
                                 slot,
                                 token.request,
                                 GrammarPark {
@@ -7016,7 +7068,7 @@ impl<'a> Worker<'a> {
                                 ExecutionError::Completion,
                                 "grammar rejected token with no remaining output capacity",
                             ));
-                            stopped.push(token.request);
+                            follow_ups.push_stopped(token.request);
                         }
                         continue;
                     }
@@ -7036,7 +7088,7 @@ impl<'a> Worker<'a> {
                     if let Err(error) = reasoning.push(token.token) {
                         // The budget tracker surfaces errors the client decoder would also report.
                         request.incoming.fail(error);
-                        stopped.push(token.request);
+                        follow_ups.push_stopped(token.request);
                         continue;
                     }
                 }
@@ -7055,7 +7107,7 @@ impl<'a> Worker<'a> {
                             ))
                             .into(),
                         );
-                        stopped.push(token.request);
+                        follow_ups.push_stopped(token.request);
                         continue;
                     }
                     self.admissions[slot]
@@ -7075,7 +7127,7 @@ impl<'a> Worker<'a> {
                                 ExecutionError::Completion,
                                 "generated token is missing its raw logprob record",
                             ));
-                            stopped.push(token.request);
+                            follow_ups.push_stopped(token.request);
                             continue;
                         }
                     }
@@ -7086,15 +7138,21 @@ impl<'a> Worker<'a> {
                     Ok(matched) => matched,
                     Err(error) => {
                         request.incoming.fail(error);
-                        stopped.push(token.request);
+                        follow_ups.push_stopped(token.request);
                         continue;
                     }
                 };
-                if request.incoming.publications.get() != before {
-                    self.scheduler
-                        .advance_to(super::observation::monotonic_ns())?;
+                if request.incoming.publications.get() != before
+                    && !published_mask.contains(slot)
+                {
+                    if !publication_advanced {
+                        self.scheduler
+                            .advance_to(super::observation::monotonic_ns())?;
+                        publication_advanced = true;
+                    }
                     self.scheduler
                         .published_output(token.request, completion.fence)?;
+                    published_mask.insert(slot);
                 }
                 if !stop && was_one_shot_mask && !terminating_eos {
                     let live = self.scheduler.request(token.request)?;
@@ -7121,7 +7179,7 @@ impl<'a> Worker<'a> {
                                     .set_grammar(crate::model::AdmissionGrammar::Disabled);
                             }
                             GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
-                                checkpoint_parks.push((
+                                follow_ups.push_checkpoint_park((
                                     slot,
                                     token.request,
                                     GrammarPark {
@@ -7135,7 +7193,7 @@ impl<'a> Worker<'a> {
                                 ));
                             }
                             GrammarTransitionAction::Rollback => {
-                                guard_transitions.push(GuardTransition {
+                                follow_ups.push_guard_transition(GuardTransition {
                                     slot,
                                     handle: token.request,
                                     exact_len,
@@ -7170,7 +7228,7 @@ impl<'a> Worker<'a> {
                                 .as_ref()
                                 .and_then(|s| s.matched().map(str::to_owned)),
                         });
-                    stopped.push(token.request);
+                    follow_ups.push_stopped(token.request);
                 } else if speculative_grammar && !is_open {
                     let grammar_stopped = request
                         .incoming
@@ -7217,7 +7275,7 @@ impl<'a> Worker<'a> {
                                     ))
                                     .into(),
                                 );
-                                stopped.push(token.request);
+                                follow_ups.push_stopped(token.request);
                                 continue;
                             }
                             request.incoming.prompt.reasoning_cut = None;
@@ -7250,7 +7308,7 @@ impl<'a> Worker<'a> {
                                         .set_grammar(crate::model::AdmissionGrammar::Masked(mask));
                                 }
                                 GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
-                                    checkpoint_parks.push((
+                                    follow_ups.push_checkpoint_park((
                                         slot,
                                         token.request,
                                         GrammarPark {
@@ -7264,7 +7322,7 @@ impl<'a> Worker<'a> {
                                     ));
                                 }
                                 GrammarTransitionAction::Rollback => {
-                                    transitions.push((
+                                    follow_ups.push_transition((
                                         slot,
                                         token.request,
                                         GrammarPark {
@@ -7316,7 +7374,7 @@ impl<'a> Worker<'a> {
                                 request.incoming.grammar_reasoning_mode = Some(true);
                             }
                             GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
-                                checkpoint_parks.push((
+                                follow_ups.push_checkpoint_park((
                                     slot,
                                     token.request,
                                     GrammarPark {
@@ -7330,7 +7388,7 @@ impl<'a> Worker<'a> {
                                 ));
                             }
                             GrammarTransitionAction::Rollback => {
-                                transitions.push((
+                                follow_ups.push_transition((
                                     slot,
                                     token.request,
                                     GrammarPark {
@@ -7347,6 +7405,14 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        }
+        let CompleteFollowUps {
+            stopped,
+            mut transitions,
+            checkpoint_parks,
+            guard_transitions,
+            ..
+        } = follow_ups;
         self.retire(&stopped)?;
         for lane in &measured_step.lanes {
             let slot = lane.request.slot as usize;
@@ -12406,6 +12472,262 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn complete_follow_ups_lane_mask_and_batched_publication_match_legacy_semantics() {
+        use crate::execution::{LaneMask, REQUEST_LANES};
+        use crate::scheduler::RequestHandle;
+
+        // Simulate a C2048 (`512` lanes/rank, up to 4 tokens/lane) speculative wave where
+        // every 16th lane stops/transitions mid-burst and every other lane publishes 3..4 tokens.
+        let mut generated = Vec::with_capacity(REQUEST_LANES * 4);
+        for slot in 0..REQUEST_LANES {
+            let count = if slot % 3 == 0 { 4 } else { 3 };
+            for tok in 0..count {
+                generated.push((
+                    RequestHandle {
+                        slot: slot as u32,
+                        generation: 10 + slot as u64,
+                    },
+                    100 + tok as u32,
+                ));
+            }
+        }
+
+        // Legacy oracle: 4-way linear Vec scan + per-token publication checks.
+        let mut legacy_stopped = Vec::new();
+        let mut legacy_trans = Vec::new();
+        let mut legacy_cp = Vec::new();
+        let mut legacy_guard = Vec::new();
+        let mut legacy_pos = vec![0usize; REQUEST_LANES];
+        let mut legacy_emitted = vec![0u32; REQUEST_LANES];
+        let mut legacy_pub_slots = LaneMask::EMPTY;
+        for &(handle, _) in &generated {
+            let slot = handle.slot as usize;
+            let pos = legacy_pos[slot];
+            legacy_pos[slot] += 1;
+            if legacy_stopped.contains(&handle)
+                || legacy_trans.iter().any(|h| *h == handle)
+                || legacy_cp.iter().any(|h| *h == handle)
+                || legacy_guard.iter().any(|h| *h == handle)
+            {
+                continue;
+            }
+            legacy_emitted[slot] += 1;
+            legacy_pub_slots.insert(slot);
+            if pos == 1 {
+                match slot % 64 {
+                    0 => legacy_stopped.push(handle),
+                    16 => legacy_trans.push(handle),
+                    32 => legacy_cp.push(handle),
+                    48 => legacy_guard.push(handle),
+                    _ => {}
+                }
+            }
+        }
+
+        // Optimized path: `LaneMask` `skip_mask` + stack `positions` + once-per-slot `published_mask`.
+        let mut skip_mask = LaneMask::EMPTY;
+        let mut published_mask = LaneMask::EMPTY;
+        let mut opt_stopped = Vec::new();
+        let mut opt_trans = Vec::new();
+        let mut opt_cp = Vec::new();
+        let mut opt_guard = Vec::new();
+        let mut opt_pos = [0usize; REQUEST_LANES];
+        let mut opt_emitted = [0u32; REQUEST_LANES];
+        let mut clock_calls = 0usize;
+        let mut published_calls = 0usize;
+        for &(handle, _) in &generated {
+            let slot = handle.slot as usize;
+            let pos = opt_pos[slot];
+            opt_pos[slot] += 1;
+            if skip_mask.contains(slot) {
+                continue;
+            }
+            opt_emitted[slot] += 1;
+            if !published_mask.contains(slot) {
+                if clock_calls == 0 {
+                    clock_calls += 1;
+                }
+                published_calls += 1;
+                published_mask.insert(slot);
+            }
+            if pos == 1 {
+                match slot % 64 {
+                    0 => {
+                        skip_mask.insert(slot);
+                        opt_stopped.push(handle);
+                    }
+                    16 => {
+                        skip_mask.insert(slot);
+                        opt_trans.push(handle);
+                    }
+                    32 => {
+                        skip_mask.insert(slot);
+                        opt_cp.push(handle);
+                    }
+                    48 => {
+                        skip_mask.insert(slot);
+                        opt_guard.push(handle);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(opt_stopped, legacy_stopped);
+        assert_eq!(opt_trans, legacy_trans);
+        assert_eq!(opt_cp, legacy_cp);
+        assert_eq!(opt_guard, legacy_guard);
+        assert_eq!(opt_emitted.as_slice(), legacy_emitted.as_slice());
+        assert_eq!(published_mask, legacy_pub_slots);
+        assert_eq!(clock_calls, 1);
+        assert_eq!(published_calls, REQUEST_LANES);
+    }
+
+    #[test]
+    #[ignore = "off-card CPU release A/B microbenchmark; run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_worker_complete_loop_hotpath_ab() {
+        use crate::execution::{LaneMask, REQUEST_LANES};
+        use crate::scheduler::RequestHandle;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ITERS: usize = 5_000;
+        let mut generated = Vec::with_capacity(REQUEST_LANES * 4);
+        for slot in 0..REQUEST_LANES {
+            let count = if slot % 2 == 0 { 4 } else { 3 };
+            for tok in 0..count {
+                generated.push((
+                    RequestHandle {
+                        slot: slot as u32,
+                        generation: 100 + slot as u64,
+                    },
+                    tok as u32,
+                ));
+            }
+        }
+
+        // Legacy oracle: per-wave heap `burst_counts`/`positions`, 4-way Vec linear scans,
+        // and per-token `monotonic_ns()` clock sampling.
+        let mut legacy_sum = 0u64;
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            let mut burst_counts = vec![0u32; REQUEST_LANES];
+            for &(handle, _) in black_box(&generated) {
+                burst_counts[handle.slot as usize] += 1;
+            }
+            for (slot, &count) in burst_counts.iter().enumerate() {
+                if count != 0 {
+                    legacy_sum = legacy_sum.wrapping_add(slot as u64);
+                }
+            }
+            let mut stopped = Vec::new();
+            let mut trans = Vec::new();
+            let mut cp = Vec::new();
+            let mut guard = Vec::new();
+            let mut positions = vec![0usize; REQUEST_LANES];
+            let mut last_ns = 0u64;
+            for &(handle, _) in black_box(&generated) {
+                let slot = handle.slot as usize;
+                let pos = positions[slot];
+                positions[slot] += 1;
+                if stopped.contains(&handle)
+                    || trans.iter().any(|h| *h == handle)
+                    || cp.iter().any(|h| *h == handle)
+                    || guard.iter().any(|h| *h == handle)
+                {
+                    continue;
+                }
+                last_ns = crate::server::observation::monotonic_ns();
+                legacy_sum = legacy_sum.wrapping_add(pos as u64);
+                if pos == 1 {
+                    match slot % 64 {
+                        0 => stopped.push(handle),
+                        16 => trans.push(handle),
+                        32 => cp.push(handle),
+                        48 => guard.push(handle),
+                        _ => {}
+                    }
+                }
+            }
+            black_box(last_ns);
+        }
+        let legacy_us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+        // Optimized path: stack arrays + `LaneMask` (`burst_mask`, `skip_mask`, `published_mask`)
+        // + once-per-wave `monotonic_ns()`.
+        let mut opt_sum = 0u64;
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let mut burst_counts = [0u32; REQUEST_LANES];
+            let mut burst_mask = LaneMask::EMPTY;
+            for &(handle, _) in black_box(&generated) {
+                let slot = handle.slot as usize;
+                burst_counts[slot] += 1;
+                burst_mask.insert(slot);
+            }
+            for slot in burst_mask.iter() {
+                opt_sum = opt_sum.wrapping_add(slot as u64);
+            }
+            let mut skip_mask = LaneMask::EMPTY;
+            let mut published_mask = LaneMask::EMPTY;
+            let mut publication_advanced = false;
+            let mut stopped = Vec::new();
+            let mut trans = Vec::new();
+            let mut cp = Vec::new();
+            let mut guard = Vec::new();
+            let mut positions = [0usize; REQUEST_LANES];
+            let mut last_ns = 0u64;
+            for &(handle, _) in black_box(&generated) {
+                let slot = handle.slot as usize;
+                let pos = positions[slot];
+                positions[slot] += 1;
+                if skip_mask.contains(slot) {
+                    continue;
+                }
+                if !published_mask.contains(slot) {
+                    if !publication_advanced {
+                        last_ns = crate::server::observation::monotonic_ns();
+                        publication_advanced = true;
+                    }
+                    published_mask.insert(slot);
+                }
+                opt_sum = opt_sum.wrapping_add(pos as u64);
+                if pos == 1 {
+                    match slot % 64 {
+                        0 => {
+                            skip_mask.insert(slot);
+                            stopped.push(handle);
+                        }
+                        16 => {
+                            skip_mask.insert(slot);
+                            trans.push(handle);
+                        }
+                        32 => {
+                            skip_mask.insert(slot);
+                            cp.push(handle);
+                        }
+                        48 => {
+                            skip_mask.insert(slot);
+                            guard.push(handle);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            black_box((last_ns, stopped.len(), trans.len(), cp.len(), guard.len()));
+        }
+        let opt_us = t1.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+        assert_eq!(legacy_sum, opt_sum);
+        eprintln!(
+            "BENCH_WORKER_COMPLETE_C2048 (B=512, {} tokens/wave, 32 follow-ups, iters={ITERS}): \
+             legacy={legacy_us:.2}us/wave opt={opt_us:.2}us/wave speedup={:.2}x checksum={opt_sum}",
+            generated.len(),
+            legacy_us / opt_us
+        );
     }
 }
 
