@@ -830,3 +830,177 @@ fn deepseek_tool_markup_uses_special_dsml_token() {
         assert_eq!(parsed.ended, 1);
     }
 }
+
+#[test]
+fn heavy_parallel_v41_dsml_calls_preserve_grounding_zero_arg_namespaced_and_literal_markup() {
+    let contract: PreparedContract =
+        serde_json::from_str(include_str!("support/contracts/deepseek41.json")).unwrap();
+    let tools = vec![
+        json!({"type":"function","function":{"name":"lookup"}}),
+        json!({"type":"function","function":{"name":"ping"}}),
+        json!({"type":"function","function":{"name":"annotate"}}),
+        json!({"type":"function","function":{"name":"search::lookup"}}),
+    ];
+    let dsml_token = 128_825u32;
+    let think_end_token = 128_822u32;
+    let plain_token = 42u32;
+
+    // 8 parallel calls mixing multi-arg, 0-arg, all 8 grounding tokens, nested JSON,
+    // namespaced tool names, and literal plain-text `</｜DSML｜ parameter>` inside values.
+    #[derive(Clone)]
+    enum Piece {
+        Control(u32, &'static str),
+        Plain(&'static str),
+    }
+    let pieces = [
+        Piece::Plain("Planning 8 parallel calls with <｜ref｜>target<｜/ref｜>."),
+        Piece::Control(think_end_token, "</think>"),
+        Piece::Plain("\n\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" calls>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke name=\"lookup\">\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter name=\"query\" string=\"true\">first</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter name=\"limit\" string=\"false\">2</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter>\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke name=\"ping\">\n\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke name=\"annotate\">\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(
+            " parameter name=\"region\" string=\"true\"><｜ref｜>obj<｜/ref｜><｜box｜>1,2<｜/box｜><｜point｜>3,4<｜/point｜><｜polygon｜>5,6<｜/polygon｜></",
+        ),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter>\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke name=\"lookup\">\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(
+            " parameter name=\"raw\" string=\"true\">literal </｜DSML｜ parameter> stays inside</",
+        ),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter>\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke name=\"search::lookup\">\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter name=\"q\" string=\"true\">ns call</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter>\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke name=\"annotate\">\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter name=\"items\" string=\"false\">[{\"ok\":true},null,7]</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter>\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke name=\"lookup\">\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter name=\"query\" string=\"true\">seventh</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" parameter>\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke>\n<"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke name=\"ping\">\n\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" invoke>\n</"),
+        Piece::Control(dsml_token, "｜DSML｜"),
+        Piece::Plain(" calls>"),
+    ];
+
+    for char_by_char in [false, true] {
+        let mut parser = OutputPipeline::new(OutputConfig {
+            syntax: contract.frontend.clone(),
+            control_tokens: vec![
+                (think_end_token, "</think>".into()),
+                (dsml_token, "｜DSML｜".into()),
+            ],
+            content: flare_helios::output::tagged::OutputConfig {
+                structured: false,
+                start: OutputStart::Reasoning,
+                tools: tools.clone(),
+            },
+        });
+        let mut parsed = Parsed::default();
+        for piece in &pieces {
+            match piece {
+                Piece::Control(id, text) => {
+                    parser.push(Input::Token(*id)).unwrap();
+                    for event in parser.push(Input::Text(text)).unwrap() {
+                        parsed.event(event);
+                    }
+                }
+                Piece::Plain(text) if char_by_char => {
+                    for (i, ch) in text.char_indices() {
+                        parser.push(Input::Token(plain_token)).unwrap();
+                        for event in parser.push(Input::Text(&text[i..i + ch.len_utf8()])).unwrap()
+                        {
+                            parsed.event(event);
+                        }
+                    }
+                }
+                Piece::Plain(text) => {
+                    parser.push(Input::Token(plain_token)).unwrap();
+                    for event in parser.push(Input::Text(text)).unwrap() {
+                        parsed.event(event);
+                    }
+                }
+            }
+        }
+        for event in parser.finish(Termination::Eos).unwrap() {
+            parsed.event(event);
+        }
+
+        assert_eq!(
+            parsed.reasoning,
+            "Planning 8 parallel calls with <｜ref｜>target<｜/ref｜>."
+        );
+        assert!(parsed.content.is_empty());
+        assert_eq!(parsed.ended, 8);
+        let names: Vec<&str> = parsed.calls.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "lookup",
+                "ping",
+                "annotate",
+                "lookup",
+                "search::lookup",
+                "annotate",
+                "lookup",
+                "ping"
+            ]
+        );
+        assert_eq!(
+            parsed.arguments(),
+            vec![
+                json!({"query": "first", "limit": 2}),
+                json!({}),
+                json!({"region": "<｜ref｜>obj<｜/ref｜><｜box｜>1,2<｜/box｜><｜point｜>3,4<｜/point｜><｜polygon｜>5,6<｜/polygon｜>"}),
+                json!({"raw": "literal </｜DSML｜ parameter> stays inside"}),
+                json!({"q": "ns call"}),
+                json!({"items": [{"ok": true}, null, 7]}),
+                json!({"query": "seventh"}),
+                json!({}),
+            ]
+        );
+    }
+}
