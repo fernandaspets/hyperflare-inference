@@ -1858,6 +1858,19 @@ impl RequestScheduler {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn request_demand_epoch(&self, handle: RequestHandle) -> u64 {
+        self.request(handle).unwrap().checkpoints.demand_epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_checkpoint_demand_epochs(plan: &ScheduledPlan) -> Vec<u64> {
+        plan.checkpoint_plans
+            .iter()
+            .map(|cp| cp.accounting.demand_epoch)
+            .collect()
+    }
+
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn export_locked_plan(&self, plan: &ScheduledPlan) -> LockedStepPlan {
         LockedStepPlan {

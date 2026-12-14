@@ -2837,6 +2837,51 @@ fn should_yield_before_next_rank_local(
         || elapsed_ns >= MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING
 }
 
+/// Applies pre-cycle Narrow cancellations *before* latched host-KV fetch completions so
+/// failed-restore requeues (`worker.parked.push_front`) cannot shift `parked` indices or
+/// move an active `Inbound` slot out from under `cancels`.
+///
+/// Returns `(had_cancels, applied_fetches)`.
+fn apply_narrow_cycle_cancels_and_fetches(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    dual: &DualModeIngress,
+    fleet_metrics: &DpEpFleetMetrics,
+    decision: &mut NarrowCycleDecision,
+    narrow_want_retry_deferred: &mut bool,
+) -> Result<(bool, bool)> {
+    let had_cancels = match decision {
+        NarrowCycleDecision::TransitionToWide { cancels }
+        | NarrowCycleDecision::RetryDeferred { cancels }
+        | NarrowCycleDecision::Admit { cancels, .. }
+        | NarrowCycleDecision::Step { cancels, .. } => {
+            if cancels.any() {
+                let taken = std::mem::take(cancels);
+                if worker.cancel_narrow_queues(taken)? {
+                    *narrow_want_retry_deferred = true;
+                }
+                fleet_metrics.update_worker(rank, worker, true);
+                true
+            } else {
+                false
+            }
+        }
+        NarrowCycleDecision::Stop | NarrowCycleDecision::RelievePressure { .. } => false,
+    };
+    let latched_fetches = dual.take_latched_narrow_fetches(rank);
+    let applied_fetches = if !latched_fetches.is_empty() {
+        let changed = worker.apply_narrow_fetched_completions(&latched_fetches)?;
+        if changed {
+            *narrow_want_retry_deferred = true;
+            fleet_metrics.update_worker(rank, worker, true);
+        }
+        changed
+    } else {
+        false
+    };
+    Ok((had_cancels, applied_fetches))
+}
+
 /// Executes one DP-EP rank's serving loop over any [`RankBackend`] (pure Wide mode).
 #[allow(dead_code)]
 pub(super) fn run_dp_ep_rank<B: RankBackend>(
@@ -3006,7 +3051,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     worker.store.as_ref().is_some_and(|store| store.has_records()),
                 );
             }
-            let (wake_epoch, decision) = coordinator.agree_narrow_cycle(
+            let (wake_epoch, mut decision) = coordinator.agree_narrow_cycle(
                 rank,
                 NarrowRankStatus {
                     active_count,
@@ -3036,23 +3081,17 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             if matches!(decision, NarrowCycleDecision::Stop) {
                 return Ok(());
             }
-            let latched_fetches = dual.take_latched_narrow_fetches(rank);
-            let applied_fetches = if !latched_fetches.is_empty() {
-                let changed = worker.apply_narrow_fetched_completions(&latched_fetches)?;
-                if changed {
-                    narrow_want_retry_deferred = true;
-                    fleet_metrics.update_worker(rank, worker, true);
-                }
-                changed
-            } else {
-                false
-            };
+            let (had_cancels, applied_fetches) = apply_narrow_cycle_cancels_and_fetches(
+                rank,
+                worker,
+                dual,
+                fleet_metrics,
+                &mut decision,
+                &mut narrow_want_retry_deferred,
+            )?;
             match decision {
                 NarrowCycleDecision::Stop => return Ok(()),
-                NarrowCycleDecision::TransitionToWide { cancels } => {
-                    if cancels.any() {
-                        worker.cancel_narrow_queues(cancels)?;
-                    }
+                NarrowCycleDecision::TransitionToWide { .. } => {
                     worker.drop_shadow_replica_slots()?;
                     dual.record_wide_owner_prefixes(rank, worker);
                     fleet_metrics.update_worker(rank, worker, true);
@@ -3094,10 +3133,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     }
                     fleet_metrics.update_worker(rank, worker, true);
                 }
-                NarrowCycleDecision::RetryDeferred { cancels } => {
-                    if cancels.any() {
-                        let _ = worker.cancel_narrow_queues(cancels)?;
-                    }
+                NarrowCycleDecision::RetryDeferred { .. } => {
                     // Bounded pass-once FIFO retry executed unanimously by every rank so local
                     // snapshot drain or publication differences cannot split barrier participation.
                     match worker.retry_narrow_deferred_once(rank, coordinator, fleet_metrics, dual)? {
@@ -3129,10 +3165,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                         }
                     }
                 }
-                NarrowCycleDecision::Admit { cancels, count } => {
-                    if cancels.any() && worker.cancel_narrow_queues(cancels)? {
-                        narrow_want_retry_deferred = true;
-                    }
+                NarrowCycleDecision::Admit { count, .. } => {
                     let batch = dual.take_narrow_batch(rank, count);
                     let mut defer_tail = worker.has_narrow_capacity_deferred();
                     let mut escalated_to_wide = false;
@@ -3194,12 +3227,8 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                         fleet_metrics.update_worker(rank, worker, true);
                     }
                 }
-                NarrowCycleDecision::Step { cancels, step } => {
-                    if cancels.any() {
-                        if worker.cancel_narrow_queues(cancels)? {
-                            narrow_want_retry_deferred = true;
-                        }
-                        fleet_metrics.update_worker(rank, worker, true);
+                NarrowCycleDecision::Step { step, .. } => {
+                    if had_cancels {
                         continue;
                     }
                     match step {
@@ -26080,7 +26109,10 @@ pub(super) mod tests {
                         result: Ok(hit.bytes),
                     },
                 );
-                if self.hold_fetch_ranks.load(Ordering::Acquire) && matches!(target, Some(2 | 3)) {
+                // Hold both the owner rank (0 or 1 under SLRU XXH3) and a peer rank (2) so
+                // TransitionToWide cannot drop the held shadow and finish + re-enter Narrow
+                // before the test observes `ExecutionMode::Wide`.
+                if self.hold_fetch_ranks.load(Ordering::Acquire) && matches!(target, Some(0 | 1 | 2)) {
                     self.held_fetches.push(ev);
                     self.held_seen.fetch_add(1, Ordering::Release);
                 } else {
@@ -26270,21 +26302,31 @@ pub(super) mod tests {
                         "partial rank fetch failure must fall back cleanly to cold prefill"
                     );
                 } else {
-                    // Case 2: Ranks 2 & 3 hold Fetched mid-restore while a C3 burst escalates Narrow -> Wide!
+                    // Case 2: Ranks 0, 1, 2 hold Fetched mid-restore while rank 3 finishes early
+                    // and a C3 burst escalates Narrow -> Wide!
                     hold_fetch_ranks.store(true, Ordering::Release);
                     let h_restore = submit(prompt_a_ext);
                     let hold_deadline = Instant::now() + Duration::from_secs(3);
-                    while held_seen.load(Ordering::Acquire) < 2 {
+                    while held_seen.load(Ordering::Acquire) < 3 {
                         assert!(
                             Instant::now() < hold_deadline,
-                            "ranks 2 & 3 did not enter held fetch"
+                            "held ranks did not enter held fetch"
                         );
                         thread::sleep(Duration::from_millis(2));
                     }
-                    // Enqueue 3 extra requests (> narrow_lanes = 2) to force TransitionToWide mid-restore!
-                    let burst_handles: Vec<_> = (0..3)
-                        .map(|i| submit(vec![70 + i as u32; 80]))
-                        .collect();
+                    // Enqueue 3 extra requests (> narrow_lanes = 2) atomically to force
+                    // TransitionToWide mid-restore without racing single-item Narrow drains.
+                    let mut burst_in = Vec::with_capacity(3);
+                    let mut burst_handles = Vec::with_capacity(3);
+                    for i in 0..3u32 {
+                        let prompt = plain_prompt(vec![70 + i; 80], 2, None);
+                        let (mut inc, handle) = make_dual_incoming(prompt, metrics.clone());
+                        inc.host_lookup = true;
+                        burst_in.push(inc);
+                        burst_handles.push(handle);
+                    }
+                    dual_ingress.try_enqueue(burst_in).unwrap();
+                    coordinator.wake_all();
                     let mode_deadline = Instant::now() + Duration::from_secs(3);
                     while coordinator.mode() != ExecutionMode::Wide {
                         assert!(
@@ -26989,5 +27031,281 @@ pub(super) mod tests {
         ));
         assert_eq!(worker.active_count(), max_active);
         assert!(worker.pending.is_empty());
+    }
+
+    #[test]
+    fn narrow_cancel_runs_before_failed_fetch_requeue_preserving_parked_indices_and_cancelling_inbound() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let page_tokens = config.contract.cache.page_tokens as u64;
+        let stop = AtomicBool::new(false);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(256, 64, 0, 8));
+        let fleet_metrics = DpEpFleetMetrics::new_with_shared_store(metrics.clone(), 2, true);
+        let router = Arc::new(DpRouter::new(2, 4));
+        let dual = DualModeIngress::new_with_shared_host_store(router, 2, 16, true);
+        let (scheduler, dual_catalog_state) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 16);
+        worker.dual_catalog = dual_catalog_state;
+
+        let make_parked = |prompt_tok: u32, req_id: u64| {
+            let prompt = plain_prompt(vec![prompt_tok; 16], 4, None);
+            let (mut inc, handle) = make_dual_incoming(prompt, metrics.clone());
+            inc.narrow_request_id = req_id;
+            let stops = crate::server::stops::TokenStops::new(
+                vec![],
+                config.contract.vocabulary,
+            )
+            .unwrap();
+            let parked = super::super::Parked {
+                checkpoint_accounting: Default::default(),
+                last_token: None,
+                stops,
+                text_stops: None,
+                carried: Default::default(),
+                held_logprobs: VecDeque::new(),
+                reasoning: None,
+                reasoning_config: None,
+                downshift_readmitted: false,
+            };
+            (inc, parked, handle)
+        };
+
+        let admit_inbound_slot = |worker: &mut Worker<'_>,
+                                  dual: &DualModeIngress,
+                                  tok: u32,
+                                  req_id: u64| {
+            let prompt_tokens = vec![tok; (page_tokens * 2 + 16) as usize];
+            let prompt = plain_prompt(prompt_tokens.clone(), 4, None);
+            let (mut inc, handle) = make_dual_incoming(prompt, metrics.clone());
+            inc.narrow_request_id = req_id;
+            let spec = crate::scheduler::RequestSpec {
+                prompt: prompt_tokens,
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            };
+            let plan = worker.scheduler.plan_admission(&spec).unwrap();
+            let consumed_tokens = page_tokens * 2;
+            let key = plan.history().key_at(consumed_tokens).unwrap();
+            let admitted = worker
+                .scheduler
+                .admit_planned_with_checkpoint_accounting(
+                    spec,
+                    plan,
+                    Some(crate::scheduler::InboundRequest {
+                        key,
+                        consumed_tokens,
+                        pages: 2,
+                    }),
+                    None,
+                )
+                .unwrap();
+            assert!(admitted.ticket.is_some());
+            assert!(worker.scheduler.has_inbound_ticket(&key));
+            let slot = admitted.handle.slot as usize;
+            let stops = crate::server::stops::TokenStops::new(
+                vec![],
+                config.contract.vocabulary,
+            )
+            .unwrap();
+            worker.active[slot] = Some(super::super::Active {
+                request: admitted.handle,
+                incoming: inc,
+                last_token: None,
+                next_image: 0,
+                selected_images: vec![],
+                prepared_image: None,
+                stops,
+                text_stops: None,
+                carried: Default::default(),
+                checkpoint_accounting: Default::default(),
+                held_logprobs: VecDeque::new(),
+                reasoning: None,
+                pending_grammar_park: None,
+            });
+            dual.register_narrow_fetch(key);
+            let (tracked0, done0) = dual.record_narrow_fetch_done_if_tracked(0, key, false);
+            assert!(tracked0 && !done0);
+            let (tracked1, all_done) = dual.record_narrow_fetch_done_if_tracked(1, key, false);
+            assert!(tracked1 && all_done);
+            (slot, key, handle)
+        };
+
+        // Case A: active Inbound slot AND parked[1] are cancelled in the same cycle that the
+        // Inbound host-KV restore fails (`ok = false`). Cancels must run BEFORE
+        // `apply_narrow_fetched_completions`.
+        let (slot_a, key_a, gen_inbound_a) = admit_inbound_slot(&mut worker, &dual, 71, 100);
+        let (inc_live_a, parked_live_a, _gen_live_a) = make_parked(72, 101);
+        let (inc_dead_a, parked_dead_a, gen_dead_a) = make_parked(73, 102);
+        let cancel_inbound_a = worker.active[slot_a].as_ref().unwrap().incoming.cancelled.clone();
+        let cancel_dead_a = inc_dead_a.cancelled.clone();
+        worker.parked.push_back((inc_live_a, parked_live_a));
+        worker.parked.push_back((inc_dead_a, parked_dead_a));
+
+        cancel_inbound_a.store(true, Ordering::Release);
+        cancel_dead_a.store(true, Ordering::Release);
+        let cancels_a = worker.narrow_cancel_masks();
+        let mut decision_a = dual.decide_narrow_leader(
+            4,
+            crate::execution::dp_ep::NarrowSurvivingCounts {
+                active: 0,
+                parked: 1,
+                pending: 0,
+                ..Default::default()
+            },
+            cancels_a,
+            None,
+            false,
+            NarrowStep::Idle,
+        );
+        let mut retry_a = false;
+        let (had_cancels_a, applied_fetches_a) = apply_narrow_cycle_cancels_and_fetches(
+            0,
+            &mut worker,
+            &dual,
+            &fleet_metrics,
+            &mut decision_a,
+            &mut retry_a,
+        )
+        .unwrap();
+        assert!(had_cancels_a && applied_fetches_a && retry_a);
+        assert_eq!(worker.active_count(), 0);
+        assert!(!worker.scheduler.has_inbound_ticket(&key_a));
+        assert_eq!(worker.parked.len(), 1);
+        assert_eq!(worker.parked[0].0.narrow_request_id, 101);
+        drop(gen_inbound_a);
+        drop(gen_dead_a);
+
+        // Case B: active Inbound slot is LIVE while parked[1] is cancelled in the same cycle that
+        // the Inbound fetch fails (`ok = false`).
+        let (slot_b, key_b, _gen_inbound_b) = admit_inbound_slot(&mut worker, &dual, 81, 200);
+        let (inc_dead_b, parked_dead_b, _gen_dead_b) = make_parked(82, 201);
+        let cancel_dead_b = inc_dead_b.cancelled.clone();
+        worker.parked.push_back((inc_dead_b, parked_dead_b));
+        cancel_dead_b.store(true, Ordering::Release);
+        let cancels_b = worker.narrow_cancel_masks();
+        assert!(!crate::execution::dp_ep::NarrowCancelMasks::has_word_bit(
+            &cancels_b.active,
+            slot_b
+        ));
+        assert!(crate::execution::dp_ep::NarrowCancelMasks::has_word_bit(
+            &cancels_b.parked,
+            1
+        ));
+        let mut decision_b = dual.decide_narrow_leader(
+            4,
+            crate::execution::dp_ep::NarrowSurvivingCounts {
+                active: 1,
+                parked: 1,
+                pending: 0,
+                ..Default::default()
+            },
+            cancels_b,
+            None,
+            false,
+            NarrowStep::Idle,
+        );
+        let mut retry_b = false;
+        let (had_cancels_b, applied_fetches_b) = apply_narrow_cycle_cancels_and_fetches(
+            0,
+            &mut worker,
+            &dual,
+            &fleet_metrics,
+            &mut decision_b,
+            &mut retry_b,
+        )
+        .unwrap();
+        assert!(had_cancels_b && applied_fetches_b);
+        assert_eq!(worker.active_count(), 0);
+        assert!(!worker.scheduler.has_inbound_ticket(&key_b));
+        let surviving_ids: Vec<u64> = worker
+            .parked
+            .iter()
+            .map(|(inc, _)| inc.narrow_request_id)
+            .collect();
+        assert_eq!(surviving_ids, vec![200, 101]);
+    }
+
+    #[test]
+    fn requote_locked_captures_preserves_peer_demand_epoch_under_clock_skew() {
+        let (config, manifest, _frontend) = dual_catalog_fixture(2);
+        let (mut sched0, _) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let (mut sched1, _) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+
+        let dummy_spec = || crate::scheduler::RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: vec![],
+            prompt: vec![42; 16],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        };
+        let capture_spec = || crate::scheduler::RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: vec![200],
+            prompt: vec![65; 250],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        };
+        let run_init = |sched: &mut RequestScheduler,
+                        h: crate::scheduler::RequestHandle,
+                        fence: u64| {
+            let init = sched.plan_rank_local_maintenance().unwrap();
+            sched.commit(&init, crate::cache::Fence(fence)).unwrap();
+            let mut recs = vec![crate::execution::CompletionRecord::default(); 4];
+            recs[h.slot as usize] = crate::execution::CompletionRecord {
+                generation: h.generation as i64,
+                submission_sequence: fence as i64,
+                status: 1,
+                token_id: -1,
+                ..Default::default()
+            };
+            sched
+                .complete(crate::cache::Fence(fence), &recs, Default::default())
+                .unwrap();
+        };
+
+        // Skew rank 0's cache clock well ahead of rank 1's.
+        for _ in 0..10 {
+            let h = sched0.admit(dummy_spec()).unwrap();
+            sched0.cancel(h).unwrap();
+        }
+        let h0 = sched0.admit(capture_spec()).unwrap();
+        let h1 = sched1.admit(capture_spec()).unwrap();
+        let epoch0 = sched0.request_demand_epoch(h0);
+        let epoch1 = sched1.request_demand_epoch(h1);
+        assert!(epoch0 > epoch1 + 5);
+        run_init(&mut sched0, h0, 1);
+        run_init(&mut sched1, h1, 1);
+
+        let plan0 = sched0
+            .plan_single_prefill(GraphKind::Prefill, 256)
+            .or_else(|| sched0.plan_single_prefill(GraphKind::TerminalPrefill, 256))
+            .expect("rank 0 prefill plan");
+        assert!(!RequestScheduler::plan_checkpoint_demand_epochs(&plan0).is_empty());
+        let locked = sched0.export_locked_plan(&plan0);
+        let plan1 = sched1
+            .materialize_locked_plan(&locked)
+            .expect("rank 1 materialize locked plan");
+        let epochs1 = RequestScheduler::plan_checkpoint_demand_epochs(&plan1);
+        assert!(!epochs1.is_empty());
+        for ep in epochs1 {
+            assert_eq!(ep, epoch1);
+        }
+        sched0.commit(&plan0, crate::cache::Fence(2)).unwrap();
+        sched1.commit(&plan1, crate::cache::Fence(2)).unwrap();
+        assert_eq!(sched1.request_demand_epoch(h1), epoch1);
     }
 }
