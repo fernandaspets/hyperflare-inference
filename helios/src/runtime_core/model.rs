@@ -3254,7 +3254,13 @@ mod tests {
             crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES
         );
         let dp4_gate = build_copy_gate(true, dp4, 4).expect("DP4-EP4 gate enabled");
-        assert_eq!(dp4_gate.streak_limits(), (8, 32));
+        assert_eq!(
+            dp4_gate.streak_limits(),
+            (
+                crate::offload::copy_gate::DP_EP_MAX_PEER_STREAK_URGENT * 4,
+                crate::offload::copy_gate::DP_EP_MAX_PEER_STREAK_BACKGROUND * 4,
+            )
+        );
         assert_eq!(
             dp4_gate.offload_quantum_bytes(crate::offload::OffloadPriority::Urgent),
             crate::offload::copy_gate::DP_EP_OFFLOAD_QUANTUM_BYTES
@@ -3264,7 +3270,13 @@ mod tests {
             crate::offload::copy_gate::DP_EP_OFFLOAD_QUANTUM_BYTES
         );
         let dp8_gate = build_copy_gate(true, dp8, 8).expect("DP8-EP8 gate enabled");
-        assert_eq!(dp8_gate.streak_limits(), (16, 64));
+        assert_eq!(
+            dp8_gate.streak_limits(),
+            (
+                crate::offload::copy_gate::DP_EP_MAX_PEER_STREAK_URGENT * 8,
+                crate::offload::copy_gate::DP_EP_MAX_PEER_STREAK_BACKGROUND * 8,
+            )
+        );
     }
 
     #[test]

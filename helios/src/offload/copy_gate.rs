@@ -77,10 +77,11 @@ pub const GATED_BACKGROUND_BATCH_BYTES: usize = 4 << 20;
 /// offload batch (inbound H2D restore or pressure-promoted background unpin) is
 /// waiting before [`CopyEngineGate::for_dp_ep`] yields one concurrent offload wave.
 ///
-/// Under `W`-rank single-host DP-EP, the effective budget is `2·W` admissions:
-/// one split speculative wave (`SplitProposal` + `SplitVerify`, `2·W` admissions)
-/// or two single-graph waves (prefill or pure decode, `W` admissions each).
-pub const DP_EP_MAX_PEER_STREAK_URGENT: usize = 2;
+/// Under `W`-rank single-host DP-EP, the effective budget is `1·W` admissions:
+/// one single-graph wave (prefill or pure decode, `W` admissions) or one split
+/// phase (yielding cleanly after one chained split wave too), preventing urgent
+/// H2D restores from waiting behind two consecutive 200 ms prefill waves.
+pub const DP_EP_MAX_PEER_STREAK_URGENT: usize = 1;
 
 /// Base consecutive peer-copy admissions per DP-EP rank while only opportunistic
 /// background offload batches (outbound D2H checkpoint capture without GPU cache
@@ -89,7 +90,7 @@ pub const DP_EP_MAX_PEER_STREAK_URGENT: usize = 2;
 ///
 /// Under `W`-rank single-host DP-EP, the effective budget is `8·W` admissions:
 /// four split speculative waves or eight single-graph waves (~0.8–2.0 s at high
-/// concurrency), tightening to `2·W` under GPU cache unpin pressure.
+/// concurrency), tightening to `1·W` under GPU cache unpin pressure.
 pub const DP_EP_MAX_PEER_STREAK_BACKGROUND: usize = 8;
 
 /// Maximum bytes transferred per gated Copy Engine offload lease per rank on
@@ -479,7 +480,7 @@ impl CopyEngineGate {
     /// wide collective waves span hundreds of milliseconds and `local_ranks` independent
     /// rank threads acquire [`PeerGraphGuard`] per graph submission.
     ///
-    /// Uses [`DP_EP_MAX_PEER_STREAK_URGENT`] (`2·W`) and
+    /// Uses [`DP_EP_MAX_PEER_STREAK_URGENT`] (`1·W`) and
     /// [`DP_EP_MAX_PEER_STREAK_BACKGROUND`] (`8·W`) admission streaks alongside a
     /// [`DP_EP_OFFLOAD_QUANTUM_BYTES`] (`64 MiB`) per-rank raw transfer quantum so
     /// host prefix-cache restores and captures sustain throughput without starving
@@ -579,6 +580,18 @@ impl CopyEngineGate {
             .unwrap_or_else(|e| e.into_inner())
             .state
             .poisoned
+    }
+
+    /// True when at least one urgent offload batch (inbound H2D restore) is currently
+    /// waiting to acquire the gate, allowing coalesced background D2H workers on any
+    /// rank to yield after their current chunk instead of chaining additional D2H jobs.
+    pub fn has_urgent_waiting(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .urgent_waiting
+            > 0
     }
 
     /// Promote or demote waiting background D2H captures between the background
@@ -2313,17 +2326,33 @@ mod tests {
 
         // Split speculative DP4-EP4 waves (8 peer admissions/wave):
         // wave 1 registers waiter after enter_peer, then waves 2..=33 (32 waves) count:
-        // - Urgent (limit 8): yields every 1 split wave -> 32 yields.
+        // - Urgent (limit 4): yields every 1 split wave -> 32 yields.
         // - Background (limit 32): yields every 4 split waves -> 8 yields (vs 1 on un-tuned 256).
-        // - Background under unpin pressure (limit 8): yields every 1 split wave -> 32 yields.
+        // - Background under unpin pressure (limit 4): yields every 1 split wave -> 32 yields.
         assert_eq!(run_dp4_waves(8, 33, OffloadPriority::Urgent, false), 32);
         assert_eq!(run_dp4_waves(8, 33, OffloadPriority::Background, false), 8);
         assert_eq!(run_dp4_waves(8, 33, OffloadPriority::Background, true), 32);
 
         // Single-graph DP4-EP4 waves (prefill or pure decode, 4 peer admissions/wave):
-        // - Urgent (limit 8): yields every 2 waves -> 16 yields over 32 counted waves.
+        // - Urgent (limit 4): yields every 1 wave -> 32 yields over 32 counted waves.
         // - Background (limit 32): yields every 8 waves -> 4 yields over 32 counted waves.
-        assert_eq!(run_dp4_waves(4, 33, OffloadPriority::Urgent, false), 16);
+        // - Background under unpin pressure (limit 4): yields every 1 wave -> 32 yields.
+        assert_eq!(run_dp4_waves(4, 33, OffloadPriority::Urgent, false), 32);
         assert_eq!(run_dp4_waves(4, 33, OffloadPriority::Background, false), 4);
+        assert_eq!(run_dp4_waves(4, 33, OffloadPriority::Background, true), 32);
+
+        // `has_urgent_waiting` reports blocked urgent offload waiters accurately.
+        let wait_gate = Arc::new(CopyEngineGate::for_dp_ep(4));
+        assert!(!wait_gate.has_urgent_waiting());
+        let peer = wait_gate.enter_peer_graph().unwrap();
+        let waiter_gate = Arc::clone(&wait_gate);
+        let waiter = std::thread::spawn(move || {
+            let _lease = waiter_gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        });
+        wait_gate.wait_offload_waiting(1, Duration::from_secs(5));
+        assert!(wait_gate.has_urgent_waiting());
+        drop(peer);
+        waiter.join().unwrap();
+        assert!(!wait_gate.has_urgent_waiting());
     }
 }
