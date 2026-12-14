@@ -50,6 +50,16 @@ pub struct DpEpReadySummary {
     pub max_single_prefill_tokens: usize,
     pub max_encoder_single_prefill_tokens: usize,
     pub max_terminal_single_prefill_tokens: usize,
+    /// Slot of the oldest ready `TerminalPrefill`-class request waiting at least
+    /// [`PACKED_PREFILL_STARVATION_AGE_NS`] without progress (lowest `admission_order`,
+    /// ties broken by lowest slot index).
+    pub oldest_aged_terminal_slot: Option<u32>,
+    /// Single-wave prefill work (under `prefill_chunk_size`) for [`Self::oldest_aged_terminal_slot`].
+    pub oldest_aged_terminal_work: usize,
+    /// Slot of the oldest ready aged `TerminalPrefill`-class request whose single-wave work fits
+    /// within the widest declared packed `TerminalPrefill` per-lane query limit (`None` when no
+    /// packed `TerminalPrefill` graph is declared or no aged terminal request fits one wave).
+    pub oldest_aged_packable_terminal_slot: Option<u32>,
 }
 
 /// Candidate DP-EP prefill plan whose checkpoint capture quotes have not yet been
@@ -3560,8 +3570,11 @@ impl RequestScheduler {
             .speculative_fixed_width
             .or_else(|| self.speculative_widths.last().copied())
             .unwrap_or(1);
+        let max_packed_term_lane = self.max_packed_terminal_lane_limit();
         let mut spec_requests = Vec::new();
-        for entry in &self.slots {
+        let mut oldest_aged_terminal: Option<(u64, u32, usize)> = None;
+        let mut oldest_aged_packable_terminal: Option<(u64, u32)> = None;
+        for (slot_idx, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
                 continue;
             };
@@ -3643,6 +3656,24 @@ impl RequestScheduler {
                             summary.ready_terminal_prefill_tokens.saturating_add(work);
                         summary.max_terminal_single_prefill_tokens =
                             summary.max_terminal_single_prefill_tokens.max(work);
+                        if self.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                            >= PACKED_PREFILL_STARVATION_AGE_NS
+                        {
+                            let cand = (r.admission_order, slot_idx as u32, work);
+                            if oldest_aged_terminal.is_none_or(|best| {
+                                (cand.0, cand.1) < (best.0, best.1)
+                            }) {
+                                oldest_aged_terminal = Some(cand);
+                            }
+                            if max_packed_term_lane > 0
+                                && work <= max_packed_term_lane
+                                && oldest_aged_packable_terminal.is_none_or(|best| {
+                                    (cand.0, cand.1) < best
+                                })
+                            {
+                                oldest_aged_packable_terminal = Some((cand.0, cand.1));
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -3679,6 +3710,13 @@ impl RequestScheduler {
                     summary.max_decode_width = summary.max_decode_width.max(tokens);
                 }
             }
+        }
+        if let Some((_, slot, work)) = oldest_aged_terminal {
+            summary.oldest_aged_terminal_slot = Some(slot);
+            summary.oldest_aged_terminal_work = work;
+        }
+        if let Some((_, slot)) = oldest_aged_packable_terminal {
+            summary.oldest_aged_packable_terminal_slot = Some(slot);
         }
         summary
     }
@@ -4039,6 +4077,83 @@ impl RequestScheduler {
             checkpoint_plans: Vec::new(),
         };
         Some(PrefillProposalPlan(plan))
+    }
+
+    /// Plans a single-request prefill (`Prefill`, `TerminalPrefill`, or `ScoredPrefill`)
+    /// directly targeting one specific `slot` in O(1) without scanning other slots or
+    /// letting storm SRPT redirect selection away from an aged rescue target.
+    pub fn plan_single_prefill_for_slot(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+        slot: u32,
+    ) -> Option<PrefillProposalPlan> {
+        if !self.submissions.is_empty() || !kind.is_prefill() {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: 1,
+            tokens: capacity,
+            prefill: 0,
+            packed: 0,
+        };
+        let duration_ns = self.costs.duration_key(key)?;
+        let expected_request_kind = if kind == GraphKind::ScoredPrefill {
+            GraphKind::ScoredPrefill
+        } else {
+            GraphKind::Prefill
+        };
+        let r = self
+            .slots
+            .get(slot as usize)
+            .and_then(|entry| entry.request.as_ref())
+            .filter(|r| self.eligible(r) && self.request_kind(r) == Some(expected_request_kind))?;
+        let need_scope = self.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| self.checkpoint_planning_scope());
+        let cut = self.checkpoint_cut(r);
+        let work = self.prefill_work_through(r, capacity, cut);
+        if work == 0 {
+            return None;
+        }
+        let through = r.scheduled_consumed.checked_add(work as u64)?;
+        if through > self.limits.max_sequence_tokens as u64
+            || self.pages_through(r, through) > r.reserved_pages.len()
+        {
+            return None;
+        }
+        let terminal_only = self.prefill_requires_terminal_completion(r, cut);
+        let resolved = self.resolve_prefill_kind(r, capacity, work, cut);
+        if kind == GraphKind::Prefill && (terminal_only || resolved != GraphKind::Prefill) {
+            return None;
+        }
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        Some(PrefillProposalPlan(ScheduledPlan {
+            owner: self.plan_owner.clone(),
+            step,
+            epochs: vec![r.epoch],
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: self.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        }))
     }
 
     /// Tier-1 inline collector for [`Self::plan_single_prefill_for_proposal`] when 2 or more
@@ -4495,6 +4610,7 @@ impl RequestScheduler {
         let sub_window_terminal = kind == GraphKind::TerminalPrefill
             && !self.terminal_prefill_catalog.is_empty()
             && token_capacity < packed_token_capacity;
+        let max_single_term = self.terminal_prefill_catalog.last().copied().unwrap_or(0);
         let max_chunk = self.limits.prefill_chunk_size;
         let mut candidates: Vec<(bool, bool, bool, bool, u64, u64, usize, usize)> = Vec::new();
         let mut has_in_progress = false;
@@ -4524,6 +4640,7 @@ impl RequestScheduler {
             }
             let through = r.scheduled_consumed.saturating_add(max_work as u64);
             let completes_prompt = through >= r.prompt_tokens as u64;
+            let remaining_prompt = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
             let is_encoder_only = sub_window_terminal && !terminal_only && {
                 let full_work = self.prefill_work_through(r, max_chunk, cut);
                 if full_work > max_work {
@@ -4568,7 +4685,6 @@ impl RequestScheduler {
                 >= PACKED_PREFILL_STARVATION_AGE_NS;
             has_in_progress |= in_progress;
             has_aged |= aged;
-            let remaining_prompt = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
             candidates.push((
                 prefers,
                 in_progress,
@@ -4790,6 +4906,32 @@ impl RequestScheduler {
                 }
             }
 
+            // Avoid slicing unstarted multi-chunk `TerminalPrefill` prompts into tiny sub-window
+            // slivers when a productive sub-window wave (>= 2 lanes) is already forming or when
+            // reserving an aged slot:
+            // - When a wider packed `TerminalPrefill` shape exists (`max_packed_term_lane >
+            //   lane_limit`, e.g. `w=512`/`w=1024` above `w=128`), leave `> 2 * lane_limit`
+            //   prompts intact for the wider packed shape or single-lane rescue.
+            // - On the widest packed `TerminalPrefill` shape (`w=1024` with wide-packed or
+            //   `w=128` alone without wide-packed), keep multi-chunk prompts up to
+            //   `max(2 * lane_limit, 1024)` packable (e.g. 2-4 waves of 16-wide `b16-w128` still
+            //   beat 1-lane prefill when no `w=512` exists) and only skip `> max(2 * lane_limit,
+            //   1024)` woodchipping prompts.
+            let max_packed_term_lane = self.max_packed_terminal_lane_limit();
+            let oversized_threshold = if max_packed_term_lane > lane_limit {
+                (lane_limit as u64).saturating_mul(2)
+            } else {
+                (lane_limit as u64).saturating_mul(2).max(1_024)
+            };
+            let skip_oversized_unstarted = |rem_p: u64, completes: bool| -> bool {
+                sub_window_terminal
+                    && want_prefers
+                    && !completes
+                    && max_single_term > lane_limit
+                    && rem_p > oversized_threshold
+                    && (rem_p <= max_single_term as u64 || lane_limit < 1024)
+            };
+
             // 2. Reserve at most ONE oldest admissible aged unstarted lane per wave for
             //    strict starvation freedom without collapsing the rest of the wave to FIFO.
             let mut reserved_aged_slot: Option<usize> = None;
@@ -4798,8 +4940,11 @@ impl RequestScheduler {
                 aged_unstarted.extend(
                     candidates
                         .iter()
-                        .filter(|&&(prefers, in_progress, _, aged, ..)| {
-                            prefers == want_prefers && !in_progress && aged
+                        .filter(|&&(prefers, in_progress, comp, aged, _, rem_p, _, _)| {
+                            prefers == want_prefers
+                                && !in_progress
+                                && aged
+                                && !skip_oversized_unstarted(rem_p, comp)
                         })
                         .map(|&(_, _, _, _, order, _, work, slot)| (order, work, slot)),
                 );
@@ -4854,11 +4999,12 @@ impl RequestScheduler {
                 partials_buf.extend(
                     candidates
                         .iter()
-                        .filter(|&&(prefers, in_progress, _, _, _, _, _, slot)| {
+                        .filter(|&&(prefers, in_progress, comp, _, _, rem_p, _, slot)| {
                             prefers == want_prefers
                                 && !in_progress
                                 && reserved_aged_slot != Some(slot)
                                 && !admitted_unstarted.contains(slot)
+                                && !(lanes.len() >= 2 && skip_oversized_unstarted(rem_p, comp))
                         })
                         .map(|&(_, _, _, _, order, rem_p, work, slot)| {
                             (work, rem_p, order, slot)
@@ -6377,6 +6523,7 @@ mod policy_fast_path_tests {
         let sub_window_terminal = kind == GraphKind::TerminalPrefill
             && !s.terminal_prefill_catalog.is_empty()
             && token_capacity < packed_token_capacity;
+        let max_single_term = s.terminal_prefill_catalog.last().copied().unwrap_or(0);
         let max_chunk = s.limits.prefill_chunk_size;
         let mut candidates: Vec<(bool, bool, bool, bool, u64, u64, usize, usize)> = Vec::new();
         for (slot, entry) in s.slots.iter().enumerate() {
@@ -6404,6 +6551,7 @@ mod policy_fast_path_tests {
             }
             let through = r.scheduled_consumed.saturating_add(max_work as u64);
             let completes_prompt = through >= r.prompt_tokens as u64;
+            let remaining_prompt = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
             let is_encoder_only = sub_window_terminal && !terminal_only && {
                 let full_work = s.prefill_work_through(r, max_chunk, cut);
                 if full_work > max_work {
@@ -6441,7 +6589,6 @@ mod policy_fast_path_tests {
             let in_progress = r.scheduled_consumed > r.prefix_tokens;
             let aged = s.now_ns.saturating_sub(r.accounting.last_progress_ns)
                 >= PACKED_PREFILL_STARVATION_AGE_NS;
-            let remaining_prompt = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
             candidates.push((
                 prefers,
                 in_progress,
@@ -6628,12 +6775,29 @@ mod policy_fast_path_tests {
                     );
                 }
             }
+            let max_packed_term_lane = s.max_packed_terminal_lane_limit();
+            let oversized_threshold = if max_packed_term_lane > lane_limit {
+                (lane_limit as u64).saturating_mul(2)
+            } else {
+                (lane_limit as u64).saturating_mul(2).max(1_024)
+            };
+            let skip_oversized_unstarted = |rem_p: u64, completes: bool| -> bool {
+                sub_window_terminal
+                    && want_prefers
+                    && !completes
+                    && max_single_term > lane_limit
+                    && rem_p > oversized_threshold
+                    && (rem_p <= max_single_term as u64 || lane_limit < 1024)
+            };
             let mut reserved_aged_slot: Option<usize> = None;
             if !scheduled_aged && lanes.len() < batch_capacity && remaining > 0 {
                 let mut aged_unstarted: Vec<(u64, usize, usize)> = candidates
                     .iter()
-                    .filter(|&&(prefers, in_progress, _, aged, ..)| {
-                        prefers == want_prefers && !in_progress && aged
+                    .filter(|&&(prefers, in_progress, comp, aged, _, rem_p, _, _)| {
+                        prefers == want_prefers
+                            && !in_progress
+                            && aged
+                            && !skip_oversized_unstarted(rem_p, comp)
                     })
                     .map(|&(_, _, _, _, order, _, work, slot)| (order, work, slot))
                     .collect();
@@ -6678,11 +6842,12 @@ mod policy_fast_path_tests {
             if lanes.len() < batch_capacity && remaining > 0 {
                 let mut partials: Vec<(usize, u64, u64, usize)> = candidates
                     .iter()
-                    .filter(|&&(prefers, in_progress, _, _, _, _, _, slot)| {
+                    .filter(|&&(prefers, in_progress, comp, _, _, rem_p, _, slot)| {
                         prefers == want_prefers
                             && !in_progress
                             && reserved_aged_slot != Some(slot)
                             && !admitted_unstarted.contains(&slot)
+                            && !(lanes.len() >= 2 && skip_oversized_unstarted(rem_p, comp))
                     })
                     .map(|&(_, _, _, _, order, rem_p, work, slot)| (work, rem_p, order, slot))
                     .collect();

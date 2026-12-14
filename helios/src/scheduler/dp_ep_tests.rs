@@ -2461,6 +2461,203 @@ fn packed_terminal_prefill_excludes_encoder_only_prompts_while_keeping_terminal_
 }
 
 #[test]
+fn sub_window_packed_terminal_skips_oversized_and_tracks_aged_rescue_slots() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let admit_prompt = |sched: &mut RequestScheduler, len: usize, base: u32| {
+        let mut s = spec(len, 8);
+        s.prompt = (0..len as u32).map(|t| base + t).collect();
+        sched.admit(s).unwrap()
+    };
+
+    // 1. Multi-width packed TerminalPrefill catalog (`b16-w128`, `b4-w512`, `b4-w1024`):
+    //    `b16-w128` must NOT woodchip unstarted >256-token prompts (neither aged 400-token nor
+    //    aged 2,800-token) once >=2 short <=128-token lanes pack, while `b4-w512` completes the
+    //    400-token prompt and skips the 2,800-token prompt. `dp_ep_ready_summary` tracks both
+    //    `oldest_aged_terminal_slot` (2,800-tok) and `oldest_aged_packable_terminal_slot`
+    //    (400-tok), and `plan_single_prefill_for_slot` rescues the 2,800-tok slot directly in O(1)
+    //    without storm-SRPT redirection onto short prompts.
+    let mut multi = scheduler(16, 2048, 128);
+    multi.limits.prefill_chunk_size = 4096;
+    multi.limits.max_sequence_tokens = 16_384;
+    multi.prefill_graphs(&[256, 512, 1024, 2048, 4096]).unwrap();
+    multi
+        .terminal_prefill_graphs(&[256, 512, 1024, 2048, 4096])
+        .unwrap();
+    multi
+        .packed_prefill_graphs(&[
+            (GraphKind::TerminalPrefill, 16, 128, 2048),
+            (GraphKind::TerminalPrefill, 4, 512, 2048),
+            (GraphKind::TerminalPrefill, 4, 1024, 4096),
+        ])
+        .unwrap();
+    let mut graphs = tests::duration_graphs(16);
+    let push_unique = |graphs: &mut Vec<GraphDescriptor>, g: GraphDescriptor| {
+        if !graphs.iter().any(|x| {
+            x.kind == g.kind
+                && x.batch_capacity == g.batch_capacity
+                && x.token_capacity == g.token_capacity
+                && x.packed_token_capacity == g.packed_token_capacity
+                && x.prefill_capacity == g.prefill_capacity
+                && x.draft_tokens == g.draft_tokens
+        }) {
+            graphs.push(g);
+        }
+    };
+    for cap in [256, 512, 1024, 2048, 4096] {
+        push_unique(&mut graphs, make_graph(GraphKind::Prefill, 1, cap, 0));
+        push_unique(
+            &mut graphs,
+            make_graph(GraphKind::TerminalPrefill, 1, cap, 0),
+        );
+    }
+    push_unique(
+        &mut graphs,
+        make_graph(GraphKind::TerminalPrefill, 16, 128, 2048),
+    );
+    push_unique(
+        &mut graphs,
+        make_graph(GraphKind::TerminalPrefill, 4, 512, 2048),
+    );
+    push_unique(
+        &mut graphs,
+        make_graph(GraphKind::TerminalPrefill, 4, 1024, 4096),
+    );
+    multi.measured_graph_durations(&graphs).unwrap();
+
+    let complete_init = |sched: &mut RequestScheduler, step: &ScheduledStep, fence_id: u64| {
+        let mut recs = vec![CompletionRecord::default(); sched.limits.request_slots];
+        for lane in &step.lanes {
+            let req = sched.request(lane.request).unwrap();
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence_id as i64,
+                consumed_tokens: req.consumed_tokens as i64,
+                generated_tokens: req.generated_tokens as i64,
+                token_id: -1,
+                status: 1,
+                ..Default::default()
+            };
+        }
+        sched.complete(Fence(fence_id), &recs, Default::default()).unwrap();
+    };
+
+    multi.now_ns = 1_000_000_000;
+    let large_aged = admit_prompt(&mut multi, 2800, 10_000);
+    let med_aged = admit_prompt(&mut multi, 400, 20_000);
+    let init1 = multi.plan_rank_local().unwrap();
+    multi.commit(&init1, Fence(1)).unwrap();
+    complete_init(&mut multi, &init1, 1);
+
+    // Advance past PACKED_PREFILL_STARVATION_AGE_NS (2s) and admit 3 fresh short prompts.
+    multi.now_ns = 4_000_000_000;
+    let short_a = admit_prompt(&mut multi, 64, 30_000);
+    let short_b = admit_prompt(&mut multi, 64, 40_000);
+    let short_c = admit_prompt(&mut multi, 64, 50_000);
+    let init2 = multi.plan_rank_local().unwrap();
+    multi.commit(&init2, Fence(2)).unwrap();
+    complete_init(&mut multi, &init2, 2);
+
+    let summary = multi.dp_ep_ready_summary();
+    assert_eq!(summary.oldest_aged_terminal_slot, Some(large_aged.slot));
+    assert_eq!(summary.oldest_aged_terminal_work, 2800);
+    assert_eq!(
+        summary.oldest_aged_packable_terminal_slot,
+        Some(med_aged.slot),
+        "oldest_aged_packable_terminal_slot must track the oldest aged prompt <= max packed lane limit (1024)"
+    );
+
+    let p128 = multi
+        .plan_packed_prefill_for_proposal(GraphKind::TerminalPrefill, 16, 128, 2048)
+        .expect("b16-w128 must still pack the 3 short prompts");
+    let slots_128: Vec<u32> = p128.lanes().iter().map(|l| l.request.slot).collect();
+    assert!(slots_128.contains(&short_a.slot) && slots_128.contains(&short_b.slot) && slots_128.contains(&short_c.slot));
+    assert!(
+        !slots_128.contains(&med_aged.slot) && !slots_128.contains(&large_aged.slot),
+        "b16-w128 must not woodchip >256-token unstarted prompts when w=512/w=1024 exist (got {slots_128:?})"
+    );
+    assert!(!multi.prefill_plan_completes_slot(&p128, med_aged.slot));
+
+    let p512 = multi
+        .plan_packed_prefill_for_proposal(GraphKind::TerminalPrefill, 4, 512, 2048)
+        .expect("b4-w512 must pack aged 400-token prompt alongside short lanes");
+    assert!(
+        multi.prefill_plan_completes_slot(&p512, med_aged.slot),
+        "b4-w512 must complete aged 400-token prompt in one wave"
+    );
+    assert!(
+        !p512.lanes().iter().any(|l| l.request.slot == large_aged.slot),
+        "b4-w512 must not slice unstarted 2,800-token prompt"
+    );
+
+    // Direct O(1) single-lane rescue targets `large_aged` (all 2,800 tokens) regardless of storm SRPT.
+    let rescue = multi
+        .plan_single_prefill_for_slot(GraphKind::TerminalPrefill, 4096, large_aged.slot)
+        .expect("plan_single_prefill_for_slot must directly rescue large_aged");
+    assert_eq!(rescue.lanes().len(), 1);
+    assert_eq!(rescue.lanes()[0].request.slot, large_aged.slot);
+    assert_eq!(rescue.lanes()[0].tokens, 2800);
+    assert!(multi.prefill_plan_completes_slot(&rescue, large_aged.slot));
+
+    // 2. Narrow-only packed catalog (`b16-w128` ONLY, no `w=512`/`w=1024`):
+    //    `oversized_threshold = max(2*128, 1024) = 1024`, so `b16-w128` keeps packing 400-token
+    //    prompts (3-4 waves amortized 16-wide beats 1-lane) while skipping 2,800-token woodchipping.
+    let mut narrow_only = scheduler(16, 2048, 128);
+    narrow_only.limits.prefill_chunk_size = 4096;
+    narrow_only.limits.max_sequence_tokens = 16_384;
+    narrow_only
+        .prefill_graphs(&[256, 512, 1024, 2048, 4096])
+        .unwrap();
+    narrow_only
+        .terminal_prefill_graphs(&[256, 512, 1024, 2048, 4096])
+        .unwrap();
+    narrow_only
+        .packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 16, 128, 2048)])
+        .unwrap();
+    narrow_only.measured_graph_durations(&graphs).unwrap();
+
+    narrow_only.now_ns = 1_000_000_000;
+    let no_large = admit_prompt(&mut narrow_only, 2800, 100_000);
+    let no_med = admit_prompt(&mut narrow_only, 400, 110_000);
+    let no_s1 = admit_prompt(&mut narrow_only, 64, 120_000);
+    let no_s2 = admit_prompt(&mut narrow_only, 64, 130_000);
+    let init_no = narrow_only.plan_rank_local().unwrap();
+    narrow_only.commit(&init_no, Fence(1)).unwrap();
+    complete_init(&mut narrow_only, &init_no, 1);
+
+    let p128_no = narrow_only
+        .plan_packed_prefill_for_proposal(GraphKind::TerminalPrefill, 16, 128, 2048)
+        .expect("w=128-only catalog must pack short + <=1024 prompts");
+    let no_slots: Vec<u32> = p128_no.lanes().iter().map(|l| l.request.slot).collect();
+    assert!(
+        no_slots.contains(&no_s1.slot)
+            && no_slots.contains(&no_s2.slot)
+            && no_slots.contains(&no_med.slot),
+        "w=128-only catalog must keep packing 400-token prompts alongside short lanes (got {no_slots:?})"
+    );
+    assert!(
+        !no_slots.contains(&no_large.slot),
+        "w=128-only catalog must not woodchip 2,800-token prompts (>1024) once >=2 lanes pack"
+    );
+}
+
+#[test]
 fn packed_prefill_prefers_completing_turns_and_shortest_remaining_prompt() {
     use crate::execution::{GraphDescriptor, SamplingMode};
 

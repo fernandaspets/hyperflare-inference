@@ -826,6 +826,7 @@ pub struct RequestScheduler {
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
     submitted: Fence,
+    terminal_prefill_steps: u64,
     now_ns: u64,
     policy: PolicyConfig,
     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
@@ -983,6 +984,7 @@ impl RequestScheduler {
             submissions: BTreeMap::new(),
             completed: Fence(0),
             submitted: Fence(0),
+            terminal_prefill_steps: 0,
             now_ns: 0,
             policy: PolicyConfig::default(),
             candidates: policy::scratch(),
@@ -1244,6 +1246,43 @@ impl RequestScheduler {
                     })
                 })
                 .count()
+        })
+    }
+
+    /// Returns the number of committed `TerminalPrefill` steps submitted to this scheduler.
+    #[inline]
+    pub fn terminal_prefill_steps(&self) -> u64 {
+        self.terminal_prefill_steps
+    }
+
+    /// Returns the widest effective per-lane query limit across declared packed
+    /// `TerminalPrefill` shapes (`0` when no packed `TerminalPrefill` graph is declared).
+    pub(crate) fn max_packed_terminal_lane_limit(&self) -> usize {
+        self.packed_prefill_catalog
+            .iter()
+            .filter(|&&(kind, _, _, _)| kind == GraphKind::TerminalPrefill)
+            .map(|&(kind, batch, tokens, packed)| {
+                self.packed_prefill_query_limit(kind, batch, tokens, packed)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when `plan` includes `slot` and advances it to its next checkpoint
+    /// cut or prompt end (completing the current prefill stop in this wave).
+    pub fn prefill_plan_completes_slot(&self, plan: &PrefillProposalPlan, slot: u32) -> bool {
+        self.with_checkpoint_planning_scope(|| {
+            plan.lanes().iter().any(|lane| {
+                lane.request.slot == slot
+                    && self.request(lane.request).is_ok_and(|r| {
+                        let cut = self.checkpoint_cut(r);
+                        let next_stop = cut
+                            .unwrap_or(r.prompt_tokens)
+                            .min(r.prefill_limit())
+                            .min(r.prompt_tokens) as u64;
+                        lane.start_position.saturating_add(lane.tokens as u64) >= next_stop
+                    })
+            })
         })
     }
 
@@ -4284,6 +4323,9 @@ impl RequestScheduler {
             }
         }
         self.submitted = fence;
+        if step.kind == GraphKind::TerminalPrefill {
+            self.terminal_prefill_steps = self.terminal_prefill_steps.wrapping_add(1);
+        }
         self.refresh.commit(origin, fence, step);
         self.costs.record_attempt(key);
         if let PlanOrigin::RefreshStart(target) = origin {
