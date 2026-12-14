@@ -210,7 +210,7 @@ fn completion_records(
                 accepted_drafts: (count - 1) as i64,
                 verification_width: plan.token_capacity as i64,
                 draft_cache_consumed: -1,
-                tokens,
+                tokens: tokens.into(),
                 ..Default::default()
             });
         }

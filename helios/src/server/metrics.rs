@@ -3476,7 +3476,7 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
             vector: Some(crate::execution::TokenVector {
                 verification_width: capacity as i64, emitted_count: capacity as i64,
                 offered_drafts: drafts as i64, accepted_drafts: drafts as i64,
-                copy_offered_mask: 0, tokens: vec![7; capacity], ..Default::default()
+                copy_offered_mask: 0, tokens: vec![7; capacity].into(), ..Default::default()
             }), ..Default::default() };
         metrics.speculative_completed(1, capacity, drafts, 1000, &[record]);
         assert_eq!(metrics.speculative[0].len(), capacity);

@@ -654,7 +654,7 @@ fn reasoning_budget_cuts_after_a_multi_token_speculative_completion() {
         accepted_drafts: 2,
         verification_width: 4,
         draft_cache_consumed: 15,
-        tokens: vec![1, 1, 1, -1, -1, -1, -1, -1],
+        tokens: vec![1, 1, 1, -1, -1, -1, -1, -1].into(),
         ..Default::default()
     });
     worker.complete(GraphKind::Speculative, frame).unwrap();
@@ -1823,7 +1823,7 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
         copy_offered_mask: 0,
         verification_width: 4,
         draft_cache_consumed: 15,
-        tokens: vec![1, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+        tokens: vec![1, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1].into(),
         ..Default::default()
     });
     let mut invalid = frame.records.clone();
@@ -1972,7 +1972,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
             accepted_drafts: 0,
             verification_width: 8,
             draft_cache_consumed: lane.start_position as i64,
-            tokens: vec![1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+            tokens: vec![1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1].into(),
             ..Default::default()
         });
     }
@@ -8045,7 +8045,7 @@ fn speculative_host_stop_truncates_burst_and_reports_observed_token_count() {
             emitted_count: 4,
             accepted_drafts: 3,
             draft_cache_consumed: record.consumed_tokens - 1,
-            tokens: burst,
+            tokens: burst.into(),
             ..Default::default()
         });
         worker.complete(GraphKind::Speculative, frame).unwrap();
@@ -8164,7 +8164,7 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
             emitted_count: 4,
             accepted_drafts: 3,
             draft_cache_consumed: record1.consumed_tokens - 1,
-            tokens: burst1,
+            tokens: burst1.into(),
             ..Default::default()
         });
         let mut frame2 = completion(&worker, &second, 5, Some(3));
@@ -8180,7 +8180,7 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
             emitted_count: 2,
             accepted_drafts: 1,
             draft_cache_consumed: record2.consumed_tokens - 1,
-            tokens: burst2,
+            tokens: burst2.into(),
             ..Default::default()
         });
 
@@ -8292,7 +8292,7 @@ fn speculative_burst_frame(
         emitted_count: count,
         accepted_drafts: (count - 1).max(0),
         draft_cache_consumed: record.consumed_tokens - 1,
-        tokens: burst,
+        tokens: burst.into(),
         ..Default::default()
     });
     frame
@@ -9589,7 +9589,7 @@ fn preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reas
                     emitted_count: count,
                     accepted_drafts: (count - 1).max(0),
                     draft_cache_consumed: rec.consumed_tokens - 1,
-                    tokens: vec_tokens,
+                    tokens: vec_tokens.into(),
                     ..Default::default()
                 });
             }
@@ -14007,7 +14007,7 @@ fn tml_frame_guard_multi_slot_concurrent_transitions_and_validate_prompt_rejecti
             emitted_count: count,
             accepted_drafts: (count - 1).max(0),
             draft_cache_consumed: rec.consumed_tokens - 1,
-            tokens: vec_tokens,
+            tokens: vec_tokens.into(),
             ..Default::default()
         });
     }
@@ -14407,7 +14407,7 @@ fn worker_pending_split_round_merges_proposal_confidence_and_timing() {
         model_reserved: -1,
         draft_cache_consumed: lane.start_position as i64 + 1,
         verification_width: 8,
-        tokens: vec![2, 3, -1, -1, -1, -1, -1, -1],
+        tokens: vec![2, 3, -1, -1, -1, -1, -1, -1].into(),
     });
     worker.complete(GraphKind::Speculative, frame).unwrap();
     assert!(worker.pending_split.is_none());

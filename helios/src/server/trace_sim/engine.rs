@@ -1133,7 +1133,7 @@ fn build_speculative_record(
             model_reserved: -1,
             draft_cache_consumed: -1,
             verification_width: token_capacity.max(1) as i64,
-            tokens,
+            tokens: tokens.into(),
         }),
     }
 }

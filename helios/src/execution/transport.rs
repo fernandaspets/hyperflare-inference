@@ -219,6 +219,185 @@ pub struct Upload<'a> {
 #[cfg(kani)]
 mod kani_proofs;
 
+/// Inline storage capacity for [`TokenSlots`], covering standard speculative
+/// verification widths (`completion_token_capacity <= 16`) without per-slot
+/// heap allocations during completion decoding.
+pub const INLINE_COMPLETION_TOKEN_CAPACITY: usize = 16;
+
+/// Inline-backed storage for a [`TokenVector`]'s bounded emitted-token buffer.
+///
+/// Stores up to [`INLINE_COMPLETION_TOKEN_CAPACITY`] token slots inline so
+/// `decode_records` and `CompletionRecords::idle` perform zero per-slot heap
+/// allocations across all `request_capacity` slots (eliminating `512` `malloc`
+/// + `free` pairs per poll at C2048), spilling to `Vec<i64>` only for manifests
+/// declaring `completion_token_capacity > 16`.
+#[derive(Clone, Debug)]
+pub enum TokenSlots {
+    Inline {
+        len: u8,
+        data: [i64; INLINE_COMPLETION_TOKEN_CAPACITY],
+    },
+    Heap(Vec<i64>),
+}
+
+impl TokenSlots {
+    /// Creates a `len`-element token slot buffer filled with `value`, staying
+    /// inline without heap allocation whenever `len <= INLINE_COMPLETION_TOKEN_CAPACITY`.
+    #[inline]
+    pub fn filled(value: i64, len: usize) -> Self {
+        if len <= INLINE_COMPLETION_TOKEN_CAPACITY {
+            Self::Inline {
+                len: len as u8,
+                data: [value; INLINE_COMPLETION_TOKEN_CAPACITY],
+            }
+        } else {
+            Self::Heap(vec![value; len])
+        }
+    }
+
+    /// Decodes `len` little-endian `i64` token slots from `bytes` (`bytes.len() == len * 8`),
+    /// staying inline without heap allocation whenever `len <= INLINE_COMPLETION_TOKEN_CAPACITY`.
+    #[inline]
+    pub(super) fn from_le_bytes(bytes: &[u8], len: usize) -> Self {
+        debug_assert_eq!(bytes.len(), len * 8);
+        if len <= INLINE_COMPLETION_TOKEN_CAPACITY {
+            let mut data = [-1i64; INLINE_COMPLETION_TOKEN_CAPACITY];
+            for (dst, chunk) in data[..len].iter_mut().zip(bytes.chunks_exact(8)) {
+                *dst = i64::from_le_bytes(chunk.try_into().unwrap());
+            }
+            Self::Inline {
+                len: len as u8,
+                data,
+            }
+        } else {
+            let mut tokens = Vec::with_capacity(len);
+            for chunk in bytes.chunks_exact(8) {
+                tokens.push(i64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            Self::Heap(tokens)
+        }
+    }
+}
+
+impl Default for TokenSlots {
+    #[inline]
+    fn default() -> Self {
+        Self::filled(-1, DEFAULT_COMPLETION_TOKEN_CAPACITY)
+    }
+}
+
+impl std::ops::Deref for TokenSlots {
+    type Target = [i64];
+
+    #[inline]
+    fn deref(&self) -> &[i64] {
+        match self {
+            Self::Inline { len, data } => &data[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for TokenSlots {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [i64] {
+        match self {
+            Self::Inline { len, data } => &mut data[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
+impl AsRef<[i64]> for TokenSlots {
+    #[inline]
+    fn as_ref(&self) -> &[i64] {
+        self
+    }
+}
+
+impl AsMut<[i64]> for TokenSlots {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [i64] {
+        self
+    }
+}
+
+impl PartialEq for TokenSlots {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        &**self == &**other
+    }
+}
+
+impl Eq for TokenSlots {}
+
+impl PartialEq<[i64]> for TokenSlots {
+    #[inline]
+    fn eq(&self, other: &[i64]) -> bool {
+        &**self == other
+    }
+}
+
+impl PartialEq<&[i64]> for TokenSlots {
+    #[inline]
+    fn eq(&self, other: &&[i64]) -> bool {
+        &**self == *other
+    }
+}
+
+impl PartialEq<Vec<i64>> for TokenSlots {
+    #[inline]
+    fn eq(&self, other: &Vec<i64>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[i64; N]> for TokenSlots {
+    #[inline]
+    fn eq(&self, other: &[i64; N]) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+impl From<Vec<i64>> for TokenSlots {
+    #[inline]
+    fn from(vec: Vec<i64>) -> Self {
+        if vec.len() <= INLINE_COMPLETION_TOKEN_CAPACITY {
+            let mut data = [-1i64; INLINE_COMPLETION_TOKEN_CAPACITY];
+            data[..vec.len()].copy_from_slice(&vec);
+            Self::Inline {
+                len: vec.len() as u8,
+                data,
+            }
+        } else {
+            Self::Heap(vec)
+        }
+    }
+}
+
+impl From<&[i64]> for TokenSlots {
+    #[inline]
+    fn from(slice: &[i64]) -> Self {
+        if slice.len() <= INLINE_COMPLETION_TOKEN_CAPACITY {
+            let mut data = [-1i64; INLINE_COMPLETION_TOKEN_CAPACITY];
+            data[..slice.len()].copy_from_slice(slice);
+            Self::Inline {
+                len: slice.len() as u8,
+                data,
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+}
+
+impl<const N: usize> From<[i64; N]> for TokenSlots {
+    #[inline]
+    fn from(array: [i64; N]) -> Self {
+        Self::from(array.as_slice())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TokenVector {
     pub emitted_count: i64,
@@ -228,7 +407,7 @@ pub struct TokenVector {
     pub model_reserved: i64,
     pub draft_cache_consumed: i64,
     pub verification_width: i64,
-    pub tokens: Vec<i64>,
+    pub tokens: TokenSlots,
 }
 impl Default for TokenVector {
     fn default() -> Self {
@@ -240,7 +419,7 @@ impl Default for TokenVector {
             model_reserved: -1,
             draft_cache_consumed: 0,
             verification_width: 1,
-            tokens: vec![-1; DEFAULT_COMPLETION_TOKEN_CAPACITY],
+            tokens: TokenSlots::default(),
         }
     }
 }
@@ -262,7 +441,7 @@ impl CompletionRecord {
         Self {
             token_id: -1,
             vector: Some(TokenVector {
-                tokens: vec![-1; token_capacity],
+                tokens: TokenSlots::filled(-1, token_capacity),
                 ..TokenVector::default()
             }),
             ..Self::default()
@@ -2441,10 +2620,10 @@ pub(super) fn decode_records(
         };
         let status = read_i64(5);
         let reserved_vec = read_i64(14);
-        let mut tokens = Vec::with_capacity(token_capacity);
-        for chunk in row[COMPLETION_METADATA_FIELDS * 8..].chunks_exact(8) {
-            tokens.push(i64::from_le_bytes(chunk.try_into().unwrap()));
-        }
+        let tokens = TokenSlots::from_le_bytes(
+            &row[COMPLETION_METADATA_FIELDS * 8..],
+            token_capacity,
+        );
         let record = CompletionRecord {
             generation: read_i64(0),
             submission_sequence: read_i64(1),
@@ -3231,7 +3410,7 @@ mod event_duration_tests {
                         model_reserved: -1,
                         draft_cache_consumed: 0,
                         verification_width: 4,
-                        tokens,
+                        tokens: tokens.into(),
                     }),
                 };
                 let dst = (records_addr + index * FRAME_RECORD_BYTES) as *mut u8;
@@ -3444,5 +3623,274 @@ mod event_duration_tests {
             "{err}"
         );
         assert!(malformed.executor_mut().is_poisoned());
+    }
+
+    #[test]
+    fn token_slots_inline_and_heap_spill_match_decode_records_and_idle_at_512_lanes() {
+        // Inline bounds (`0..=16`) stay inline; `> 16` spill to `Heap` with equal semantics.
+        for len in [0usize, 1, 8, INLINE_COMPLETION_TOKEN_CAPACITY] {
+            let filled = TokenSlots::filled(-1, len);
+            assert!(matches!(filled, TokenSlots::Inline { .. }), "len={len}");
+            assert_eq!(filled.len(), len);
+            assert!(filled.iter().all(|&v| v == -1));
+
+            let raw: Vec<i64> = (0..len as i64).map(|i| i * 17 + 3).collect();
+            let from_vec = TokenSlots::from(raw.clone());
+            assert!(matches!(from_vec, TokenSlots::Inline { .. }), "len={len}");
+            assert_eq!(from_vec, raw);
+            let le_bytes: Vec<u8> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let from_bytes = TokenSlots::from_le_bytes(&le_bytes, len);
+            assert!(matches!(from_bytes, TokenSlots::Inline { .. }), "len={len}");
+            assert_eq!(from_bytes, from_vec);
+        }
+        for len in [INLINE_COMPLETION_TOKEN_CAPACITY + 1, 65] {
+            let filled = TokenSlots::filled(-1, len);
+            assert!(matches!(filled, TokenSlots::Heap(_)), "len={len}");
+            assert_eq!(filled.len(), len);
+
+            let raw: Vec<i64> = (0..len as i64).map(|i| i * 31 + 5).collect();
+            let from_vec = TokenSlots::from(raw.clone());
+            assert!(matches!(from_vec, TokenSlots::Heap(_)), "len={len}");
+            assert_eq!(from_vec, raw);
+            let le_bytes: Vec<u8> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let from_bytes = TokenSlots::from_le_bytes(&le_bytes, len);
+            assert!(matches!(from_bytes, TokenSlots::Heap(_)), "len={len}");
+            assert_eq!(from_bytes, from_vec);
+        }
+
+        // Cross-variant PartialEq equality (`Inline` vs explicit `Heap` holding the same slice).
+        let inline = TokenSlots::from(vec![10, 20, 30]);
+        let heap = TokenSlots::Heap(vec![10, 20, 30]);
+        assert_eq!(inline, heap);
+
+        // Full C2048 (`512` lanes/rank) `decode_records` + `CompletionRecords::idle` round-trip
+        // across both inline (`8`, `16`) and heap-spill (`17`) token capacities.
+        for token_capacity in [8usize, 16, 17] {
+            let idle = CompletionRecords::idle(REQUEST_LANES, token_capacity);
+            assert_eq!(idle.len(), REQUEST_LANES);
+            for rec in idle.iter() {
+                let v = rec.vector.as_ref().unwrap();
+                assert_eq!(v.tokens.len(), token_capacity);
+                assert_eq!(
+                    matches!(v.tokens, TokenSlots::Inline { .. }),
+                    token_capacity <= INLINE_COMPLETION_TOKEN_CAPACITY
+                );
+            }
+
+            let fields = COMPLETION_METADATA_FIELDS + token_capacity;
+            let fence = Fence(42);
+            let mut raw = vec![0u8; REQUEST_LANES * fields * 8];
+            for slot in 0..REQUEST_LANES {
+                let base = slot * fields * 8;
+                let mut set_i64 = |idx: usize, val: i64| {
+                    raw[base + idx * 8..base + (idx + 1) * 8].copy_from_slice(&val.to_le_bytes());
+                };
+                if slot % 2 == 0 {
+                    // Active 4-token speculative commit (`d=3, W=4`).
+                    set_i64(0, 100 + slot as i64); // generation
+                    set_i64(1, fence.0 as i64); // submission_sequence
+                    set_i64(2, 128); // consumed_tokens
+                    set_i64(3, 4); // generated_tokens
+                    set_i64(4, 1000 + slot as i64 * 4 + 3); // token_id
+                    set_i64(5, 1); // status = active
+                    set_i64(8, 4); // emitted_count
+                    set_i64(9, 3); // offered_drafts
+                    set_i64(10, 3); // accepted_drafts
+                    set_i64(12, -1); // model_reserved
+                    set_i64(15, 4); // verification_width
+                    for t in 0..token_capacity {
+                        let tok = if t < 4 {
+                            1000 + slot as i64 * 4 + t as i64
+                        } else {
+                            -1
+                        };
+                        set_i64(COMPLETION_METADATA_FIELDS + t, tok);
+                    }
+                } else {
+                    set_i64(4, -1);
+                    set_i64(12, -1);
+                    set_i64(15, 1);
+                    for t in 0..token_capacity {
+                        set_i64(COMPLETION_METADATA_FIELDS + t, -1);
+                    }
+                }
+            }
+
+            let decoded = decode_records(&raw, fence, REQUEST_LANES, fields).unwrap();
+            assert_eq!(decoded.len(), REQUEST_LANES);
+            for slot in 0..REQUEST_LANES {
+                let rec = &decoded[slot];
+                let v = rec.vector.as_ref().unwrap();
+                assert_eq!(
+                    matches!(v.tokens, TokenSlots::Inline { .. }),
+                    token_capacity <= INLINE_COMPLETION_TOKEN_CAPACITY
+                );
+                if slot % 2 == 0 {
+                    assert_eq!(rec.status, 1);
+                    assert_eq!(v.emitted_count, 4);
+                    assert_eq!(v.tokens[3], 1000 + slot as i64 * 4 + 3);
+                    assert_eq!(v.tokens[4], -1);
+                } else {
+                    assert_eq!(rec.status, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "off-card CPU release A/B microbenchmark; run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_decode_records_and_idle_inline_token_slots_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const CAPACITY: usize = REQUEST_LANES; // 512 (C2048 per-rank width)
+        const TOKEN_CAP: usize = DEFAULT_COMPLETION_TOKEN_CAPACITY; // 8
+        const FIELDS: usize = COMPLETION_METADATA_FIELDS + TOKEN_CAP;
+        const ITERS: usize = 5_000;
+
+        let fence = Fence(77);
+        let mut raw = vec![0u8; CAPACITY * FIELDS * 8];
+        for slot in 0..CAPACITY {
+            let base = slot * FIELDS * 8;
+            let mut set_i64 = |idx: usize, val: i64| {
+                raw[base + idx * 8..base + (idx + 1) * 8].copy_from_slice(&val.to_le_bytes());
+            };
+            set_i64(0, 1 + slot as i64);
+            set_i64(1, fence.0 as i64);
+            set_i64(2, 512);
+            set_i64(3, 4);
+            set_i64(4, 2000 + slot as i64 * 4 + 3);
+            set_i64(5, 1);
+            set_i64(8, 4);
+            set_i64(9, 3);
+            set_i64(10, 3);
+            set_i64(12, -1);
+            set_i64(15, 4);
+            for t in 0..TOKEN_CAP {
+                set_i64(
+                    COMPLETION_METADATA_FIELDS + t,
+                    if t < 4 {
+                        2000 + slot as i64 * 4 + t as i64
+                    } else {
+                        -1
+                    },
+                );
+            }
+        }
+
+        // Legacy oracle: one `Vec<i64>` heap allocation per slot (matching pre-PR `TokenVector.tokens: Vec<i64>`).
+        #[allow(dead_code)]
+        #[derive(Clone)]
+        struct LegacyTokenVector {
+            emitted_count: i64,
+            offered_drafts: i64,
+            accepted_drafts: i64,
+            copy_offered_mask: i64,
+            model_reserved: i64,
+            draft_cache_consumed: i64,
+            verification_width: i64,
+            tokens: Vec<i64>,
+        }
+        #[allow(dead_code)]
+        #[derive(Clone)]
+        struct LegacyCompletionRecord {
+            generation: i64,
+            submission_sequence: i64,
+            consumed_tokens: i64,
+            generated_tokens: i64,
+            token_id: i64,
+            status: i64,
+            error_code: i64,
+            reserved: i64,
+            vector: Option<LegacyTokenVector>,
+        }
+        let legacy_idle = || -> Vec<LegacyCompletionRecord> {
+            vec![
+                LegacyCompletionRecord {
+                    generation: 0,
+                    submission_sequence: 0,
+                    consumed_tokens: 0,
+                    generated_tokens: 0,
+                    token_id: -1,
+                    status: 0,
+                    error_code: 0,
+                    reserved: 0,
+                    vector: Some(LegacyTokenVector {
+                        emitted_count: 0,
+                        offered_drafts: 0,
+                        accepted_drafts: 0,
+                        copy_offered_mask: 0,
+                        model_reserved: -1,
+                        draft_cache_consumed: 0,
+                        verification_width: 1,
+                        tokens: vec![-1; TOKEN_CAP],
+                    }),
+                };
+                CAPACITY
+            ]
+        };
+        let legacy_decode = |bytes: &[u8]| -> Vec<LegacyCompletionRecord> {
+            let mut records = Vec::with_capacity(CAPACITY);
+            for row in bytes.chunks_exact(FIELDS * 8) {
+                let read_i64 = |idx: usize| -> i64 {
+                    let start = idx * 8;
+                    i64::from_le_bytes(row[start..start + 8].try_into().unwrap())
+                };
+                let mut tokens = Vec::with_capacity(TOKEN_CAP);
+                for chunk in row[COMPLETION_METADATA_FIELDS * 8..].chunks_exact(8) {
+                    tokens.push(i64::from_le_bytes(chunk.try_into().unwrap()));
+                }
+                records.push(LegacyCompletionRecord {
+                    generation: read_i64(0),
+                    submission_sequence: read_i64(1),
+                    consumed_tokens: read_i64(2),
+                    generated_tokens: read_i64(3),
+                    token_id: read_i64(4),
+                    status: read_i64(5),
+                    error_code: read_i64(6),
+                    reserved: read_i64(7),
+                    vector: Some(LegacyTokenVector {
+                        emitted_count: read_i64(8),
+                        offered_drafts: read_i64(9),
+                        accepted_drafts: read_i64(10),
+                        copy_offered_mask: read_i64(11),
+                        model_reserved: read_i64(12),
+                        draft_cache_consumed: read_i64(13),
+                        verification_width: read_i64(15),
+                        tokens,
+                    }),
+                });
+            }
+            records
+        };
+
+        let mut legacy_sum = 0i64;
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            let prop = black_box(legacy_idle());
+            let ver = black_box(legacy_decode(black_box(&raw)));
+            legacy_sum = legacy_sum.wrapping_add(
+                prop[0].token_id + ver[CAPACITY - 1].vector.as_ref().unwrap().tokens[3],
+            );
+        }
+        let legacy_us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+        let mut inline_sum = 0i64;
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let prop = black_box(CompletionRecords::idle(CAPACITY, TOKEN_CAP));
+            let ver = black_box(decode_records(black_box(&raw), fence, CAPACITY, FIELDS).unwrap());
+            inline_sum = inline_sum.wrapping_add(
+                prop[0].token_id + ver[CAPACITY - 1].vector.as_ref().unwrap().tokens[3],
+            );
+        }
+        let inline_us = t1.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+        assert_eq!(legacy_sum, inline_sum);
+        eprintln!(
+            "BENCH_TOKEN_SLOTS_C2048 (B=512, SplitProposal idle + SplitVerify decode+validate+drop, iters={ITERS}): \
+             legacy_vec={legacy_us:.2}us/wave inline_slots={inline_us:.2}us/wave speedup={:.2}x checksum={inline_sum}",
+            legacy_us / inline_us
+        );
     }
 }

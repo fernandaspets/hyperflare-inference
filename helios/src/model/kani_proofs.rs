@@ -102,7 +102,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
         parallelism: Default::default(),
     };
     let vector = TokenVector {
-        tokens,
+        tokens: tokens.into(),
         model_reserved: kani::any(),
         draft_cache_consumed: kani::any(),
         emitted_count: 0,

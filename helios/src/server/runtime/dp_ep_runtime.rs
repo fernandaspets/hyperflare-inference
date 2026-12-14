@@ -6229,7 +6229,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                                 blocks_following,
                             ))
                         })();
-                        let prop_completion =
+                        let mut prop_completion =
                             poll_until_fence(backend, fence, coordinator, worker.metrics)?;
                         worker.check_async_transfers()?;
                         for lane in &plan.lanes {
@@ -6245,7 +6245,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                             shadow_staged?;
                         let confidence = prop_completion
                             .proposal_confidence
-                            .clone()
+                            .take()
                             .ok_or("DP-EP hetero-split proposal completion lacks proposal_confidence")?;
                         let retro_audit = if needs_retro_audit && has_split_ladder {
                             let prop_ns = prop_completion
@@ -6279,7 +6279,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     // midpoint, build `packed_grammar_mask` immediately once Phase 1 returns drafts,
                     // and overlap retrospective causal auditing inside Phase-2 GPU execution.
                     worker.metrics.record_split_masked_midpoint_deferral();
-                    let prop_completion =
+                    let mut prop_completion =
                         poll_until_fence(backend, fence, coordinator, worker.metrics)?;
                     worker.check_async_transfers()?;
                     for lane in &plan.lanes {
@@ -6293,7 +6293,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     }
                     let confidence = prop_completion
                         .proposal_confidence
-                        .clone()
+                        .take()
                         .ok_or("DP-EP hetero-split proposal completion lacks proposal_confidence")?;
                     let verify_plan = worker.scheduler.retarget_split_verify(
                         &plan,
@@ -6359,7 +6359,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     }));
                 }
 
-                let prop_completion =
+                let mut prop_completion =
                     poll_until_fence(backend, fence, coordinator, worker.metrics)?;
                 worker.check_async_transfers()?;
                 for lane in &plan.lanes {
@@ -6373,7 +6373,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                 }
                 let confidence = prop_completion
                     .proposal_confidence
-                    .clone()
+                    .take()
                     .ok_or("DP-EP hetero-split proposal completion lacks proposal_confidence")?;
                 let lane_inputs = build_split_lane_inputs(&plan, &confidence);
                 let chosen = if let Some(split_ladder) = worker.split_catalog.ladder(
@@ -6676,9 +6676,6 @@ fn execute_hetero_split_wave<B: RankBackend>(
                 }
                 let mut verify_completion =
                     poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
-                if verify_completion.proposal_confidence.is_none() {
-                    verify_completion.proposal_confidence = Some(confidence.clone());
-                }
                 merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
                 let round_us = (verify_completion
                     .timing
@@ -6699,6 +6696,9 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     round_us,
                     false,
                 );
+                if verify_completion.proposal_confidence.is_none() {
+                    verify_completion.proposal_confidence = Some(confidence);
+                }
                 let kind = backend.manifest().graphs[verify_completion.graph_index].kind;
                 worker.complete_with_metrics(kind, verify_completion, true)?;
                 return Ok((false, true));
@@ -7159,7 +7159,7 @@ fn execute_split_speculative_wave<B: RankBackend>(
                     true,
                     false,
                 )?;
-                let prop_completion =
+                let mut prop_completion =
                     poll_until_fence(backend, fence, coordinator, worker.metrics)?;
                 worker.check_async_transfers()?;
                 for lane in &plan.lanes {
@@ -7173,7 +7173,7 @@ fn execute_split_speculative_wave<B: RankBackend>(
                 }
                 let confidence = prop_completion
                     .proposal_confidence
-                    .clone()
+                    .take()
                     .ok_or("DP-EP split proposal completion lacks proposal_confidence")?;
                 let lane_inputs = build_split_lane_inputs(&plan, &confidence);
                 let bid = worker.split_depth.build_dp_ep_bid(
@@ -7285,9 +7285,6 @@ fn execute_split_speculative_wave<B: RankBackend>(
                 );
                 let mut verify_completion =
                     poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
-                if verify_completion.proposal_confidence.is_none() {
-                    verify_completion.proposal_confidence = Some(confidence.clone());
-                }
                 merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
                 let round_us = split_round_us(round_start, &verify_completion.timing);
                 // Wide election uses `DpEpSplitWorldController` exclusively; pass `steady = false`
@@ -7306,6 +7303,9 @@ fn execute_split_speculative_wave<B: RankBackend>(
                     round_us,
                     false,
                 );
+                if verify_completion.proposal_confidence.is_none() {
+                    verify_completion.proposal_confidence = Some(confidence);
+                }
                 coordinator.record_split_outcome(
                     rank,
                     DpEpSplitRankOutcome {
@@ -7522,7 +7522,7 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                         false,
                         true,
                     )?;
-                    let prop_completion =
+                    let mut prop_completion =
                         poll_until_fence(backend, prop_fence, coordinator, worker.metrics)?;
                     let prop_error = plan.lanes.iter().find_map(|lane| {
                         let record = &prop_completion.records[lane.request.slot as usize];
@@ -7541,7 +7541,7 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     worker.metrics.record_split_masked_midpoint_deferral();
                     let confidence = prop_completion
                         .proposal_confidence
-                        .clone()
+                        .take()
                         .ok_or("DP-EP split proposal completion lacks proposal_confidence")?;
                     fill_packed_grammar_for_verify(
                         worker,
@@ -7611,9 +7611,6 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     let mut verify_completion =
                         poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
                     worker.check_async_transfers()?;
-                    if verify_completion.proposal_confidence.is_none() {
-                        verify_completion.proposal_confidence = Some(confidence.clone());
-                    }
                     merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
                     let round_us = split_round_us(round_start, &verify_completion.timing);
                     let emitted_total = observe_split_round(
@@ -7629,6 +7626,9 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                         round_us,
                         false,
                     );
+                    if verify_completion.proposal_confidence.is_none() {
+                        verify_completion.proposal_confidence = Some(confidence);
+                    }
                     coordinator.record_split_outcome(
                         rank,
                         DpEpSplitRankOutcome {
@@ -8154,9 +8154,6 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         }
         let mut verify_completion =
             poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
-        if verify_completion.proposal_confidence.is_none() {
-            verify_completion.proposal_confidence = Some(agreed.confidence.clone());
-        }
         merge_phase_timing(&mut verify_completion.timing, prop_timing);
         if rank == 0 {
             let round_us = split_round_us(round_start, &verify_completion.timing);
@@ -8173,6 +8170,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                 round_us,
                 true,
             );
+        }
+        if verify_completion.proposal_confidence.is_none() {
+            verify_completion.proposal_confidence = Some(agreed.confidence);
         }
         let kind = backend.manifest().graphs[verify_completion.graph_index].kind;
         worker.complete_with_metrics(kind, verify_completion, rank == 0)?;
@@ -9783,7 +9783,7 @@ pub(super) mod tests {
                                     model_reserved: -1,
                                     draft_cache_consumed: consumed - 1,
                                     verification_width: width as i64,
-                                    tokens,
+                                    tokens: tokens.into(),
                                 }),
                                 ..Default::default()
                             };
@@ -9875,7 +9875,7 @@ pub(super) mod tests {
                                     model_reserved: -1,
                                     draft_cache_consumed: consumed - 1,
                                     verification_width: width as i64,
-                                    tokens,
+                                    tokens: tokens.into(),
                                 }),
                                 ..Default::default()
                             };
@@ -9944,7 +9944,7 @@ pub(super) mod tests {
                             0
                         },
                         verification_width: 1,
-                        tokens,
+                        tokens: tokens.into(),
                     });
                 }
             }

@@ -870,7 +870,7 @@ fn completion_frontiers_follow_declared_history_cursor() {
         status: 1,
         vector: Some(crate::execution::TokenVector {
             emitted_count: 1,
-            tokens: vec![7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+            tokens: vec![7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1].into(),
             draft_cache_consumed: 64,
             ..Default::default()
         }),

@@ -162,7 +162,7 @@ fn completion(
                 request.consumed_tokens as i64 + count as i64 - 1
             },
             verification_width: plan.token_capacity as i64,
-            tokens: vec![-1; scheduler.capabilities.completion_token_capacity],
+            tokens: vec![-1; scheduler.capabilities.completion_token_capacity].into(),
             ..Default::default()
         };
         for index in 0..count {
@@ -730,7 +730,7 @@ fn terminal_noop_and_cancel_preserve_queued_speculative_storage() {
                         vector: Some(TokenVector {
                             verification_width: width as i64,
                             draft_cache_consumed: -1,
-                            tokens: vec![-1; geometry.completion_token_capacity()],
+                            tokens: vec![-1; geometry.completion_token_capacity()].into(),
                             ..Default::default()
                         }),
                         ..Default::default()
