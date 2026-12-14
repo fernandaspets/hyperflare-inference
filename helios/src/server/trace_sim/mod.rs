@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use crate::Result;
 
-use engine::{run_simulation, ColdChurnScope, SimConfig};
+use engine::{run_simulation, ColdChurnScope, ConcurrencyPhase, SimConfig};
 use input::{prepare_workload, SimWorkload};
 use timing::{HardwareProfile, DEFAULT_HARDWARE_PROFILE, KNOWN_HARDWARE_PROFILES};
 
@@ -31,6 +31,8 @@ fn usage() -> String {
            --input <PATH|->                  Prepared SimWorkload JSON path (or '-' for stdin)\n\
            --hardware-profile <NAME>         Profile ({profiles}) [default: {default}]\n\
            --concurrency <N>                 Concurrent fleet client lanes [default: 512]\n\
+           --concurrency-schedule <C:S,...>  Timed window concurrency phases (e.g. 4:15,256:25,8:15)\n\
+           --cancel-rate <F>                 Fraction of window turns cancelled mid-generation [default: 0.0]\n\
            --seconds <F>                     Measured window duration in simulated seconds [default: 90]\n\
            --warm-turns <N>                  Warm turns per trace before measured window [default: 2]\n\
            --warm-full-pool                  Replay every trace in the pool once to completion during warm pass\n\
@@ -73,10 +75,45 @@ enum CliAction {
     Run(Box<ParsedCliArgs>),
 }
 
+fn parse_concurrency_schedule(spec: &str) -> Result<Vec<ConcurrencyPhase>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("--concurrency-schedule must not be empty".into());
+    }
+    let mut phases = Vec::new();
+    for raw_phase in trimmed.split(',') {
+        let part = raw_phase.trim();
+        let (c_str, d_str) = part
+            .split_once(':')
+            .ok_or_else(|| format!("invalid --concurrency-schedule phase {part:?} (expected C:SECONDS)"))?;
+        let concurrency = c_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid concurrency in --concurrency-schedule phase {part:?}"))?;
+        let duration_s = d_str
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("invalid duration in --concurrency-schedule phase {part:?}"))?;
+        if concurrency == 0 {
+            return Err(format!("--concurrency-schedule phase {part:?} concurrency must be >= 1").into());
+        }
+        if !duration_s.is_finite() || duration_s <= 0.0 {
+            return Err(format!("--concurrency-schedule phase {part:?} duration must be > 0").into());
+        }
+        phases.push(ConcurrencyPhase {
+            concurrency,
+            duration_s,
+        });
+    }
+    Ok(phases)
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mut input_path: Option<PathBuf> = None;
     let mut hardware_profile = DEFAULT_HARDWARE_PROFILE.to_string();
     let mut concurrency: usize = 512;
+    let mut concurrency_schedule: Vec<ConcurrencyPhase> = Vec::new();
+    let mut cancel_rate: f64 = 0.0;
     let mut window_seconds: f64 = 90.0;
     let mut warm_turns_per_trace: usize = 2;
     let mut warm_full_pool = false;
@@ -126,6 +163,21 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                 concurrency = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --concurrency {v:?}"))?;
+            }
+            "--concurrency-schedule" => {
+                i += 1;
+                let v = args.get(i).ok_or("--concurrency-schedule requires a value")?;
+                concurrency_schedule = parse_concurrency_schedule(v)?;
+            }
+            "--cancel-rate" => {
+                i += 1;
+                let v = args.get(i).ok_or("--cancel-rate requires a value")?;
+                cancel_rate = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --cancel-rate {v:?}"))?;
+                if !cancel_rate.is_finite() || !(0.0..=1.0).contains(&cancel_rate) {
+                    return Err(format!("--cancel-rate must be in 0.0..=1.0 (got {cancel_rate})").into());
+                }
             }
             "--seconds" => {
                 i += 1;
@@ -318,6 +370,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
 
     let cfg = SimConfig {
         concurrency,
+        concurrency_schedule,
+        cancel_rate,
         window_seconds,
         warm_turns_per_trace,
         warm_full_pool,
@@ -448,6 +502,8 @@ mod tests {
         let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
         let cfg = SimConfig {
             concurrency: 32,
+            concurrency_schedule: Vec::new(),
+            cancel_rate: 0.0,
             window_seconds: 5.0,
             warm_turns_per_trace: 2,
             warm_full_pool: false,
@@ -497,6 +553,8 @@ mod tests {
         let traces = prepare_workload(&wl, 1.0, p240.max_sequence_tokens);
         let cfg = SimConfig {
             concurrency: 64,
+            concurrency_schedule: Vec::new(),
+            cancel_rate: 0.0,
             window_seconds: 5.0,
             warm_turns_per_trace: 1,
             warm_full_pool: false,
@@ -556,6 +614,8 @@ mod tests {
         let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
         let cfg = SimConfig {
             concurrency: 8,
+            concurrency_schedule: Vec::new(),
+            cancel_rate: 0.0,
             window_seconds: 5.0,
             warm_turns_per_trace: 2,
             warm_full_pool: false,
@@ -608,6 +668,8 @@ mod tests {
         let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
         let base_cfg = SimConfig {
             concurrency: 32,
+            concurrency_schedule: Vec::new(),
+            cancel_rate: 0.0,
             window_seconds: 5.0,
             warm_turns_per_trace: 2,
             warm_full_pool: false,
@@ -714,6 +776,8 @@ mod tests {
         let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
         let cfg = SimConfig {
             concurrency: 32,
+            concurrency_schedule: Vec::new(),
+            cancel_rate: 0.0,
             window_seconds: 15.0,
             warm_turns_per_trace: 2,
             warm_full_pool: false,
@@ -796,6 +860,8 @@ mod tests {
         let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
         let base_cfg = SimConfig {
             concurrency: 32,
+            concurrency_schedule: Vec::new(),
+            cancel_rate: 0.0,
             window_seconds: 15.0,
             warm_turns_per_trace: 2,
             warm_full_pool: true,
@@ -887,6 +953,8 @@ mod tests {
         let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
         let stage_a_cfg = SimConfig {
             concurrency: 32,
+            concurrency_schedule: Vec::new(),
+            cancel_rate: 0.0,
             window_seconds: 15.0,
             warm_turns_per_trace: 2,
             warm_full_pool: true,
@@ -973,5 +1041,176 @@ mod tests {
             super::parse_cli_args(&zero_rows).is_err(),
             "--host-snapshot-dedicated with --host-snapshot-rows 0 must fail closed at CLI parse"
         );
+    }
+
+    #[test]
+    fn parse_cli_args_handles_concurrency_schedule_and_cancel_rate() {
+        let ok_args: Vec<String> = [
+            "--input",
+            "-",
+            "--concurrency-schedule",
+            "4:10,64:15,8:12",
+            "--cancel-rate",
+            "0.25",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = match super::parse_cli_args(&ok_args).expect("valid schedule + cancel args") {
+            super::CliAction::Run(p) => p,
+            super::CliAction::Help => panic!("unexpected Help action"),
+        };
+        assert_eq!(
+            parsed.cfg.concurrency_schedule,
+            vec![
+                super::ConcurrencyPhase {
+                    concurrency: 4,
+                    duration_s: 10.0,
+                },
+                super::ConcurrencyPhase {
+                    concurrency: 64,
+                    duration_s: 15.0,
+                },
+                super::ConcurrencyPhase {
+                    concurrency: 8,
+                    duration_s: 12.0,
+                },
+            ]
+        );
+        assert!((parsed.cfg.cancel_rate - 0.25).abs() < 1e-12);
+
+        for bad in ["", "0:5", "4:0", "4:-1", "4", "abc:5", "4:nan"] {
+            let args: Vec<String> = ["--input", "-", "--concurrency-schedule", bad]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert!(
+                super::parse_cli_args(&args).is_err(),
+                "invalid --concurrency-schedule {bad:?} must fail closed"
+            );
+        }
+        for bad in ["-0.1", "1.1", "NaN", "inf"] {
+            let args: Vec<String> = ["--input", "-", "--cancel-rate", bad]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert!(
+                super::parse_cli_args(&args).is_err(),
+                "invalid --cancel-rate {bad:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_sawtooth_schedule_exercises_narrow_wide_transitions_deterministically() {
+        let wl = synthetic_workload(64);
+        let profile = HardwareProfile::dsv41_export1f_450w();
+        let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
+        let cfg = SimConfig {
+            concurrency: 4,
+            concurrency_schedule: vec![
+                super::ConcurrencyPhase {
+                    concurrency: 4,
+                    duration_s: 2.0,
+                },
+                super::ConcurrencyPhase {
+                    concurrency: 48,
+                    duration_s: 3.0,
+                },
+                super::ConcurrencyPhase {
+                    concurrency: 4,
+                    duration_s: 4.0,
+                },
+            ],
+            cancel_rate: 0.0,
+            window_seconds: 1.0,
+            warm_turns_per_trace: 1,
+            warm_full_pool: false,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 99,
+            enable_split_spec: true,
+            enable_narrow: true,
+            enable_coalesce: true,
+            enable_wide_packed_prefill: false,
+            kv_pages_override: Some(vec![8_192; 4]),
+            snapshots_override: Some(512),
+            snapshot_alias_pages_override: Some(0),
+            host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
+            max_active_per_rank_override: Some(64),
+            draft_tokens_override: None,
+            cold_churn_rate: 0.0,
+            cold_churn_period_s: 60.0,
+            cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 0.0,
+            host_kv_shared: false,
+            simulate_restart: false,
+        };
+        let r1 = run_simulation(&traces, &profile, &cfg).expect("sawtooth run 1");
+        let r2 = run_simulation(&traces, &profile, &cfg).expect("sawtooth run 2");
+        assert_eq!(r1.concurrency, 48);
+        assert!((r1.window_seconds - 9.0).abs() < 1e-9);
+        assert!(
+            r1.window.mode_transitions_to_wide >= 1,
+            "sawtooth burst C4 -> C48 must escalate to Wide (got {})",
+            r1.window.mode_transitions_to_wide
+        );
+        assert!(
+            r1.window.mode_transitions_to_narrow >= 1,
+            "sawtooth drop C48 -> C4 must return to Narrow (got {})",
+            r1.window.mode_transitions_to_narrow
+        );
+        assert!(r1.window.narrow_waves > 0);
+        assert!(r1.window.spec_waves > 0);
+        assert_eq!(r1.window.output_tokens, r2.window.output_tokens);
+        assert_eq!(r1.window.turns_completed, r2.window.turns_completed);
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_cancel_rate_reclaims_slots_deterministically() {
+        let wl = synthetic_workload(32);
+        let profile = HardwareProfile::dsv41_export1f_450w();
+        let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
+        let cfg = SimConfig {
+            concurrency: 32,
+            concurrency_schedule: Vec::new(),
+            cancel_rate: 0.4,
+            window_seconds: 6.0,
+            warm_turns_per_trace: 1,
+            warm_full_pool: false,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 123,
+            enable_split_spec: true,
+            enable_narrow: false,
+            enable_coalesce: true,
+            enable_wide_packed_prefill: false,
+            kv_pages_override: Some(vec![8_192; 4]),
+            snapshots_override: Some(512),
+            snapshot_alias_pages_override: Some(0),
+            host_snapshot_rows_override: None,
+            host_snapshot_dedicated_rows: false,
+            max_active_per_rank_override: Some(32),
+            draft_tokens_override: None,
+            cold_churn_rate: 0.0,
+            cold_churn_period_s: 60.0,
+            cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 0.0,
+            host_kv_shared: false,
+            simulate_restart: false,
+        };
+        let r1 = run_simulation(&traces, &profile, &cfg).expect("cancel chaos run 1");
+        let r2 = run_simulation(&traces, &profile, &cfg).expect("cancel chaos run 2");
+        assert!(
+            r1.window.cancelled_turns > 0,
+            "cancel_rate=0.4 must cancel mid-generation turns"
+        );
+        assert!(
+            r1.window.turns_completed > 0,
+            "non-cancelled turns must still complete cleanly"
+        );
+        assert_eq!(r1.window.cancelled_turns, r2.window.cancelled_turns);
+        assert_eq!(r1.window.output_tokens, r2.window.output_tokens);
     }
 }

@@ -18,9 +18,12 @@ use crate::cache::{Fence, PrefixKey};
 use crate::execution::dp_ep::{
     decide_dp_ep_wave, DecodeProposal, DpEpCatalog, DpEpRankAction, DpEpRankProposal,
     DpEpSplitMidpointBid, DpEpSplitRankOutcome, DpEpSplitWorldController, DpEpWaveDecision,
-    DpRouter, RankLoadGuard, SplitDecodeProposal, MAX_DP_EP_SPLIT_RUNGS,
+    DpRouter, PrefillProposal, RankLoadGuard, SplitDecodeProposal, MAX_DP_EP_SPLIT_RUNGS,
+    WIDE_DOWNSHIFT_COOLDOWN_WAVES, WIDE_DOWNSHIFT_HYSTERESIS_WAVES,
 };
-use crate::execution::{CompletionRecord, ExecutionTiming, GraphKind, TokenVector};
+use crate::execution::{
+    CollectiveClass, CompletionRecord, ExecutionTiming, GraphKind, TokenVector,
+};
 use crate::scheduler::{
     InboundRequest, PolicyConfig, RequestHandle, RequestPhase, RequestScheduler, RequestSpec,
     ScheduledPlan, SchedulerCapabilities, SchedulerLimits,
@@ -48,10 +51,23 @@ pub enum ColdChurnScope {
     User,
 }
 
+/// One timed concurrency phase inside `--concurrency-schedule` (e.g., sawtooth bursts).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConcurrencyPhase {
+    pub concurrency: usize,
+    pub duration_s: f64,
+}
+
 /// Simulation configuration passed to [`run_simulation`].
 #[derive(Debug, Clone)]
 pub struct SimConfig {
     pub concurrency: usize,
+    /// Optional timed concurrency schedule for the measured window (e.g. sawtooth bursts
+    /// `4:15,256:25,8:15,512:25,4:15`). When non-empty, overrides fixed `--concurrency` and
+    /// `--seconds` during the measured window.
+    pub concurrency_schedule: Vec<ConcurrencyPhase>,
+    /// Fraction of measured-window turns cancelled mid-generation (`0.0..=1.0`, default `0.0`).
+    pub cancel_rate: f64,
     pub window_seconds: f64,
     pub warm_turns_per_trace: usize,
     /// When true, the warm pass replays every trace in the pool once to completion
@@ -635,6 +651,7 @@ struct LiveTurnMeta {
     prompt_tokens: usize,
     cached_tokens: usize,
     target_output_tokens: usize,
+    cancel_after_tokens: Option<usize>,
     started_ns: u64,
     first_output_ns: Option<u64>,
     _load_guard: Option<RankLoadGuard>,
@@ -669,6 +686,9 @@ struct RankState {
     live: HashMap<RequestHandle, LiveTurnMeta>,
     next_fence: u64,
     prefill_wait_waves: usize,
+    prefill_bypass_waves: usize,
+    full_main_bypass_waves: usize,
+    encoder_bypass_waves: usize,
     decode_wait_waves: usize,
     /// Tracks whether this rank already has an in-flight cold shared-head pioneer.
     cold_head_pioneer_handle: Option<RequestHandle>,
@@ -933,6 +953,9 @@ impl RankState {
             live: HashMap::new(),
             next_fence: 1,
             prefill_wait_waves: 0,
+            prefill_bypass_waves: 0,
+            full_main_bypass_waves: 0,
+            encoder_bypass_waves: 0,
             decode_wait_waves: 0,
             cold_head_pioneer_handle: None,
             shared_head_cached: false,
@@ -1206,6 +1229,7 @@ fn build_wide_proposal(
     let summary = rank.scheduler.dp_ep_ready_summary();
     let mut proposal = DpEpRankProposal {
         prefill_wait_waves: rank.prefill_wait_waves,
+        prefill_bypass_waves: rank.prefill_bypass_waves,
         decode_wait_waves: rank.decode_wait_waves,
         ready_prefill_lanes: summary.ready_prefill_lanes,
         has_prefill_spans: rank.scheduler.has_any_prefill_spans(),
@@ -1261,11 +1285,80 @@ fn build_wide_proposal(
                 catalog,
                 summary,
             );
+        let bypass_for = |pf: Option<PrefillProposal>| -> usize {
+            let class_bypass = pf.map_or(0, |p| match catalog.graph(p.graph_index).collective_class {
+                CollectiveClass::FullMainOnly => rank.full_main_bypass_waves,
+                CollectiveClass::EncoderOnly => rank.encoder_bypass_waves,
+                _ => 0,
+            });
+            rank.prefill_bypass_waves.max(class_bypass)
+        };
         proposal.prefill = primary;
         proposal.alt_prefill = alt;
+        proposal.prefill_bypass_waves = bypass_for(primary);
+        proposal.alt_prefill_bypass_waves = bypass_for(alt);
     }
 
     proposal
+}
+
+/// Updates per-rank fairness wait and class-bypass counters after one collective wave,
+/// matching `dp_ep_runtime::run_dp_ep_worker_loop` (`dp_ep_runtime.rs:3626-3659`).
+#[allow(clippy::too_many_arguments)]
+fn update_rank_fairness_counters(
+    ranks: &mut [RankState],
+    catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
+    did_prefill: &[bool],
+    did_decode: &[bool],
+    used_width_one_fallback: &[bool],
+    wave_had_prefill: bool,
+    wave_prefill_class: Option<CollectiveClass>,
+) {
+    for (idx, r) in ranks.iter_mut().enumerate() {
+        let p = &proposals[idx];
+        let offered_prefill = p.has_prefill();
+        let offered_full_main_prefill = p
+            .prefills()
+            .any(|pf| catalog.graph(pf.graph_index).collective_class == CollectiveClass::FullMainOnly);
+        let offered_encoder_prefill = p
+            .prefills()
+            .any(|pf| catalog.graph(pf.graph_index).collective_class == CollectiveClass::EncoderOnly);
+        let offered_decode = p.split_decode.is_some() || p.decode.is_some();
+
+        if offered_prefill && !did_prefill[idx] {
+            r.prefill_wait_waves = r.prefill_wait_waves.saturating_add(1);
+            if wave_had_prefill {
+                r.prefill_bypass_waves = r.prefill_bypass_waves.saturating_add(1);
+            }
+        } else {
+            r.prefill_wait_waves = 0;
+            r.prefill_bypass_waves = 0;
+        }
+        if offered_full_main_prefill
+            && !(did_prefill[idx] && wave_prefill_class == Some(CollectiveClass::FullMainOnly))
+        {
+            if wave_had_prefill {
+                r.full_main_bypass_waves = r.full_main_bypass_waves.saturating_add(1);
+            }
+        } else {
+            r.full_main_bypass_waves = 0;
+        }
+        if offered_encoder_prefill
+            && !(did_prefill[idx] && wave_prefill_class == Some(CollectiveClass::EncoderOnly))
+        {
+            if wave_had_prefill {
+                r.encoder_bypass_waves = r.encoder_bypass_waves.saturating_add(1);
+            }
+        } else {
+            r.encoder_bypass_waves = 0;
+        }
+        if offered_decode && (!did_decode[idx] || used_width_one_fallback[idx]) {
+            r.decode_wait_waves = r.decode_wait_waves.saturating_add(1);
+        } else {
+            r.decode_wait_waves = 0;
+        }
+    }
 }
 
 /// Runs a complete warm-pass + measured-window DP-EP simulation on CPU.
@@ -1280,9 +1373,40 @@ pub fn run_simulation(
     if cfg.concurrency == 0 {
         return Err("--concurrency must be >= 1".into());
     }
-    if !cfg.window_seconds.is_finite() || cfg.window_seconds <= 0.0 {
-        return Err("--seconds must be finite and > 0".into());
+    if !cfg.cancel_rate.is_finite() || !(0.0..=1.0).contains(&cfg.cancel_rate) {
+        return Err(format!("--cancel-rate must be in 0.0..=1.0 (got {})", cfg.cancel_rate).into());
     }
+    let mut schedule_phases_ns: Vec<(u64, usize)> = Vec::with_capacity(cfg.concurrency_schedule.len());
+    let mut schedule_total_s = 0.0f64;
+    let mut schedule_peak_concurrency = 0usize;
+    for (idx, phase) in cfg.concurrency_schedule.iter().enumerate() {
+        if phase.concurrency == 0 {
+            return Err(format!("--concurrency-schedule phase {idx} concurrency must be >= 1").into());
+        }
+        if !phase.duration_s.is_finite() || phase.duration_s <= 0.0 {
+            return Err(format!(
+                "--concurrency-schedule phase {idx} duration must be finite and > 0 (got {})",
+                phase.duration_s
+            )
+            .into());
+        }
+        schedule_total_s += phase.duration_s;
+        schedule_peak_concurrency = schedule_peak_concurrency.max(phase.concurrency);
+        schedule_phases_ns.push(((schedule_total_s * 1e9) as u64, phase.concurrency));
+    }
+    let effective_window_seconds = if schedule_phases_ns.is_empty() {
+        if !cfg.window_seconds.is_finite() || cfg.window_seconds <= 0.0 {
+            return Err("--seconds must be finite and > 0".into());
+        }
+        cfg.window_seconds
+    } else {
+        schedule_total_s
+    };
+    let peak_concurrency = cfg.concurrency.max(schedule_peak_concurrency);
+    let initial_window_concurrency = cfg
+        .concurrency_schedule
+        .first()
+        .map_or(cfg.concurrency, |p| p.concurrency);
 
     let wall_t0 = Instant::now();
     let mut profile = base_profile.clone();
@@ -1372,24 +1496,26 @@ pub fn run_simulation(
     let boot_cache = snapshot_fleet_cache(&ranks);
 
     // Initialize client lanes mapped deterministically over the trace pool.
-    let mut client_lanes: Vec<ClientLane> = (0..cfg.concurrency)
+    let skip_warm_default =
+        cfg.skip_warm || (!cfg.warm_full_pool && cfg.warm_turns_per_trace == 0);
+    let mut client_lanes: Vec<ClientLane> = (0..peak_concurrency)
         .map(|lane| ClientLane {
             lane,
             trace_idx: lane % traces.len(),
             next_turn: 0,
             ready_at_ns: 0,
             in_flight: false,
-            done_warm: cfg.skip_warm || (!cfg.warm_full_pool && cfg.warm_turns_per_trace == 0),
+            done_warm: skip_warm_default || lane >= cfg.concurrency,
             is_cold_churn: false,
             session_salt: 0,
         })
         .collect();
     let mut warm_next_trace = cfg.concurrency.min(traces.len());
-    let mut next_trace_cursor = cfg.concurrency % traces.len();
+    let mut next_trace_cursor = peak_concurrency % traces.len();
     let churn_enabled = cfg.cold_churn_rate > 0.0 && cfg.cold_churn_period_s > 0.0;
     let churn_period_ns = (cfg.cold_churn_period_s.max(1.0) * 1e9) as u64;
     let churn_rotations_per_period = if churn_enabled {
-        ((cfg.concurrency as f64) * cfg.cold_churn_rate.clamp(0.0, 1.0)).round() as usize
+        ((peak_concurrency as f64) * cfg.cold_churn_rate.clamp(0.0, 1.0)).round() as usize
     } else {
         0
     };
@@ -1399,10 +1525,15 @@ pub fn run_simulation(
 
     let mut now_ns: u64 = 0;
     let mut wave_step: u64 = 0;
-    let mut in_window = cfg.skip_warm || (!cfg.warm_full_pool && cfg.warm_turns_per_trace == 0);
+    let mut in_window = skip_warm_default;
     let mut window_open_ns: u64 = 0;
-    let window_duration_ns: u64 = (cfg.window_seconds * 1e9) as u64;
+    let window_duration_ns: u64 = (effective_window_seconds * 1e9) as u64;
     let mut window_deadline_ns: u64 = if in_window { window_duration_ns } else { u64::MAX };
+    let mut prev_active_target: usize = if in_window {
+        initial_window_concurrency
+    } else {
+        cfg.concurrency
+    };
     if in_window && churn_rotations_per_period > 0 {
         churn_budget_remaining = churn_rotations_per_period;
         next_churn_refill_ns = churn_period_ns;
@@ -1429,7 +1560,14 @@ pub fn run_simulation(
     } else {
         0
     };
-    let mut in_narrow_mode = narrow_max_fleet > 0 && cfg.concurrency <= narrow_max_fleet;
+    let initial_concurrency = if in_window {
+        initial_window_concurrency
+    } else {
+        cfg.concurrency
+    };
+    let mut in_narrow_mode = narrow_max_fleet > 0 && initial_concurrency <= narrow_max_fleet;
+    let mut wide_waves_since_escalate: usize = 0;
+    let mut wide_low_occ_streak: usize = 0;
 
     // Safety cap to prevent infinite loops on malformed workloads.
     let max_iterations: u64 = 2_000_000;
@@ -1534,7 +1672,22 @@ pub fn run_simulation(
                     c.is_cold_churn = false;
                     c.session_salt = 0;
                 }
-                next_trace_cursor = cfg.concurrency % traces.len();
+                next_trace_cursor = peak_concurrency % traces.len();
+                prev_active_target = initial_window_concurrency;
+                if narrow_max_fleet > 0 {
+                    let target_narrow = initial_window_concurrency <= narrow_max_fleet;
+                    if in_narrow_mode && !target_narrow {
+                        in_narrow_mode = false;
+                        window_waves.mode_transitions_to_wide += 1;
+                        wide_waves_since_escalate = 0;
+                        wide_low_occ_streak = 0;
+                    } else if !in_narrow_mode && target_narrow {
+                        in_narrow_mode = true;
+                        window_waves.mode_transitions_to_narrow += 1;
+                        wide_waves_since_escalate = 0;
+                        wide_low_occ_streak = 0;
+                    }
+                }
             }
         } else if now_ns >= window_deadline_ns {
             break;
@@ -1542,10 +1695,28 @@ pub fn run_simulation(
             while next_churn_refill_ns <= now_ns {
                 churn_budget_remaining = churn_budget_remaining
                     .saturating_add(churn_rotations_per_period)
-                    .min(cfg.concurrency);
+                    .min(peak_concurrency);
                 next_churn_refill_ns = next_churn_refill_ns.saturating_add(churn_period_ns);
             }
         }
+
+        let active_target_concurrency = if in_window && !schedule_phases_ns.is_empty() {
+            let elapsed_ns = now_ns.saturating_sub(window_open_ns);
+            schedule_phases_ns
+                .iter()
+                .find(|&&(end_ns, _)| elapsed_ns < end_ns)
+                .map_or_else(|| schedule_phases_ns.last().unwrap().1, |&(_, c)| c)
+        } else {
+            cfg.concurrency
+        };
+        if in_window && active_target_concurrency > prev_active_target {
+            for lane in &mut client_lanes[prev_active_target..active_target_concurrency] {
+                if !lane.in_flight {
+                    lane.ready_at_ns = now_ns;
+                }
+            }
+        }
+        prev_active_target = active_target_concurrency;
 
         // 2. Dispatch ready client lanes into rank pending queues.
         //    Publish lock-free per-rank KV headroom and active KV token volume before routing
@@ -1567,15 +1738,33 @@ pub fn run_simulation(
         if in_narrow_mode && narrow_max_fleet > 0 {
             let ready_to_dispatch = client_lanes
                 .iter()
-                .filter(|c| !c.in_flight && c.ready_at_ns <= now_ns && (in_window || !c.done_warm))
+                .filter(|c| {
+                    !c.in_flight
+                        && c.ready_at_ns <= now_ns
+                        && if in_window {
+                            c.lane < active_target_concurrency
+                        } else {
+                            !c.done_warm
+                        }
+                })
                 .count();
             let current_active: usize = ranks.iter().map(|r| r.live.len() + r.pending.len()).sum();
             if current_active + ready_to_dispatch > narrow_max_fleet {
                 in_narrow_mode = false;
+                if in_window {
+                    window_waves.mode_transitions_to_wide += 1;
+                } else {
+                    warm_waves.mode_transitions_to_wide += 1;
+                }
+                wide_waves_since_escalate = 0;
+                wide_low_occ_streak = 0;
             }
         }
         for lane in &mut client_lanes {
             if lane.in_flight || lane.ready_at_ns > now_ns {
+                continue;
+            }
+            if in_window && lane.lane >= active_target_concurrency {
                 continue;
             }
             if !in_window && lane.done_warm {
@@ -1794,6 +1983,16 @@ pub fn run_simulation(
                         {
                             r.shared_head_cached = true;
                         }
+                        let cancel_after_tokens = if pt.in_window
+                            && cfg.cancel_rate > 0.0
+                            && turn.output_tokens >= 4
+                            && rng.next_f64() < cfg.cancel_rate
+                        {
+                            let max_before = (turn.output_tokens / 2).max(1);
+                            Some(1 + (rng.next_u64() as usize) % max_before)
+                        } else {
+                            None
+                        };
                         r.live.insert(
                             handle,
                             LiveTurnMeta {
@@ -1807,6 +2006,7 @@ pub fn run_simulation(
                                 prompt_tokens: turn.prompt_tokens,
                                 cached_tokens,
                                 target_output_tokens: turn.output_tokens,
+                                cancel_after_tokens,
                                 started_ns: pt.started_ns,
                                 first_output_ns: None,
                                 _load_guard: pt._load_guard,
@@ -1923,6 +2123,43 @@ pub fn run_simulation(
             }
             max_local_ns = max_local_ns.max(rank_local_ns);
 
+            // Cancel turns selected for mid-generation chaos abort (`--cancel-rate`).
+            if cfg.cancel_rate > 0.0 {
+                let cancel_handles: Vec<RequestHandle> = r
+                    .live
+                    .iter()
+                    .filter_map(|(&h, meta)| {
+                        let lim = meta.cancel_after_tokens?;
+                        let req = r.scheduler.request(h).ok()?;
+                        if req.phase != RequestPhase::Finishing
+                            && (req.generated_tokens as usize) >= lim
+                        {
+                            Some(h)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for handle in cancel_handles {
+                    r.scheduler.cancel(handle)?;
+                    if r.cold_head_pioneer_handle == Some(handle) {
+                        r.cold_head_pioneer_handle = None;
+                    }
+                    if let Some(meta) = r.live.remove(&handle) {
+                        active_stats.cancelled_turns += 1;
+                        let trace = &traces[meta.trace_idx];
+                        let cl = &mut client_lanes[meta.lane];
+                        cl.in_flight = false;
+                        cl.next_turn = meta.turn_pos + 1;
+                        let next_think = trace
+                            .turns
+                            .get(cl.next_turn)
+                            .map_or(0, |t| t.think_ns);
+                        cl.ready_at_ns = (now_ns + rank_local_ns).saturating_add(next_think);
+                    }
+                }
+            }
+
             // Retire finished requests (after any terminal snapshot completes).
             let finished_handles: Vec<RequestHandle> = r
                 .live
@@ -2017,8 +2254,22 @@ pub fn run_simulation(
         if narrow_max_fleet > 0 {
             if in_narrow_mode && (fleet_live + fleet_pending) > narrow_max_fleet {
                 in_narrow_mode = false;
+                if in_window {
+                    window_waves.mode_transitions_to_wide += 1;
+                } else {
+                    warm_waves.mode_transitions_to_wide += 1;
+                }
+                wide_waves_since_escalate = 0;
+                wide_low_occ_streak = 0;
             } else if !in_narrow_mode && fleet_live == 0 && fleet_pending == 0 {
                 in_narrow_mode = true;
+                if in_window {
+                    window_waves.mode_transitions_to_narrow += 1;
+                } else {
+                    warm_waves.mode_transitions_to_narrow += 1;
+                }
+                wide_waves_since_escalate = 0;
+                wide_low_occ_streak = 0;
             }
         }
 
@@ -2034,20 +2285,37 @@ pub fn run_simulation(
         let decision = decide_dp_ep_wave(&catalog, &proposals, false);
 
         if matches!(decision, DpEpWaveDecision::Idle | DpEpWaveDecision::Stop) {
-            // Advance simulated clock to next ready client lane arrival or completing host restore.
+            // Advance simulated clock to next ready client lane arrival, completing host restore,
+            // or scheduled concurrency phase transition.
             let next_lane_arrival = client_lanes
                 .iter()
-                .filter(|c| !c.in_flight && (in_window || !c.done_warm))
+                .filter(|c| {
+                    !c.in_flight
+                        && if in_window {
+                            c.lane < active_target_concurrency
+                        } else {
+                            !c.done_warm
+                        }
+                })
                 .map(|c| c.ready_at_ns)
                 .min();
             let next_restore_ready = ranks
                 .iter()
                 .flat_map(|r| r.inflight_restores.iter().map(|&(_, ready)| ready))
                 .min();
-            let next_arrival = match (next_lane_arrival, next_restore_ready) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
+            let next_phase_ns = if in_window && !schedule_phases_ns.is_empty() {
+                let elapsed = now_ns.saturating_sub(window_open_ns);
+                schedule_phases_ns
+                    .iter()
+                    .find(|&&(end_ns, _)| end_ns > elapsed)
+                    .map(|&(end_ns, _)| window_open_ns.saturating_add(end_ns))
+            } else {
+                None
             };
+            let next_arrival = [next_lane_arrival, next_restore_ready, next_phase_ns]
+                .into_iter()
+                .flatten()
+                .min();
             match next_arrival {
                 Some(t) if t > now_ns => {
                     now_ns = if in_window {
@@ -2071,36 +2339,6 @@ pub fn run_simulation(
             }
         }
 
-        // Update fairness wait counters matching dp_ep_runtime.
-        let chose_prefill = matches!(
-            decision,
-            DpEpWaveDecision::Hetero { .. }
-                | DpEpWaveDecision::HeteroSplit { .. }
-                | DpEpWaveDecision::Homogeneous { .. }
-        ) && !matches!(
-            decision,
-            DpEpWaveDecision::Homogeneous { graph_index }
-                if catalog.graph(graph_index).kind == GraphKind::Speculative
-        );
-        for (idx, r) in ranks.iter_mut().enumerate() {
-            let p = &proposals[idx];
-            if chose_prefill {
-                r.prefill_wait_waves = 0;
-                if p.split_decode.is_some() || p.decode.is_some() {
-                    r.decode_wait_waves += 1;
-                } else {
-                    r.decode_wait_waves = 0;
-                }
-            } else {
-                r.decode_wait_waves = 0;
-                if p.has_prefill() {
-                    r.prefill_wait_waves += 1;
-                } else {
-                    r.prefill_wait_waves = 0;
-                }
-            }
-        }
-
         wave_step += 1;
         let use_narrow_timing = in_narrow_mode && narrow_max_fleet > 0;
         let stats = if in_window {
@@ -2111,6 +2349,11 @@ pub fn run_simulation(
 
         let mut wave_gpu_ns: u64 = 0;
         let mut wave_active_lanes: usize = 0;
+        let mut did_prefill = vec![false; world_size];
+        let mut did_decode = vec![false; world_size];
+        let mut used_width_one_fallback = vec![false; world_size];
+        let mut wave_had_prefill = false;
+        let mut wave_prefill_class: Option<CollectiveClass> = None;
 
         match decision {
             DpEpWaveDecision::SplitSpeculative {
@@ -2360,6 +2603,7 @@ pub fn run_simulation(
                     );
                     stats.fleet_emitted_tokens += emitted_rank as u64;
                     stats.fleet_decode_lane_rounds += lanes_n as u64;
+                    did_decode[r_idx] = true;
                 }
 
                 wave_gpu_ns = prop_gpu_ns + max_ver_ns;
@@ -2383,13 +2627,21 @@ pub fn run_simulation(
                 actions,
                 ..
             } => {
+                wave_had_prefill = actions
+                    .iter()
+                    .any(|a| matches!(a, DpEpRankAction::Prefill { .. }));
+                wave_prefill_class = wave_had_prefill.then_some(CollectiveClass::FullMainOnly);
                 let prop_gpu_ns =
                     profile.split_proposal_gpu_ns(batch_capacity, draft_tokens, false);
                 let mut phase2_max_ns: u64 = 0;
                 for (r_idx, action) in actions.iter().enumerate() {
+                    let offered_multi_token_decode = proposals[r_idx].split_decode.is_some()
+                        || proposals[r_idx]
+                            .decode
+                            .is_some_and(|d| catalog.graph(d.graph_index).token_capacity > 1);
                     match *action {
                         DpEpRankAction::Prefill { graph_index, packed } => {
-                            let dur = execute_prefill_on_rank(
+                            let (dur, ran) = execute_prefill_on_rank(
                                 &mut ranks[r_idx],
                                 &catalog,
                                 graph_index,
@@ -2400,6 +2652,7 @@ pub fn run_simulation(
                                 &mut wave_active_lanes,
                                 &mut stats.fleet_emitted_tokens,
                             )?;
+                            did_prefill[r_idx] = ran;
                             phase2_max_ns = phase2_max_ns.max(dur);
                         }
                         DpEpRankAction::SplitVerify { verify_budget } => {
@@ -2412,7 +2665,7 @@ pub fn run_simulation(
                             );
                             let packed_cap = entry
                                 .map_or(verify_budget, |e| e.packed_token_capacity);
-                            let dur = execute_spec_verify_on_rank(
+                            let (dur, ran) = execute_spec_verify_on_rank(
                                 &mut ranks[r_idx],
                                 batch_capacity,
                                 token_capacity,
@@ -2426,12 +2679,13 @@ pub fn run_simulation(
                                 &mut stats.fleet_emitted_tokens,
                                 &mut stats.fleet_decode_lane_rounds,
                             )?;
+                            did_decode[r_idx] = ran;
                             phase2_max_ns = phase2_max_ns.max(dur);
                         }
                         DpEpRankAction::SpecWidthOne { graph_index }
                         | DpEpRankAction::Decode { graph_index } => {
                             let g = catalog.graph(graph_index);
-                            let dur = execute_spec_verify_on_rank(
+                            let (dur, ran) = execute_spec_verify_on_rank(
                                 &mut ranks[r_idx],
                                 g.batch_capacity,
                                 g.token_capacity,
@@ -2445,6 +2699,10 @@ pub fn run_simulation(
                                 &mut stats.fleet_emitted_tokens,
                                 &mut stats.fleet_decode_lane_rounds,
                             )?;
+                            did_decode[r_idx] = ran;
+                            used_width_one_fallback[r_idx] =
+                                matches!(*action, DpEpRankAction::SpecWidthOne { .. })
+                                    && offered_multi_token_decode;
                             phase2_max_ns = phase2_max_ns.max(dur);
                         }
                         DpEpRankAction::ZeroLive { .. } => {}
@@ -2464,14 +2722,20 @@ pub fn run_simulation(
                     .or_insert(0) += wave_gpu_ns;
             }
 
-            DpEpWaveDecision::Hetero { actions, .. } => {
+            DpEpWaveDecision::Hetero { class, actions } => {
                 let mut max_ns: u64 = 0;
-                let mut had_prefill = false;
+                wave_had_prefill = actions
+                    .iter()
+                    .any(|a| matches!(a, DpEpRankAction::Prefill { .. }));
+                wave_prefill_class = wave_had_prefill.then_some(class);
                 for (r_idx, action) in actions.iter().enumerate() {
+                    let offered_multi_token_decode = proposals[r_idx].split_decode.is_some()
+                        || proposals[r_idx]
+                            .decode
+                            .is_some_and(|d| catalog.graph(d.graph_index).token_capacity > 1);
                     match *action {
                         DpEpRankAction::Prefill { graph_index, packed } => {
-                            had_prefill = true;
-                            let dur = execute_prefill_on_rank(
+                            let (dur, ran) = execute_prefill_on_rank(
                                 &mut ranks[r_idx],
                                 &catalog,
                                 graph_index,
@@ -2482,12 +2746,13 @@ pub fn run_simulation(
                                 &mut wave_active_lanes,
                                 &mut stats.fleet_emitted_tokens,
                             )?;
+                            did_prefill[r_idx] = ran;
                             max_ns = max_ns.max(dur);
                         }
                         DpEpRankAction::SpecWidthOne { graph_index }
                         | DpEpRankAction::Decode { graph_index } => {
                             let g = catalog.graph(graph_index);
-                            let dur = execute_spec_verify_on_rank(
+                            let (dur, ran) = execute_spec_verify_on_rank(
                                 &mut ranks[r_idx],
                                 g.batch_capacity,
                                 g.token_capacity,
@@ -2501,6 +2766,10 @@ pub fn run_simulation(
                                 &mut stats.fleet_emitted_tokens,
                                 &mut stats.fleet_decode_lane_rounds,
                             )?;
+                            did_decode[r_idx] = ran;
+                            used_width_one_fallback[r_idx] =
+                                matches!(*action, DpEpRankAction::SpecWidthOne { .. })
+                                    && offered_multi_token_decode;
                             max_ns = max_ns.max(dur);
                         }
                         DpEpRankAction::SplitVerify { .. } | DpEpRankAction::ZeroLive { .. } => {}
@@ -2508,7 +2777,7 @@ pub fn run_simulation(
                 }
                 wave_gpu_ns = max_ns;
                 stats.hetero_dense_waves += 1;
-                if had_prefill {
+                if wave_had_prefill {
                     stats.prefill_waves += 1;
                     stats.prefill_gpu_ns += wave_gpu_ns;
                 } else {
@@ -2529,9 +2798,11 @@ pub fn run_simulation(
                 let g = catalog.graph(graph_index);
                 let mut max_ns: u64 = 0;
                 if g.kind.is_prefill() {
+                    wave_had_prefill = true;
+                    wave_prefill_class = Some(g.collective_class);
                     let packed = g.packed_prefill;
-                    for r in &mut ranks {
-                        let dur = execute_prefill_on_rank(
+                    for (r_idx, r) in ranks.iter_mut().enumerate() {
+                        let (dur, ran) = execute_prefill_on_rank(
                             r,
                             &catalog,
                             graph_index,
@@ -2542,6 +2813,7 @@ pub fn run_simulation(
                             &mut wave_active_lanes,
                             &mut stats.fleet_emitted_tokens,
                         )?;
+                        did_prefill[r_idx] = ran;
                         max_ns = max_ns.max(dur);
                     }
                     wave_gpu_ns = max_ns;
@@ -2561,8 +2833,8 @@ pub fn run_simulation(
                     *stats.shape_counts.entry(key.clone()).or_insert(0) += 1;
                     *stats.shape_gpu_ns.entry(key).or_insert(0) += wave_gpu_ns;
                 } else {
-                    for r in &mut ranks {
-                        let dur = execute_spec_verify_on_rank(
+                    for (r_idx, r) in ranks.iter_mut().enumerate() {
+                        let (dur, ran) = execute_spec_verify_on_rank(
                             r,
                             g.batch_capacity,
                             g.token_capacity,
@@ -2576,6 +2848,7 @@ pub fn run_simulation(
                             &mut stats.fleet_emitted_tokens,
                             &mut stats.fleet_decode_lane_rounds,
                         )?;
+                        did_decode[r_idx] = ran;
                         max_ns = max_ns.max(dur);
                     }
                     wave_gpu_ns = max_ns;
@@ -2595,6 +2868,40 @@ pub fn run_simulation(
             }
 
             DpEpWaveDecision::ReturnToNarrow | DpEpWaveDecision::Idle | DpEpWaveDecision::Stop => {}
+        }
+
+        update_rank_fairness_counters(
+            &mut ranks,
+            &catalog,
+            &proposals,
+            &did_prefill,
+            &did_decode,
+            &used_width_one_fallback,
+            wave_had_prefill,
+            wave_prefill_class,
+        );
+
+        // Model mid-wave `Wide -> Narrow` downshift hysteresis matching `dp_ep.rs`:
+        // after `WIDE_DOWNSHIFT_COOLDOWN_WAVES` Wide waves, `WIDE_DOWNSHIFT_HYSTERESIS_WAVES`
+        // consecutive decode-only low-occupancy waves (`<= narrow_max_fleet`) return to Narrow.
+        if narrow_max_fleet > 0 && !in_narrow_mode {
+            wide_waves_since_escalate = wide_waves_since_escalate.saturating_add(1);
+            let post_fleet_live: usize = ranks.iter().map(|r| r.live.len() + r.pending.len()).sum();
+            let eligible_low_occ = !wave_had_prefill
+                && post_fleet_live > 0
+                && post_fleet_live <= narrow_max_fleet
+                && wide_waves_since_escalate >= WIDE_DOWNSHIFT_COOLDOWN_WAVES;
+            if eligible_low_occ {
+                wide_low_occ_streak = wide_low_occ_streak.saturating_add(1);
+                if wide_low_occ_streak >= WIDE_DOWNSHIFT_HYSTERESIS_WAVES {
+                    in_narrow_mode = true;
+                    stats.mode_transitions_to_narrow += 1;
+                    wide_waves_since_escalate = 0;
+                    wide_low_occ_streak = 0;
+                }
+            } else {
+                wide_low_occ_streak = 0;
+            }
         }
 
         let host_ns = profile.host_overhead_ns(wave_active_lanes);
@@ -2744,10 +3051,10 @@ pub fn run_simulation(
     Ok(SimReport {
         hardware_profile: profile.name.to_string(),
         world_size,
-        concurrency: cfg.concurrency,
+        concurrency: peak_concurrency,
         max_concurrency_per_rank: max_active_per_rank,
         warm_turns_target: cfg.warm_turns_per_trace,
-        window_seconds: cfg.window_seconds,
+        window_seconds: effective_window_seconds,
         seed: cfg.seed,
         output_scale: cfg.output_scale,
         split_spec_enabled: cfg.enable_split_spec,
@@ -2773,7 +3080,7 @@ fn execute_prefill_on_rank(
     step_start_ns: u64,
     wave_active_lanes: &mut usize,
     fleet_emitted_tokens: &mut u64,
-) -> Result<u64> {
+) -> Result<(u64, bool)> {
     let g = catalog.graph(graph_index);
     let maybe_plan = if packed {
         rank.scheduler
@@ -2791,7 +3098,7 @@ fn execute_prefill_on_rank(
     };
 
     let Some(mut plan) = maybe_plan else {
-        return Ok(0);
+        return Ok((0, false));
     };
     let active_lanes = plan.lanes.len();
     let active_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
@@ -2847,7 +3154,7 @@ fn execute_prefill_on_rank(
     }
     let timing = make_timing(rank.rank, dur_ns, dur_ns);
     rank.scheduler.complete(fence, &recs, timing)?;
-    Ok(dur_ns)
+    Ok((dur_ns, true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2864,14 +3171,14 @@ fn execute_spec_verify_on_rank(
     wave_active_lanes: &mut usize,
     fleet_emitted_tokens: &mut u64,
     fleet_decode_lane_rounds: &mut u64,
-) -> Result<u64> {
+) -> Result<(u64, bool)> {
     let Some(mut plan) = rank.scheduler.plan_speculative_shape(
         batch_capacity,
         token_capacity,
         draft_tokens,
         packed_token_capacity,
     ) else {
-        return Ok(0);
+        return Ok((0, false));
     };
     let lanes_n = plan.lanes.len();
     *wave_active_lanes += lanes_n;
@@ -2959,7 +3266,7 @@ fn execute_spec_verify_on_rank(
     } else {
         rank.scheduler.complete(fence, &recs, timing)?;
     }
-    Ok(dur_ns)
+    Ok((dur_ns, true))
 }
 
 #[cfg(test)]
@@ -3927,5 +4234,107 @@ mod sim_host_kv_pool_tests {
                 pool.evictions, pool.stored
             );
         }
+    }
+
+    #[test]
+    fn update_rank_fairness_counters_tracks_class_bypass_and_hetero_decode_parity() {
+        let profile = HardwareProfile::dsv41_export1f_450w();
+        let (manifest, catalog) = profile
+            .build_manifest_and_catalog_with_options(true, false, false)
+            .expect("catalog");
+        let mut ranks: Vec<RankState> = (0..2)
+            .map(|r| RankState::new(r, &profile, &manifest, 32, 2048, 128, None, false, None).unwrap())
+            .collect();
+
+        let fm_idx = *catalog
+            .single_prefill_indices_for_class(CollectiveClass::FullMainOnly)
+            .first()
+            .expect("FullMainOnly single prefill");
+        let enc_idx = *catalog
+            .single_prefill_indices_for_class(CollectiveClass::EncoderOnly)
+            .first()
+            .expect("EncoderOnly single prefill");
+
+        // Rank 0 offers both FullMainOnly (primary) and EncoderOnly (alt) + decode.
+        // Rank 1 offers EncoderOnly (primary) + decode.
+        let proposals = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: fm_idx,
+                    lanes: 1,
+                    work_tokens: 512,
+                    packed: false,
+                }),
+                alt_prefill: Some(PrefillProposal {
+                    graph_index: enc_idx,
+                    lanes: 1,
+                    work_tokens: 4096,
+                    packed: false,
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 4,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: enc_idx,
+                    lanes: 1,
+                    work_tokens: 4096,
+                    packed: false,
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 4,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+        ];
+
+        // Wave 1: HeteroSplit executes FullMainOnly prefill on rank 0 and SplitVerify decode on rank 1.
+        update_rank_fairness_counters(
+            &mut ranks,
+            &catalog,
+            &proposals,
+            &[true, false],
+            &[false, true],
+            &[false, false],
+            true,
+            Some(CollectiveClass::FullMainOnly),
+        );
+        // Rank 0 ran FullMainOnly prefill (not decode) -> prefill_wait/full_main_bypass reset,
+        // encoder_bypass increments (its EncoderOnly alt was bypassed!), decode_wait increments.
+        assert_eq!(ranks[0].prefill_wait_waves, 0);
+        assert_eq!(ranks[0].prefill_bypass_waves, 0);
+        assert_eq!(ranks[0].full_main_bypass_waves, 0);
+        assert_eq!(ranks[0].encoder_bypass_waves, 1);
+        assert_eq!(ranks[0].decode_wait_waves, 1);
+        // Rank 1 ran SplitVerify decode (not prefill) -> decode_wait resets to 0 (matching live
+        // dp_ep_runtime!), while prefill_wait, prefill_bypass, and encoder_bypass increment.
+        assert_eq!(ranks[1].decode_wait_waves, 0);
+        assert_eq!(ranks[1].prefill_wait_waves, 1);
+        assert_eq!(ranks[1].prefill_bypass_waves, 1);
+        assert_eq!(ranks[1].encoder_bypass_waves, 1);
+
+        // Wave 2: EncoderOnly homogeneous prefill executes on both ranks -> resets encoder_bypass
+        // on both ranks while incrementing full_main_bypass on rank 0.
+        update_rank_fairness_counters(
+            &mut ranks,
+            &catalog,
+            &proposals,
+            &[true, true],
+            &[false, false],
+            &[false, false],
+            true,
+            Some(CollectiveClass::EncoderOnly),
+        );
+        assert_eq!(ranks[0].encoder_bypass_waves, 0);
+        assert_eq!(ranks[1].encoder_bypass_waves, 0);
+        assert_eq!(ranks[0].full_main_bypass_waves, 1);
+        assert_eq!(ranks[0].decode_wait_waves, 2);
+        assert_eq!(ranks[1].decode_wait_waves, 1);
     }
 }
