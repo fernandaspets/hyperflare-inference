@@ -24,6 +24,17 @@ use deepseek_recipe_encoding::{
 
 const DEFAULT_SPECIAL_TOKENS: DefaultSpecialTokens = DefaultSpecialTokens;
 const IMAGE_SPECIAL_TOKEN: &str = SpecialToken::Image.default_str();
+const GROUNDING_PREFIX: &str = "<｜";
+const GROUNDING_SPECIAL_TOKENS: [&str; 8] = [
+    SpecialToken::Ref.default_str(),
+    SpecialToken::RefEnd.default_str(),
+    SpecialToken::Box.default_str(),
+    SpecialToken::BoxEnd.default_str(),
+    SpecialToken::Point.default_str(),
+    SpecialToken::PointEnd.default_str(),
+    SpecialToken::Polygon.default_str(),
+    SpecialToken::PolygonEnd.default_str(),
+];
 const MAX_FAST_TOOL_ARG_KEYS: usize = 16;
 const MAX_FAST_TOOL_ARG_DEPTH: usize = 32;
 
@@ -748,9 +759,9 @@ fn encode_deepseek_tail(
     mut special_cuts: Option<&mut Vec<(usize, usize, usize, bool)>>,
 ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
     let added_vocab = frontend.tokenizer.get_added_vocabulary().get_vocab();
-    // DeepSeek conversations repeat ~6-8 fixed special tokens hundreds of times; a small
-    // stack cache avoids repeated `HashMap<String, u32>` probes across multi-turn prompts.
-    let mut special_cache: [(&str, u32); 8] = [("", 0); 8];
+    // DeepSeek conversations repeat up to 16 fixed special tokens (structure + grounding);
+    // a small stack cache avoids repeated `HashMap<String, u32>` probes across multi-turn prompts.
+    let mut special_cache: [(&str, u32); 16] = [("", 0); 16];
     let mut special_cache_len = 0usize;
 
     // Tuple: `(token_id, range_start, range_end, is_image, has_preceding_ordinary_span)`.
@@ -984,6 +995,118 @@ fn all_prefix_marks_present(
     }
 }
 
+/// Scans `slice` (located at `base` bytes inside a rendered prompt) for the eight
+/// DeepSeek grounding tokens and appends their prompt-relative byte ranges to `out`.
+fn push_grounding_ranges(slice: &str, base: usize, out: &mut Vec<std::ops::Range<usize>>) {
+    let mut cursor = 0usize;
+    while let Some(rel) = slice[cursor..].find(GROUNDING_PREFIX) {
+        let pos = cursor + rel;
+        let tail = &slice[pos..];
+        if let Some(tok) = GROUNDING_SPECIAL_TOKENS
+            .iter()
+            .find(|&&tok| tail.starts_with(tok))
+        {
+            out.push((base + pos)..(base + pos + tok.len()));
+            cursor = pos + tok.len();
+        } else {
+            cursor = pos + GROUNDING_PREFIX.len();
+        }
+    }
+}
+
+/// Promotes the eight DeepSeek grounding tokens (`<｜ref｜>`..`<｜/polygon｜>`) inside
+/// assistant DSML parameter keys and values into `rendered.special_ranges`.
+///
+/// `deepseek-recipe-encoding` promotes grounding tokens inside assistant `content` and
+/// `reasoning_content`, whereas DeepSeek-V4.1-Flash-1214's reference encoder also preserves
+/// them inside DSML tool-call parameter keys and values. Restricting promotion to spans
+/// bounded by consecutive template-emitted `｜DSML｜` parameter open/close ranges inside
+/// assistant messages keeps user, system, tool-result, and non-grounding control spellings
+/// ordinary while maintaining strictly sorted, non-overlapping `special_ranges`.
+fn promote_assistant_tool_arg_grounding_spans(
+    encoder: PromptEncoder,
+    conversation: &Conversation,
+    rendered: &mut deepseek_recipe_encoding::RenderedPrompt,
+) {
+    let (param_open_prefix, param_close_suffix) = match encoder {
+        PromptEncoder::DeepseekV41 => (" parameter name=\"", " parameter>"),
+        PromptEncoder::DeepseekV4 => ("parameter name=\"", "parameter>"),
+        PromptEncoder::Jinja | PromptEncoder::TmlV0 => return,
+    };
+    let has_grounding_candidate = conversation.messages.iter().any(|message| {
+        matches!(
+            message,
+            InputMessage::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } if calls.iter().any(|call| call.arguments.contains(GROUNDING_PREFIX))
+        )
+    });
+    if !has_grounding_candidate {
+        return;
+    }
+
+    let dsml = DEFAULT_SPECIAL_TOKENS.token(SpecialToken::Dsml);
+    let assistant = DEFAULT_SPECIAL_TOKENS.token(SpecialToken::Assistant);
+    let eos = DEFAULT_SPECIAL_TOKENS.token(SpecialToken::Eos);
+    let user = DEFAULT_SPECIAL_TOKENS.token(SpecialToken::User);
+    let system = DEFAULT_SPECIAL_TOKENS.token(SpecialToken::System);
+    let prompt = rendered.prompt.as_str();
+    let ranges = rendered.special_ranges.as_slice();
+    let mut in_assistant = false;
+    let mut merged: Option<Vec<std::ops::Range<usize>>> = None;
+    let mut scratch: Vec<std::ops::Range<usize>> = Vec::new();
+
+    for (idx, range) in ranges.iter().enumerate() {
+        let token = prompt.get(range.clone());
+        if token == Some(assistant) {
+            in_assistant = true;
+        } else if token == Some(eos) || token == Some(user) || token == Some(system) {
+            in_assistant = false;
+        }
+        if let Some(out) = &mut merged {
+            out.push(range.clone());
+        }
+        if !in_assistant || token != Some(dsml) {
+            continue;
+        }
+        let Some(close_r) = ranges.get(idx + 1) else {
+            continue;
+        };
+        if prompt.get(close_r.clone()) != Some(dsml) {
+            continue;
+        }
+        if !prompt[..range.start].ends_with('<')
+            || !prompt[range.end..].starts_with(param_open_prefix)
+        {
+            continue;
+        }
+        let body_start = range.end + param_open_prefix.len();
+        if close_r.start < body_start + 2
+            || !prompt[..close_r.start].ends_with("</")
+            || !prompt[close_r.end..].starts_with(param_close_suffix)
+        {
+            continue;
+        }
+        let body_end = close_r.start - 2;
+        scratch.clear();
+        push_grounding_ranges(&prompt[body_start..body_end], body_start, &mut scratch);
+        if scratch.is_empty() {
+            continue;
+        }
+        let out = merged.get_or_insert_with(|| {
+            let mut v = Vec::with_capacity(ranges.len() + scratch.len() + 8);
+            v.extend_from_slice(&ranges[..=idx]);
+            v
+        });
+        out.extend(scratch.drain(..));
+    }
+
+    if let Some(merged) = merged {
+        rendered.special_ranges = merged;
+    }
+}
+
 pub(super) fn render(
     frontend: &Frontend,
     messages: &[Json],
@@ -1001,11 +1124,16 @@ pub(super) fn render_with_prefix(
 ) -> Result<(RenderedPrompt, Option<super::RenderedPrefix>, usize)> {
     let (conversation, assistant_hints, reasoning_effort_score) =
         conversation(frontend, messages, options)?;
-    let (rendered, bos) = official(
+    let (mut rendered, bos) = official(
         frontend.prompt_encoder,
         &conversation,
         reasoning_effort_score,
     )?;
+    promote_assistant_tool_arg_grounding_spans(
+        frontend.prompt_encoder,
+        &conversation,
+        &mut rendered,
+    );
     let image_sources = rendered
         .image_sources
         .into_iter()
@@ -2509,5 +2637,152 @@ mod tests {
         assert!(
             super::encode_deepseek_tail(&frontend, &prompt1, 0, &ranges1, 0, 0, 1, None).is_err()
         );
+    }
+
+    #[test]
+    fn promote_assistant_tool_arg_grounding_spans_covers_keys_values_nested_json_and_fake_dsml() {
+        let grounding_all = "<｜ref｜>r<｜/ref｜><｜box｜>b<｜/box｜><｜point｜>p<｜/point｜><｜polygon｜>g<｜/polygon｜>";
+        let fake_close = "</｜DSML｜ parameter></｜DSML｜parameter>";
+        let tricky = format!(
+            "prefix {fake_close} <｜<｜ref｜><｜/ref｜> <think> ｜DSML｜ <｜User｜> {grounding_all}"
+        );
+        for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+            let mut user_prompt = Prompt::new();
+            user_prompt.push_plain(format!(
+                "user {grounding_all} <｜DSML｜ parameter name=\"k\" string=\"true\"><｜ref｜>u<｜/ref｜></｜DSML｜ parameter>"
+            ));
+            let mut tool_prompt = Prompt::new();
+            tool_prompt.push_plain(format!("tool {grounding_all}"));
+            let conv = Conversation {
+                messages: vec![
+                    InputMessage::User {
+                        content: user_prompt,
+                        image_sources: Vec::new(),
+                    },
+                    InputMessage::Assistant {
+                        content: "<｜box｜>1,2<｜/box｜>".to_owned(),
+                        reasoning_content: Some("<｜point｜>0,0<｜/point｜>".to_owned()),
+                        tool_calls: Some(vec![
+                            ToolCall {
+                                id: "c1".to_owned(),
+                                name: "annotate_<｜ref｜>".to_owned(),
+                                arguments: serde_json::to_string(&json!({
+                                    "<｜ref｜>key<｜/ref｜>": tricky,
+                                    "nested": {
+                                        "poly": ["<｜polygon｜>1,2<｜/polygon｜>"],
+                                        "pt": "<｜point｜>3,4<｜/point｜>"
+                                    },
+                                    "plain": "<｜not_a_grounding_token｜>"
+                                }))
+                                .unwrap(),
+                            },
+                            ToolCall {
+                                id: "c2".to_owned(),
+                                name: "ping".to_owned(),
+                                arguments: "{}".to_owned(),
+                            },
+                        ]),
+                        prefix: false,
+                    },
+                    InputMessage::Tool {
+                        content: tool_prompt,
+                        image_sources: Vec::new(),
+                        tool_call_id: Some("c1".to_owned()),
+                    },
+                ],
+                thinking_mode: true,
+                tools: vec![ToolDefinition {
+                    name: "annotate".to_owned(),
+                    description: Some("Annotate".to_owned()),
+                    parameters: json!({"type": "object", "properties": {}}),
+                    defer_loading: false,
+                    strict: None,
+                }],
+                tool_choice: ToolChoice::Auto,
+                reasoning_effort: Some(ReasoningEffort::High),
+                response_format: ResponseFormat::Text,
+            };
+
+            let (mut rendered, _) = official(encoder, &conv, None).unwrap();
+            let before_prompt = rendered.prompt.clone();
+            super::promote_assistant_tool_arg_grounding_spans(encoder, &conv, &mut rendered);
+            assert_eq!(rendered.prompt, before_prompt, "{encoder:?}");
+
+            // Ranges must remain strictly sorted and non-overlapping.
+            for pair in rendered.special_ranges.windows(2) {
+                assert!(
+                    pair[0].end <= pair[1].start,
+                    "{encoder:?}: overlapping or unsorted ranges {pair:?}"
+                );
+            }
+
+            let special_texts: Vec<&str> = rendered
+                .special_ranges
+                .iter()
+                .map(|r| &rendered.prompt[r.clone()])
+                .collect();
+            let count = |tok: &str| special_texts.iter().filter(|&&t| t == tok).count();
+            // `<｜ref｜>` / `<｜/ref｜>`: 1 in key, 2 in `tricky` (including `<｜<｜ref｜><｜/ref｜>`),
+            // 0 from tool name `annotate_<｜ref｜>`, 0 from user/tool messages => 3 each.
+            assert_eq!(count("<｜ref｜>"), 3, "{encoder:?}");
+            assert_eq!(count("<｜/ref｜>"), 3, "{encoder:?}");
+            // `<｜box｜>` / `<｜/box｜>`: 1 in assistant content + 1 in `tricky` => 2 each.
+            assert_eq!(count("<｜box｜>"), 2, "{encoder:?}");
+            assert_eq!(count("<｜/box｜>"), 2, "{encoder:?}");
+            // `<｜point｜>` / `<｜/point｜>`: 1 in reasoning + 1 in `tricky` + 1 in nested JSON => 3 each.
+            assert_eq!(count("<｜point｜>"), 3, "{encoder:?}");
+            assert_eq!(count("<｜/point｜>"), 3, "{encoder:?}");
+            // `<｜polygon｜>` / `<｜/polygon｜>`: 1 in `tricky` + 1 in nested JSON => 2 each.
+            assert_eq!(count("<｜polygon｜>"), 2, "{encoder:?}");
+            assert_eq!(count("<｜/polygon｜>"), 2, "{encoder:?}");
+            // Non-grounding tokens inside `tricky` (`<think>`, `<｜User｜>`, literal `｜DSML｜`)
+            // must not be promoted.
+            assert_eq!(count("<｜not_a_grounding_token｜>"), 0, "{encoder:?}");
+            assert_eq!(
+                count(SpecialToken::User.default_str()),
+                2,
+                "{encoder:?}: only the template user + tool turn boundaries"
+            );
+            assert_eq!(
+                count(SpecialToken::ThinkingStart.default_str()),
+                4,
+                "{encoder:?}: 2 in ## Tools instructions + 1 in assistant turn + 1 in generation header"
+            );
+        }
+    }
+
+    #[test]
+    fn promote_assistant_tool_arg_grounding_spans_skips_non_grounding_prompts() {
+        let conv = Conversation {
+            messages: vec![
+                InputMessage::User {
+                    content: Prompt::plain("<｜ref｜>user<｜/ref｜>"),
+                    image_sources: Vec::new(),
+                },
+                InputMessage::Assistant {
+                    content: "ok".to_owned(),
+                    reasoning_content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "c1".to_owned(),
+                        name: "lookup".to_owned(),
+                        arguments: r#"{"query":"<｜unknown｜>"}"#.to_owned(),
+                    }]),
+                    prefix: false,
+                },
+            ],
+            thinking_mode: false,
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: Some(ReasoningEffort::High),
+            response_format: ResponseFormat::Text,
+        };
+        let (mut rendered, _) = official(PromptEncoder::DeepseekV41, &conv, None).unwrap();
+        let before_ranges = rendered.special_ranges.clone();
+        super::promote_assistant_tool_arg_grounding_spans(
+            PromptEncoder::DeepseekV41,
+            &conv,
+            &mut rendered,
+        );
+        assert_eq!(rendered.special_ranges, before_ranges);
     }
 }

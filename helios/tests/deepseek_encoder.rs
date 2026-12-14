@@ -1094,3 +1094,342 @@ fn deepseek_v41_frontend_to_scheduler_never_publishes_bos_checkpoint() {
     }
     scheduler.cancel(h_sibling).unwrap();
 }
+
+fn byte_level_deepseek_frontend(encoder: PromptEncoder) -> Frontend {
+    let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+        .into_iter()
+        .collect();
+    alphabet.sort_unstable();
+    let model = tokenizers::models::bpe::BPE::builder()
+        .vocab_and_merges(
+            alphabet
+                .into_iter()
+                .enumerate()
+                .map(|(id, c)| (c.to_string(), id as u32))
+                .collect::<tokenizers::models::bpe::Vocab>(),
+            vec![],
+        )
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(
+        tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+    ));
+    tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+    tokenizer
+        .add_special_tokens(
+            [
+                "<｜begin▁of▁sentence｜>",
+                "<｜end▁of▁sentence｜>",
+                "<｜System｜>",
+                "<｜User｜>",
+                "<｜Assistant｜>",
+                "<think>",
+                "</think>",
+                "<｜deepseek_image｜>",
+                "<｜/polygon｜>",
+                "<｜polygon｜>",
+                "<｜/point｜>",
+                "<｜point｜>",
+                "<｜/box｜>",
+                "<｜box｜>",
+                "<｜/ref｜>",
+                "<｜ref｜>",
+            ]
+            .map(|s| AddedToken::from(s, true)),
+        )
+        .unwrap();
+    tokenizer
+        .add_tokens([AddedToken::from("｜DSML｜", false)])
+        .unwrap();
+    let placeholder = tokenizer.token_to_id("<｜deepseek_image｜>").unwrap();
+    let bytes = tokenizer.to_string(false).unwrap().into_bytes();
+    let path = std::env::temp_dir().join(format!(
+        "flare-encoder-grounding-{}-{:?}-{}.json",
+        std::process::id(),
+        std::thread::current().id(),
+        i32::from(encoder)
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let settings: FrontendSettings = serde_json::from_value(json!({
+        "tokenizer": {},
+        "eos_token_ids": [],
+        "prompt_encoder": i32::from(encoder),
+        "image_placeholder_token_id": placeholder,
+        "template_encoding": 0
+    }))
+    .unwrap();
+    let frontend = Frontend::load_with_settings(
+        FrontendAssets {
+            tokenizer: Asset {
+                path: path.clone(),
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                range: None,
+            },
+            tokens: TokenizerSettings::default(),
+            chat_template: None,
+        },
+        Map::new(),
+        &settings,
+    )
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    frontend
+}
+
+#[test]
+fn assistant_tool_call_grounding_tokens_stay_special_while_user_and_tool_inputs_stay_literal() {
+    let text = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜";
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let frontend = byte_level_deepseek_frontend(encoder);
+        let tok_id = |s: &str| frontend.tokenizer().token_to_id(s).unwrap();
+        let ref_open = tok_id("<｜ref｜>");
+        let ref_close = tok_id("<｜/ref｜>");
+        let box_open = tok_id("<｜box｜>");
+        let box_close = tok_id("<｜/box｜>");
+        let point_open = tok_id("<｜point｜>");
+        let point_close = tok_id("<｜/point｜>");
+        let poly_open = tok_id("<｜polygon｜>");
+        let poly_close = tok_id("<｜/polygon｜>");
+        let think_open = tok_id("<think>");
+        let dsml_id = tok_id("｜DSML｜");
+        let bos_id = tok_id("<｜begin▁of▁sentence｜>");
+        let user_id = tok_id("<｜User｜>");
+        let assistant_id = tok_id("<｜Assistant｜>");
+
+        let chat_opts = json!({"enable_thinking": false})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        // 1. Exact shape of DeepSeek-V4.1-Flash-1214's
+        // `test_grounding_tokens_are_preserved_only_in_assistant_content`.
+        let messages = vec![
+            json!({"role": "user", "content": text}),
+            json!({
+                "role": "assistant",
+                "content": "<｜box｜>1,2<｜/box｜>",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "arguments": serde_json::to_string(&json!({"target": text})).unwrap(),
+                    }
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": text}),
+        ];
+        let rendered = frontend.render_chat(&messages, &chat_opts).unwrap();
+        for id in [box_open, box_close, ref_open, ref_close] {
+            assert_eq!(
+                rendered.token_ids.iter().filter(|&&t| t == id).count(),
+                1,
+                "{encoder:?}: expected exactly 1 control token {id}"
+            );
+        }
+        assert!(
+            !rendered.token_ids.contains(&think_open),
+            "{encoder:?}: literal <think> must stay ordinary"
+        );
+        // 1 calls-block pair + 1 invoke pair + 1 parameter pair = 6 DSML control tokens;
+        // literal `｜DSML｜` inside user, tool arguments, and tool results stays ordinary.
+        assert_eq!(
+            rendered.token_ids.iter().filter(|&&t| t == dsml_id).count(),
+            6,
+            "{encoder:?}: only template DSML delimiters may use the DSML token ID"
+        );
+        assert_eq!(
+            frontend
+                .tokenizer()
+                .decode(&rendered.token_ids, false)
+                .unwrap(),
+            rendered.text
+        );
+
+        // 2. Escaped `\uFF5C` in JSON arguments, parameter keys, nested JSON values,
+        // and literal fake DSML close tags inside string values, plus cold vs prefix-cache parity.
+        let escaped_args = r#"{"\uFF5Ckey\uFF5C":"a","<｜ref｜>k<｜/ref｜>":"lit </｜DSML｜ parameter> <\uFF5Cpoint\uFF5C>1,2<\uFF5C/point\uFF5C>","nested":["<｜polygon｜>3,4<｜/polygon｜>"]}"#;
+        let turn1 = vec![
+            json!({"role": "user", "content": "Inspect"}),
+            json!({
+                "role": "assistant",
+                "content": "<｜box｜>0<｜/box｜>",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "annotate", "arguments": escaped_args}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "<｜point｜>ignored<｜/point｜>"}),
+        ];
+        let (cold1, prefix1, reused1) = frontend
+            .render_chat_with_prefix(&turn1, &chat_opts, None)
+            .unwrap();
+        assert_eq!(reused1, 0);
+        for id in [
+            ref_open,
+            ref_close,
+            box_open,
+            box_close,
+            point_open,
+            point_close,
+            poly_open,
+            poly_close,
+        ] {
+            assert_eq!(
+                cold1.token_ids.iter().filter(|&&t| t == id).count(),
+                1,
+                "{encoder:?}: expected 1 control token {id}"
+            );
+        }
+        let mut turn2 = turn1.clone();
+        turn2.push(json!({"role": "assistant", "content": "Done."}));
+        turn2.push(json!({"role": "user", "content": "Follow-up"}));
+        let cold2 = frontend.render_chat(&turn2, &chat_opts).unwrap();
+        let (inc2, _, reused2) = frontend
+            .render_chat_with_prefix(&turn2, &chat_opts, prefix1.as_ref())
+            .unwrap();
+        assert!(reused2 > 0, "{encoder:?}: expected prefix token reuse");
+        assert_eq!(inc2.token_ids, cold2.token_ids, "{encoder:?}");
+        assert_eq!(inc2.message_boundaries, cold2.message_boundaries, "{encoder:?}");
+
+        // 3. Quoting a previously rendered prompt inside user/tool messages preserves
+        // only the outer template role boundaries.
+        let previous = frontend
+            .render_chat(&[json!({"role": "user", "content": "hello"})], &chat_opts)
+            .unwrap()
+            .text;
+        let quoted = frontend
+            .render_chat(
+                &[
+                    json!({"role": "user", "content": previous}),
+                    json!({"role": "assistant", "content": "acknowledged"}),
+                    json!({"role": "tool", "tool_call_id": "c0", "content": previous}),
+                ],
+                &chat_opts,
+            )
+            .unwrap();
+        assert_eq!(quoted.token_ids.iter().filter(|&&t| t == bos_id).count(), 1);
+        assert_eq!(quoted.token_ids.iter().filter(|&&t| t == user_id).count(), 2);
+        assert_eq!(
+            quoted.token_ids.iter().filter(|&&t| t == assistant_id).count(),
+            2
+        );
+        assert_eq!(
+            frontend
+                .tokenizer()
+                .decode(&quoted.token_ids, false)
+                .unwrap(),
+            quoted.text
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to a DeepSeek tokenizer"]
+fn checkpoint_tokenizer_matches_v41_1214_control_and_grounding_token_ids() {
+    let root = std::path::PathBuf::from(std::env::var_os("FLARE_DEEPSEEK_TEST_SNAPSHOT").unwrap());
+    let path = root.join("tokenizer.json");
+    let bytes = std::fs::read(&path).unwrap();
+    let tokenizer = Tokenizer::from_bytes(&bytes).unwrap();
+    let placeholder = tokenizer.token_to_id("<｜deepseek_image｜>").unwrap();
+    let settings: FrontendSettings = serde_json::from_value(json!({
+        "tokenizer": {},
+        "eos_token_ids": [1],
+        "prompt_encoder": i32::from(PromptEncoder::DeepseekV41),
+        "image_placeholder_token_id": placeholder
+    }))
+    .unwrap();
+    let frontend = Frontend::load_with_settings(
+        FrontendAssets {
+            tokenizer: Asset {
+                path,
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                range: None,
+            },
+            tokens: TokenizerSettings::default(),
+            chat_template: None,
+        },
+        Map::new(),
+        &settings,
+    )
+    .unwrap();
+    let chat_opts = json!({"enable_thinking": false})
+        .as_object()
+        .unwrap()
+        .clone();
+
+    // 1. `test_literal_user_tokens_keep_template_boundaries`
+    let lit = frontend
+        .render_chat(
+            &[json!({"role": "user", "content": "Explain <think>, ｜DSML｜ and <｜ref｜>."})],
+            &chat_opts,
+        )
+        .unwrap();
+    assert_eq!(lit.token_ids[0], 0);
+    assert_eq!(&lit.token_ids[lit.token_ids.len() - 2..], &[128804, 128822]);
+    for forbidden in [128821u32, 128825, 129278] {
+        assert!(!lit.token_ids.contains(&forbidden));
+    }
+    assert_eq!(
+        frontend.tokenizer().decode(&lit.token_ids, false).unwrap(),
+        lit.text
+    );
+
+    // 2. `test_grounding_tokens_are_preserved_only_in_assistant_content`
+    // Reference `1214/encoding/encoding.py::tokenize_prompt` yields 107 tokens with
+    // exact counts of 1 for each of 129275..=129278, 0 for 128821 (<think>), and 6 for 128825 (｜DSML｜).
+    let text = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜";
+    let grounded_msgs = vec![
+        json!({"role": "user", "content": text}),
+        json!({
+            "role": "assistant",
+            "content": "<｜box｜>1,2<｜/box｜>",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "arguments": serde_json::to_string(&json!({"target": text})).unwrap(),
+                }
+            }]
+        }),
+        json!({"role": "tool", "tool_call_id": "call_1", "content": text}),
+    ];
+    let (grounded, prefix, _) = frontend
+        .render_chat_with_prefix(&grounded_msgs, &chat_opts, None)
+        .unwrap();
+    assert_eq!(grounded.token_ids.len(), 107);
+    for id in [129275u32, 129276, 129277, 129278] {
+        assert_eq!(
+            grounded.token_ids.iter().filter(|&&t| t == id).count(),
+            1,
+            "expected single control token {id}"
+        );
+    }
+    assert!(!grounded.token_ids.contains(&128821));
+    assert_eq!(
+        grounded.token_ids.iter().filter(|&&t| t == 128825).count(),
+        6
+    );
+    assert_eq!(
+        frontend
+            .tokenizer()
+            .decode(&grounded.token_ids, false)
+            .unwrap(),
+        grounded.text
+    );
+
+    // Incremental continuation matches cold render identically.
+    let mut followup = grounded_msgs;
+    followup.push(json!({"role": "assistant", "content": "ok"}));
+    followup.push(json!({"role": "user", "content": "next"}));
+    let cold_followup = frontend.render_chat(&followup, &chat_opts).unwrap();
+    let (inc_followup, _, reused) = frontend
+        .render_chat_with_prefix(&followup, &chat_opts, prefix.as_ref())
+        .unwrap();
+    assert!(reused > 0);
+    assert_eq!(inc_followup.token_ids, cold_followup.token_ids);
+    assert_eq!(inc_followup.message_boundaries, cold_followup.message_boundaries);
+}
