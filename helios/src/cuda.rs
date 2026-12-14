@@ -875,6 +875,28 @@ impl Stream {
         })
     }
 
+    /// Open an additional non-blocking stream in the same bound CUDA context and driver
+    /// instance, used for isolated readback recopies without stalling behind pipelined work.
+    pub(crate) fn open_sibling(&self) -> Result<Self> {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: The stream's context is already bound on this thread and `handle` is valid.
+        self.driver.check("cuStreamCreate", unsafe {
+            (self.driver.stream_create)(&mut handle, STREAM_NON_BLOCKING)
+        })?;
+        let is_green_ctx = Self::query_is_green_ctx(&self.driver, handle);
+        Ok(Self {
+            driver: Arc::clone(&self.driver),
+            context: self.context,
+            handle: handle as usize,
+            is_green_ctx,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_id(&self) -> usize {
+        self.handle
+    }
+
     /// Report whether `device` is integrated with host memory and SoC power.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn is_integrated(&self, device: i32) -> Result<bool> {
@@ -1190,6 +1212,7 @@ impl Stream {
     }
 
     /// The pinned destination is not read or reused until this stream passes the transfer.
+    #[cfg(test)]
     pub(crate) unsafe fn download(
         &self,
         host: &PinnedHost,
@@ -1233,10 +1256,53 @@ impl Stream {
         })
     }
 
-    /// The source and pinned destination remain owned until this stream completes.
-    pub(crate) unsafe fn download_2d(
+    /// Copy `rows` rows of `width` bytes from `device` (stride `source_pitch`) into
+    /// `host` starting at `host_offset` with tight destination pitch `width`.
+    ///
+    /// # Safety
+    /// The pinned destination range `[host_offset, host_offset + width * rows)` must not
+    /// be read or reused until this stream completes, and `device` must remain valid.
+    pub(crate) unsafe fn download_2d_at(
         &self,
         host: &PinnedHost,
+        host_offset: usize,
+        device: usize,
+        source_pitch: usize,
+        width: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let total = width.checked_mul(rows).ok_or_else(|| {
+            Error::execution(ExecutionError::Upload, "pinned host 2D download overflows")
+        })?;
+        if host_offset
+            .checked_add(total)
+            .is_none_or(|end| end > host.nbytes)
+        {
+            return Err(Error::execution(
+                ExecutionError::Upload,
+                "pinned host 2D download exceeds allocation bounds",
+            ));
+        }
+        unsafe {
+            self.download_2d_raw(
+                (host.handle + host_offset) as Handle,
+                device,
+                source_pitch,
+                width,
+                rows,
+            )
+        }
+    }
+
+    /// Copy `rows` rows of `width` bytes from `device` (stride `source_pitch`) into a
+    /// caller-managed pinned destination pointer `dst` with tight pitch `width`.
+    ///
+    /// # Safety
+    /// `dst` must point to at least `width * rows` bytes of pinned host memory that remain
+    /// live and unaccessed until this stream completes.
+    pub(crate) unsafe fn download_2d_raw(
+        &self,
+        dst: *mut c_void,
         device: usize,
         source_pitch: usize,
         width: usize,
@@ -1253,7 +1319,7 @@ impl Stream {
             destination_x: 0,
             destination_y: 0,
             destination_type: 1,
-            destination_host: host.handle as Handle,
+            destination_host: dst,
             destination_device: 0,
             destination_array: std::ptr::null_mut(),
             destination_pitch: width,
@@ -1644,6 +1710,8 @@ pub(crate) mod test_driver {
         next_handle: usize,
         event_elapsed: std::result::Result<f32, c_int>,
         on_launch: Option<LaunchHook>,
+        mapped_ranges: Vec<(usize, usize)>,
+        downloads_by_stream: HashMap<usize, usize>,
     }
 
     impl Default for State {
@@ -1653,6 +1721,8 @@ pub(crate) mod test_driver {
                 next_handle: 1,
                 event_elapsed: Ok(1.0),
                 on_launch: None,
+                mapped_ranges: Vec::new(),
+                downloads_by_stream: HashMap::new(),
             }
         }
     }
@@ -1692,6 +1762,25 @@ pub(crate) mod test_driver {
 
         pub(crate) fn set_launch_hook(&self, hook: impl FnMut(usize) + 'static) {
             STATE.with(|state| state.borrow_mut().on_launch = Some(Box::new(hook)));
+        }
+
+        pub(crate) fn register_mapped_host(&self, start: usize, len: usize) {
+            STATE.with(|state| state.borrow_mut().mapped_ranges.push((start, len)));
+        }
+
+        pub(crate) fn downloads_on_stream(&self, stream: usize) -> usize {
+            STATE.with(|state| {
+                state
+                    .borrow()
+                    .downloads_by_stream
+                    .get(&stream)
+                    .copied()
+                    .unwrap_or(0)
+            })
+        }
+
+        pub(crate) fn reset_download_counts(&self) {
+            STATE.with(|state| state.borrow_mut().downloads_by_stream.clear());
         }
 
         pub(crate) fn stream(&self, context: usize) -> Stream {
@@ -1792,14 +1881,36 @@ pub(crate) mod test_driver {
         }
         0
     }
-    unsafe extern "C" fn download(dst: Handle, src: u64, nbytes: usize, _stream: Handle) -> c_int {
+    unsafe extern "C" fn download(dst: Handle, src: u64, nbytes: usize, stream: Handle) -> c_int {
+        STATE.with(|state| {
+            *state
+                .borrow_mut()
+                .downloads_by_stream
+                .entry(stream as usize)
+                .or_insert(0) += 1;
+        });
         if nbytes > 0 {
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst.cast::<u8>(), nbytes) };
         }
         0
     }
-    unsafe extern "C" fn download_2d(_copy: *const Copy2D, _stream: Handle) -> c_int {
-        unreachable!("unexpected cuMemcpy2DAsync_v2 in test driver")
+    unsafe extern "C" fn download_2d(copy: *const Copy2D, stream: Handle) -> c_int {
+        STATE.with(|state| {
+            *state
+                .borrow_mut()
+                .downloads_by_stream
+                .entry(stream as usize)
+                .or_insert(0) += 1;
+        });
+        let copy = unsafe { &*copy };
+        for row in 0..copy.height {
+            if copy.width > 0 {
+                let src = (copy.source_device as usize + row * copy.source_pitch) as *const u8;
+                let dst = unsafe { copy.destination_host.cast::<u8>().add(row * copy.destination_pitch) };
+                unsafe { std::ptr::copy_nonoverlapping(src, dst, copy.width) };
+            }
+        }
+        0
     }
     unsafe extern "C" fn event_create(out: *mut Handle, _flags: c_uint) -> c_int {
         let handle = STATE.with(|state| {
@@ -1841,11 +1952,23 @@ pub(crate) mod test_driver {
     unsafe extern "C" fn pointer_attribute(
         data: *mut c_void,
         attribute: c_int,
-        _pointer: u64,
+        pointer: u64,
     ) -> c_int {
+        let addr = pointer as usize;
+        let is_mapped = STATE.with(|state| {
+            state
+                .borrow()
+                .mapped_ranges
+                .iter()
+                .any(|&(start, len)| addr >= start && addr < start.saturating_add(len))
+        });
         if attribute == 2 {
-            // CU_MEMORYTYPE_DEVICE so Readback::new exercises the copy-stream readback path.
-            unsafe { *(data as *mut c_int) = 2 };
+            // CU_MEMORYTYPE_HOST (1) for registered mapped-host ranges, else CU_MEMORYTYPE_DEVICE (2).
+            unsafe { *(data as *mut c_int) = if is_mapped { 1 } else { 2 } };
+            0
+        } else if attribute == 4 && is_mapped {
+            // CU_POINTER_ATTRIBUTE_HOST_POINTER
+            unsafe { *(data as *mut Handle) = addr as Handle };
             0
         } else {
             1
@@ -1965,7 +2088,14 @@ pub(crate) mod test_driver {
     unsafe extern "C" fn memset_d8(_dst: u64, _val: u8, _n: usize, _stream: Handle) -> c_int {
         unreachable!("unexpected cuMemsetD8Async in test driver")
     }
-    unsafe extern "C" fn copy_mem(dst: u64, src: u64, nbytes: usize, _stream: Handle) -> c_int {
+    unsafe extern "C" fn copy_mem(dst: u64, src: u64, nbytes: usize, stream: Handle) -> c_int {
+        STATE.with(|state| {
+            *state
+                .borrow_mut()
+                .downloads_by_stream
+                .entry(stream as usize)
+                .or_insert(0) += 1;
+        });
         if nbytes > 0 {
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, nbytes) };
         }
