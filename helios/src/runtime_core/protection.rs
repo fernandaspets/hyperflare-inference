@@ -337,20 +337,6 @@ fn open_file_budget(current: u64, required: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
-/// Descriptors this process currently holds, when the platform can report them.
-fn open_descriptors() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_dir("/proc/self/fd")
-            .ok()
-            .map(|entries| entries.filter_map(|entry| entry.ok()).count() as u64)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
 fn preflight_open_files(
     metadata: &payload_reader::Metadata,
     verified: &payload_auth::VerifiedCore,
@@ -401,7 +387,7 @@ fn preflight_open_files(
     {
         // Count what the process already holds rather than assuming fixed headroom, and raise the
         // soft limit toward the hard limit when the deployment requires more descriptors.
-        let current = open_descriptors().unwrap_or(0);
+        let current = crate::os::open_descriptors().unwrap_or(0);
         let desired = current.saturating_add(required).saturating_add(256);
         if let Some(limit) = crate::os::raise_open_file_limit(desired) {
             return open_file_budget(current, required, limit);

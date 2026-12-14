@@ -7,6 +7,20 @@
 
 pub(crate) use flare_eos::*;
 
+/// Descriptors this process currently holds, when the platform can report them.
+pub(crate) fn open_descriptors() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map(|entries| entries.filter_map(|entry| entry.ok()).count() as u64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn cuda_library() -> Result<libloading::Library, libloading::Error> {
     unsafe { libloading::Library::new("libcuda.so.1") }

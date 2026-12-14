@@ -395,6 +395,19 @@ impl Server {
                             sampler.sample_generated();
                         }
                     });
+                    let max_connections = match preflight_http_open_files(ingress_capacity) {
+                        Ok(limit) => limit,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error.clone()));
+                            return Err(error);
+                        }
+                    };
+                    let desired_connections = desired_http_connections(ingress_capacity);
+                    if max_connections < desired_connections && config.log_to_stderr {
+                        eprintln!(
+                            "flare: clamping HTTP max_connections from {desired_connections} to {max_connections} to fit process open-file limit"
+                        );
+                    }
                     let router = router(state, &config.served_names, config.max_body_bytes);
                     let backlog = listener::tcp_listen_backlog(ingress_capacity);
                     let listener = match listener::bind_tcp_listener(config.bind, backlog) {
@@ -406,10 +419,6 @@ impl Server {
                         }
                     };
                     let address = listener.local_addr().map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?;
-                    let max_connections = ingress_capacity
-                        .max(64)
-                        .saturating_mul(4)
-                        .min(16384);
                     let listener = listener::HttpListener::with_limits(
                         listener,
                         config.log_to_stderr,
@@ -1211,6 +1220,69 @@ fn http_worker_threads(available: usize, active_fleet_slots: usize, world_size: 
     available.min(headroom).clamp(2, ceiling)
 }
 
+const MAX_HTTP_CONNECTIONS: usize = 16_384;
+const HTTP_OPEN_FILE_HEADROOM: u64 = 256;
+
+fn desired_http_connections(ingress_capacity: usize) -> usize {
+    ingress_capacity
+        .max(64)
+        .saturating_mul(4)
+        .min(MAX_HTTP_CONNECTIONS)
+}
+
+/// Compute the safe HTTP connection cap from `ingress_capacity`, currently open
+/// process descriptors, and the active `RLIMIT_NOFILE` ceiling.
+///
+/// Refuses startup when the process cannot cover `ingress_capacity` active client
+/// sockets alongside `HTTP_OPEN_FILE_HEADROOM` reserved descriptors; otherwise
+/// clamps `max_connections` to the remaining descriptor headroom so `HttpListener`
+/// applies semaphore back-pressure before `accept()` hits `EMFILE`.
+fn resolve_http_connection_limit(
+    ingress_capacity: usize,
+    current_fds: u64,
+    fd_limit: u64,
+) -> Result<usize> {
+    let desired = desired_http_connections(ingress_capacity);
+    let min_connections = ingress_capacity.clamp(1, desired);
+    let required_min = current_fds
+        .saturating_add(min_connections as u64)
+        .saturating_add(HTTP_OPEN_FILE_HEADROOM);
+    if required_min > fd_limit {
+        let desired_fds = current_fds
+            .saturating_add(desired as u64)
+            .saturating_add(HTTP_OPEN_FILE_HEADROOM);
+        return Err(Error::from(format!(
+            "HTTP server needs at least {required_min} open file descriptors for ingress capacity {ingress_capacity} ({current_fds} already open plus {HTTP_OPEN_FILE_HEADROOM} headroom), but the process open-file limit is {fd_limit}; raise RLIMIT_NOFILE (recommended >= {desired_fds})"
+        )));
+    }
+    let available = fd_limit
+        .saturating_sub(current_fds)
+        .saturating_sub(HTTP_OPEN_FILE_HEADROOM);
+    let clamped = desired
+        .min(usize::try_from(available).unwrap_or(usize::MAX))
+        .max(min_connections);
+    Ok(clamped)
+}
+
+fn preflight_http_open_files(ingress_capacity: usize) -> Result<usize> {
+    let desired = desired_http_connections(ingress_capacity);
+    #[cfg(unix)]
+    {
+        let current = crate::os::open_descriptors().unwrap_or(0);
+        let desired_fds = current
+            .saturating_add(desired as u64)
+            .saturating_add(HTTP_OPEN_FILE_HEADROOM);
+        if let Some(limit) = crate::os::raise_open_file_limit(desired_fds) {
+            return resolve_http_connection_limit(ingress_capacity, current, limit);
+        }
+        Ok(desired)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(desired)
+    }
+}
+
 fn http_ingress_capacity(
     queue_capacity: usize,
     max_active: usize,
@@ -1810,6 +1882,62 @@ mod observation_tests {
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn resolve_http_connection_limit_clamps_and_fails_closed_on_low_nofile() {
+        // Plenty of descriptor headroom keeps full desired_http_connections (up to 16,384).
+        assert_eq!(resolve_http_connection_limit(16, 32, 4096).unwrap(), 256);
+        assert_eq!(
+            resolve_http_connection_limit(4096, 64, 65_536).unwrap(),
+            16_384
+        );
+        assert_eq!(
+            resolve_http_connection_limit(8192, 64, 65_536).unwrap(),
+            16_384
+        );
+
+        // Intermediate RLIMIT_NOFILE covering ingress_capacity + headroom clamps max_connections
+        // to the remaining descriptor budget so HttpListener back-pressures before EMFILE.
+        assert_eq!(
+            resolve_http_connection_limit(4096, 100, 8192).unwrap(),
+            8192 - 100 - HTTP_OPEN_FILE_HEADROOM as usize
+        );
+        // Exact lower boundary: current + ingress_capacity + headroom == fd_limit passes at ingress_capacity.
+        let exact_boundary = 64 + 4096 + HTTP_OPEN_FILE_HEADROOM;
+        assert_eq!(
+            resolve_http_connection_limit(4096, 64, exact_boundary).unwrap(),
+            4096
+        );
+
+        // Below ingress_capacity + headroom fails closed at startup with an actionable diagnostic.
+        let err = resolve_http_connection_limit(4096, 64, exact_boundary - 1).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ingress capacity 4096"), "{msg}");
+        assert!(msg.contains("RLIMIT_NOFILE"), "{msg}");
+        assert!(
+            resolve_http_connection_limit(2048, 50, 1024).is_err(),
+            "typical 1024-fd container limit must fail closed for C1024/C2048 ingress"
+        );
+        // Zero ingress still requires at least 1 connection + headroom.
+        assert_eq!(
+            resolve_http_connection_limit(0, 10, 10 + 1 + HTTP_OPEN_FILE_HEADROOM).unwrap(),
+            1
+        );
+        assert!(resolve_http_connection_limit(0, 10, 10 + HTTP_OPEN_FILE_HEADROOM).is_err());
+        // Ingress above MAX_HTTP_CONNECTIONS never exceeds the global connection cap.
+        assert_eq!(
+            resolve_http_connection_limit(
+                MAX_HTTP_CONNECTIONS + 4096,
+                64,
+                64 + MAX_HTTP_CONNECTIONS as u64 + HTTP_OPEN_FILE_HEADROOM,
+            )
+            .unwrap(),
+            MAX_HTTP_CONNECTIONS
+        );
+        // Live smoke check on current process with small ingress capacity.
+        let live_limit = preflight_http_open_files(16).unwrap();
+        assert!(live_limit >= 16 && live_limit <= 256);
     }
 
     #[test]
