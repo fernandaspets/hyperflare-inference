@@ -419,7 +419,7 @@ pub(super) struct ArmedCapture {
 #[derive(Clone, Debug)]
 pub(super) struct CapturePlan {
     handle: RequestHandle,
-    accounting: CheckpointAccounting,
+    pub(super) accounting: CheckpointAccounting,
     anchor: usize,
     cut: Option<Cut>,
     quote: Option<cache_memory::SnapshotQuote>,
@@ -2280,12 +2280,14 @@ impl RequestScheduler {
             }
             .ok_or("locked checkpoint capture references unscheduled slot")?;
             let request = self.request(lane.request)?;
+            let mut accounting = entry.accounting.clone();
+            accounting.demand_epoch = request.checkpoints.demand_epoch;
             let cut = entry.cut;
             let anchor = entry.anchor;
             let reserve_guard = entry.reserve_guard && request.anchor_guard.is_none();
             let end = lane.start_position as usize + lane.tokens;
             let rank = RetentionRank {
-                use_epoch: entry.accounting.demand_epoch,
+                use_epoch: accounting.demand_epoch,
                 role: cut.map_or(RetentionRole::Endpoint, |c| c.role),
                 consumed_tokens: end as u64,
             };
@@ -2368,7 +2370,7 @@ impl RequestScheduler {
                     quote.clone()
                 } else if reserve_guard && request.anchor_guard.is_none() {
                     let guard_rank = RetentionRank {
-                        use_epoch: entry.accounting.demand_epoch,
+                        use_epoch: accounting.demand_epoch,
                         role: RetentionRole::Anchor,
                         consumed_tokens: anchor as u64,
                     };
@@ -2382,7 +2384,7 @@ impl RequestScheduler {
             }
             plans.push(CapturePlan {
                 handle: lane.request,
-                accounting: entry.accounting.clone(),
+                accounting,
                 anchor,
                 cut,
                 quote,

@@ -3531,6 +3531,11 @@ impl<'a> Worker<'a> {
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
+        // GPU sleep/wake reallocates or zeroes VMM device buffers, so invalidate host-side
+        // input shadow caches (`sampling_grammar_mask`, `packed_grammar_mask`, `LiveStateRows`).
+        if let Some(inputs) = self.inputs.as_mut() {
+            inputs.invalidate_mask_caches();
+        }
         self.draining_for_sleep = false;
         self.set_sleep_status(crate::execution::SleepStatus::default());
         Ok(WakeReport { restored_bytes })
