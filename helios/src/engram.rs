@@ -513,10 +513,14 @@ impl Requests {
                     }
                     wait_ready_backoff(&mut wait_since);
                 }
-                let src = unsafe { std::slice::from_raw_parts(address as *const i64, rows) };
-                out.clear();
-                out.extend_from_slice(src);
-                Ok(())
+                // Under PCIe relaxed ordering, the release store to `flag` can become
+                // visible before earlier posted writes to `address[0..rows]` finish
+                // landing. Require two consecutive Acquire-fenced volatile snapshots
+                // to agree before gathering rows.
+                let src_ptr = address as *const i64;
+                read_device_mailbox(rows, cancelled, &mut wait_since, out, |idx| unsafe {
+                    std::ptr::read_volatile(src_ptr.add(idx))
+                })
             }
         }
     }
@@ -526,6 +530,43 @@ impl Requests {
         self.read_into(&mut out, cancelled)?;
         Ok(out)
     }
+}
+
+/// Settle a mapped-host Engram request mailbox by requiring two consecutive
+/// `Acquire`-fenced volatile snapshots of `0..rows` to agree before gathering rows.
+fn read_device_mailbox(
+    rows: usize,
+    cancelled: &AtomicBool,
+    wait_since: &mut Option<Instant>,
+    out: &mut Vec<i64>,
+    mut read_word: impl FnMut(usize) -> i64,
+) -> Result<()> {
+    out.clear();
+    out.resize(rows, 0);
+    for attempt in 0..=crate::execution::readback::MAPPED_RETRY_LIMIT {
+        std::sync::atomic::fence(Ordering::Acquire);
+        for (dst, idx) in out.iter_mut().zip(0..rows) {
+            *dst = read_word(idx);
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let mut agreed = true;
+        for (expected, idx) in out.iter().zip(0..rows) {
+            if read_word(idx) != *expected {
+                agreed = false;
+                break;
+            }
+        }
+        if agreed {
+            return Ok(());
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err("n-gram request cancelled".into());
+        }
+        if attempt < crate::execution::readback::MAPPED_RETRY_LIMIT {
+            wait_ready_backoff(wait_since);
+        }
+    }
+    Err("n-gram request mailbox failed to settle".into())
 }
 const STAGING_FRAMES: usize = 2;
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
@@ -1647,6 +1688,49 @@ mod tests {
         flag.store(0, Ordering::Release);
         cancelled.store(true, Ordering::Release);
         assert!(request().read(&cancelled).is_err());
+    }
+
+    #[test]
+    fn device_request_mailbox_double_read_recovers_from_torn_reads_and_fails_closed() {
+        let cancelled = AtomicBool::new(false);
+        let mut wait_since = None;
+        let mut out = Vec::new();
+
+        // 1. Torn first snapshot (pass 0 sees stale tail, pass 1 sees fresh tail) retries
+        //    and succeeds once two consecutive snapshots agree.
+        let mut calls = 0usize;
+        read_device_mailbox(4, &cancelled, &mut wait_since, &mut out, |idx| {
+            let pass = calls / 4;
+            calls += 1;
+            match pass {
+                0 => [10, 11, 2, 3][idx], // torn prefix/tail
+                _ => [10, 11, 12, 13][idx],
+            }
+        })
+        .unwrap();
+        assert_eq!(out, vec![10, 11, 12, 13]);
+        assert!(calls >= 12, "expected retry after torn attempt");
+
+        // 2. Persistent disagreement across the retry bound fails closed.
+        let mut step = 0i64;
+        let mut wait_since = None;
+        let err = read_device_mailbox(4, &cancelled, &mut wait_since, &mut out, |idx| {
+            step += 1;
+            step + idx as i64
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("failed to settle"), "{err}");
+
+        // 3. Cancellation aborts retries immediately.
+        cancelled.store(true, Ordering::Release);
+        let mut step = 0i64;
+        let mut wait_since = None;
+        let err = read_device_mailbox(4, &cancelled, &mut wait_since, &mut out, |idx| {
+            step += 1;
+            step + idx as i64
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
     }
 
     #[test]

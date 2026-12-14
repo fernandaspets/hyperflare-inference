@@ -12,7 +12,15 @@ use crate::{
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
-use super::{ExecutionManifest, GraphKind, LaneMask, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
+use super::{
+    COMPLETION_METADATA_FIELDS, DEFAULT_COMPLETION_TOKEN_CAPACITY, ExecutionManifest, GraphKind,
+    LaneMask, REQUEST_LANES, ReadinessIntervals,
+    readback::{
+        HALF_ALIGN, MappedSentinel, ReadbackSite, SENTINELS, Witness, align_half,
+        copy_from_mapped_volatile, fill_mapped_u32_volatile, fill_sentinel_u32,
+        settle_device_and_decode, settle_mapped_and_decode,
+    },
+};
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
 /// Discrete GPUs keep the lowest-latency spin-yield loop without parking. On Linux integrated
@@ -218,6 +226,9 @@ pub struct Upload<'a> {
 
 #[cfg(kani)]
 mod kani_proofs;
+
+#[cfg(test)]
+mod readback_tests;
 
 /// Inline storage capacity for [`TokenSlots`], covering standard speculative
 /// verification widths (`completion_token_capacity <= 16`) without per-slot
@@ -657,6 +668,7 @@ struct Pending {
     logprob_width: usize,
     logprob_token_ids: Vec<Vec<u32>>,
     prompt_rows: usize,
+    prompt_targets: Vec<Option<i32>>,
     fence: Fence,
     graph_index: usize,
     blocks_following: bool,
@@ -683,27 +695,120 @@ struct Frame {
 }
 
 enum Readback {
-    MappedHost { address: usize, nbytes: usize },
-    DeviceCopy(PinnedHost),
+    MappedHost {
+        address: usize,
+        nbytes: usize,
+    },
+    DeviceCopy {
+        /// Two 64-byte-aligned staging halves in one pinned allocation:
+        /// half 0 at `[0..half_stride]`, half 1 at `[half_stride..2 * half_stride]`.
+        host: PinnedHost,
+        nbytes: usize,
+        half_stride: usize,
+    },
 }
 
 impl Readback {
     fn new(stream: &Stream, address: usize, nbytes: usize) -> Result<Self> {
         Ok(match stream.mapped_host_address(address, nbytes)? {
             Some(address) => Self::MappedHost { address, nbytes },
-            None => Self::DeviceCopy(stream.host_buffer(nbytes)?),
+            None => Self::device_copy(stream, nbytes)?,
         })
     }
 
-    fn device_copy_destination(&self) -> Option<u64> {
+    fn device_copy(stream: &Stream, nbytes: usize) -> Result<Self> {
+        let half_stride = align_half(nbytes)?;
+        let total = half_stride.checked_mul(2).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "readback staging size overflow")
+        })?;
+        Ok(Self::DeviceCopy {
+            host: stream.host_buffer(total)?,
+            nbytes,
+            half_stride,
+        })
+    }
+
+    /// Pre-fill staging `half` (`0` or `1`) of a `DeviceCopy` readback with that half's
+    /// alternating sentinel over `len` bytes and return its pinned destination address.
+    /// Returns `Ok(None)` for `MappedHost` readbacks.
+    fn prepare_device_half(&mut self, half: usize, len: usize) -> Result<Option<u64>> {
+        debug_assert!(half < 2);
         match self {
-            Self::MappedHost { .. } => None,
-            Self::DeviceCopy(host) => Some(host.address() as u64),
+            Self::MappedHost { .. } => Ok(None),
+            Self::DeviceCopy {
+                host,
+                nbytes,
+                half_stride,
+            } => {
+                if len > *nbytes {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "readback copy length exceeds staging capacity",
+                    ));
+                }
+                let offset = half * *half_stride;
+                fill_sentinel_u32(&mut host.bytes_mut()[offset..offset + len], SENTINELS[half]);
+                Ok(Some((host.address() + offset) as u64))
+            }
         }
     }
 
-    unsafe fn enqueue_pitched_copy(
-        &self,
+    /// Borrow both mutable `len`-byte staging halves `(low, high)` of a `DeviceCopy`
+    /// readback simultaneously. Returns `None` for `MappedHost`.
+    fn device_halves_mut(&mut self, len: usize) -> Option<(&mut [u8], &mut [u8])> {
+        match self {
+            Self::MappedHost { .. } => None,
+            Self::DeviceCopy {
+                host,
+                nbytes,
+                half_stride,
+            } => {
+                if len > *nbytes {
+                    return None;
+                }
+                let stride = *half_stride;
+                let (first, second) = host.bytes_mut().split_at_mut(stride);
+                Some((&mut first[..len], &mut second[..len]))
+            }
+        }
+    }
+
+    fn mapped_host(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::MappedHost { address, nbytes } => Some((*address, *nbytes)),
+            Self::DeviceCopy { .. } => None,
+        }
+    }
+
+    /// Pre-fill a contiguous prefix `0..len` of a `MappedHost` buffer with `SENTINELS[0]`
+    /// using volatile stores before graph launch. Returns `true` if `self` is `MappedHost`.
+    ///
+    /// # Safety
+    /// The caller must own this frame exclusively (no producing GPU launch is in flight).
+    unsafe fn prefill_mapped_contiguous(&self, len: usize) -> Result<bool> {
+        let Some((address, nbytes)) = self.mapped_host() else {
+            return Ok(false);
+        };
+        if len > nbytes {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "mapped-host prefill length exceeds staging capacity",
+            ));
+        }
+        if len > 0 {
+            // SAFETY: Caller verified frame exclusivity and `len <= nbytes`.
+            unsafe { fill_mapped_u32_volatile(address as *mut u8, len, SENTINELS[0]) };
+        }
+        Ok(true)
+    }
+
+    /// Pre-fill both alternating-sentinel halves and enqueue two stream-ordered 2D pitched
+    /// downloads for `DeviceCopy` logprobs readbacks. No-op for `MappedHost`.
+    ///
+    /// # Safety
+    /// The caller retains both allocations through the transfer event.
+    unsafe fn prepare_and_enqueue_pitched_copies(
+        &mut self,
         stream: &Stream,
         source: usize,
         source_pitch: usize,
@@ -712,32 +817,39 @@ impl Readback {
     ) -> Result<()> {
         match self {
             Self::MappedHost { .. } => Ok(()),
-            // SAFETY: The caller retains both allocations through the transfer event.
-            Self::DeviceCopy(host) => unsafe {
-                stream.download_2d(host, source, source_pitch, width, rows)
-            },
-        }
-    }
-
-    /// The caller has observed the frame's transfer event and retains the source
-    /// allocation. The caller must prevent writes to this range while the slice is live.
-    unsafe fn bytes(&self) -> &[u8] {
-        match self {
-            Self::MappedHost { address, nbytes } => {
-                // SAFETY: The mapped allocation and producing graph obey the
-                // executor's ownership and completion requirements above.
-                unsafe { std::slice::from_raw_parts(*address as *const u8, *nbytes) }
+            Self::DeviceCopy {
+                host,
+                nbytes,
+                half_stride,
+            } => {
+                let total = width.checked_mul(rows).ok_or_else(|| {
+                    Error::execution(ExecutionError::Completion, "pitched readback size overflow")
+                })?;
+                if total > *nbytes {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "pitched readback exceeds staging capacity",
+                    ));
+                }
+                let stride = *half_stride;
+                fill_sentinel_u32(&mut host.bytes_mut()[..total], SENTINELS[0]);
+                fill_sentinel_u32(&mut host.bytes_mut()[stride..stride + total], SENTINELS[1]);
+                // SAFETY: Both halves lie within `host` and stay owned through `transferred`.
+                unsafe {
+                    stream.download_2d_at(host, 0, source, source_pitch, width, rows)?;
+                    stream.download_2d_at(host, stride, source, source_pitch, width, rows)?;
+                }
+                Ok(())
             }
-            Self::DeviceCopy(host) => host.bytes(),
         }
     }
 }
 
 /// Stack-allocated batcher coalescing linear per-frame DtoH telemetry readbacks
 /// (`completion_records`, `prompt_logprobs`, `proposal_confidence`,
-/// `completion_speculative_survival`, `readiness_timestamps`) into one
-/// `cuMemcpyBatchAsync_v2` call with automatic `BATCH_BYTES` chunking and zero
-/// heap allocation.
+/// `completion_speculative_survival`, `packed_grammar_drafts`, `readiness_timestamps`)
+/// into stream-ordered `cuMemcpyBatchAsync_v2` passes with automatic `BATCH_BYTES`
+/// chunking and zero heap allocation.
 struct ReadbackCopyBatch {
     destinations: [u64; 8],
     sources: [u64; 8],
@@ -783,14 +895,15 @@ impl ReadbackCopyBatch {
         Ok(())
     }
 
-    fn push_readback(
+    fn push_device_half(
         &mut self,
-        readback: &Readback,
+        readback: &mut Readback,
+        half: usize,
         source: usize,
         nbytes: usize,
         submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
     ) -> Result<()> {
-        if let Some(dst) = readback.device_copy_destination() {
+        if let Some(dst) = readback.prepare_device_half(half, nbytes)? {
             self.push_and_flush(dst, source as u64, nbytes, submit)?;
         }
         Ok(())
@@ -872,6 +985,13 @@ impl InputCopyBatches {
 struct Resources {
     model: Stream,
     copy: Stream,
+    /// Dedicated non-blocking stream used solely for bounded readback recopies when
+    /// an initial copy fails sentinel, agreement, or per-row semantic validation.
+    /// Waiting on `frame.produced` on this stream avoids stalling behind a pipelined
+    /// successor frame already queued on `copy`.
+    recopy: Stream,
+    recopy_event: Event,
+    mapped_scratch: Vec<u8>,
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
     host_snapshots: Option<super::host_snapshot_overflow::HostSnapshotOverflow>,
@@ -1057,7 +1177,7 @@ impl GraphExecutor {
                 output: if queued_sm_uploads {
                     Readback::new(&model, records.address + index * record_bytes, record_bytes)?
                 } else {
-                    Readback::DeviceCopy(model.host_buffer(record_bytes)?)
+                    Readback::device_copy(&model, record_bytes)?
                 },
                 logprobs: if manifest.max_top_logprobs()? != 0 {
                     let b = manifest.buffer("completion_logprobs")?;
@@ -1100,6 +1220,8 @@ impl GraphExecutor {
             })
         };
         let frames = [frame()?, frame()?];
+        let recopy = copy.open_sibling()?;
+        let recopy_event = recopy.event()?;
         let graph_count = manifest.graphs.len();
         #[cfg(target_os = "linux")]
         let park_mode = if model.is_integrated(manifest.device)? {
@@ -1153,6 +1275,9 @@ impl GraphExecutor {
             resources: Some(Resources {
                 model,
                 copy,
+                recopy,
+                recopy_event,
+                mapped_scratch: Vec::new(),
                 frames,
                 engram,
                 host_snapshots: None,
@@ -1183,7 +1308,14 @@ impl GraphExecutor {
         let resources = self.resources.as_ref().ok_or("executor is closed")?;
         let mut reset = resources.model.host_buffer(4)?;
         reset.bytes_mut().copy_from_slice(&(-1i32).to_ne_bytes());
-        let readback = resources.model.host_buffer(4)?;
+        // Two 64-byte-aligned halves pre-filled with alternating sentinels so an unlanded
+        // copy cannot masquerade as the zero success status under PCIe relaxed ordering.
+        let mut readback = resources.model.host_buffer(2 * HALF_ALIGN)?;
+        fill_sentinel_u32(&mut readback.bytes_mut()[..4], SENTINELS[0]);
+        fill_sentinel_u32(
+            &mut readback.bytes_mut()[HALF_ALIGN..HALF_ALIGN + 4],
+            SENTINELS[1],
+        );
         let completed = resources.model.event()?;
         let started = Instant::now();
         let result = (|| -> Result<()> {
@@ -1191,7 +1323,12 @@ impl GraphExecutor {
             // Pinned buffers remain alive until the event confirms all transfers.
             unsafe { resources.model.upload(status.address, &reset, 0, 4)?; }
             resources.model.launch(graph.handle)?;
-            unsafe { resources.model.download(&readback, status.address, 4)?; }
+            unsafe {
+                resources.model.download_at(&readback, 0, status.address, 4)?;
+                resources
+                    .model
+                    .download_at(&readback, HALF_ALIGN, status.address, 4)?;
+            }
             resources.model.record(&completed)?;
             while !completed.completed()? {
                 if started.elapsed() > std::time::Duration::from_secs(120) {
@@ -1223,7 +1360,43 @@ impl GraphExecutor {
             }
             return Err(error);
         }
-        let status = i32::from_ne_bytes(readback.bytes().try_into().unwrap());
+        let status_addr = status.address;
+        let mut recopy_drain_failed = false;
+        let status_result = {
+            let (first_half, second_half) = readback.bytes_mut().split_at_mut(HALF_ALIGN);
+            settle_device_and_decode(
+                ReadbackSite::TuningStatus,
+                Witness::Agree,
+                &mut first_half[..4],
+                &mut second_half[..4],
+                2,
+                |slot| {
+                    // SAFETY: `slot` lies inside pinned `readback` and stays live through synchronize.
+                    let copy_err = unsafe {
+                        resources
+                            .model
+                            .copy_dtoh_async(slot.as_mut_ptr().cast(), status_addr as u64, 4)
+                    };
+                    if let Err(error) = copy_err {
+                        if resources.model.synchronize().is_err() {
+                            recopy_drain_failed = true;
+                        }
+                        return Err(error);
+                    }
+                    if let Err(error) = resources.model.synchronize() {
+                        recopy_drain_failed = true;
+                        return Err(error);
+                    }
+                    Ok(())
+                },
+                |bytes| Ok(i32::from_ne_bytes(bytes.try_into().unwrap())),
+            )
+        };
+        if recopy_drain_failed {
+            // Keep pinned staging alive when stream drain is unconfirmed.
+            std::mem::forget(readback);
+        }
+        let status = status_result?;
         if status != 0 {
             return Err(format!("startup tuning graph {:?} failed with status {status}", graph.name).into());
         }
@@ -1801,19 +1974,43 @@ impl GraphExecutor {
         } else {
             Vec::new()
         };
-        let prompt_rows = if self.copy_logprobs && !is_split_proposal && graph.kind == GraphKind::ScoredPrefill {
-            let bytes = uploads.iter().filter(|u| u.buffer == "prompt_target_tokens")
-                .map(|u| u.offset + u.bytes.len()).max().unwrap_or(0);
-            if bytes == 0 || bytes % 4 != 0 || bytes / 4 > graph.token_capacity {
-                return Err("scored prefill requires one target per live prompt row".into());
-            }
-            bytes / 4
-        } else { 0 };
+        let (prompt_rows, prompt_targets) =
+            if self.copy_logprobs && !is_split_proposal && graph.kind == GraphKind::ScoredPrefill {
+                let bytes = uploads
+                    .iter()
+                    .filter(|u| u.buffer == "prompt_target_tokens")
+                    .map(|u| u.offset + u.bytes.len())
+                    .max()
+                    .unwrap_or(0);
+                if bytes == 0 || bytes % 4 != 0 || bytes / 4 > graph.token_capacity {
+                    return Err("scored prefill requires one target per live prompt row".into());
+                }
+                let rows = bytes / 4;
+                let mut targets = vec![None; rows];
+                for u in uploads.iter().filter(|u| u.buffer == "prompt_target_tokens") {
+                    let start_row = u.offset / 4;
+                    for (i, chunk) in u.bytes.chunks_exact(4).enumerate() {
+                        if let Some(slot) = targets.get_mut(start_row + i) {
+                            *slot = Some(i32::from_ne_bytes(chunk.try_into().unwrap()));
+                        }
+                    }
+                }
+                (rows, targets)
+            } else {
+                (0, Vec::new())
+            };
+        if is_split_proposal && read_grammar_drafts {
+            debug_assert!(
+                !queued,
+                "single-buffered packed_grammar_drafts readback requires an empty frame window"
+            );
+        }
         frame.pending = Some(Pending {
             logprobs,
             logprob_width,
             logprob_token_ids,
             prompt_rows,
+            prompt_targets,
             fence,
             graph_index,
             blocks_following,
@@ -1823,6 +2020,16 @@ impl GraphExecutor {
             queued,
         });
         self.next_sequence += 1;
+        let reads_survival = reads_speculative_survival(&self.manifest, graph);
+        let grammar_active_bytes = if is_split_proposal && read_grammar_drafts {
+            self.manifest.packed_grammar_layout().map(|layout| {
+                graph.batch_capacity.min(layout.batch_capacity)
+                    * layout.draft_depth
+                    * size_of::<i32>()
+            })
+        } else {
+            None
+        };
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
@@ -1891,94 +2098,293 @@ impl GraphExecutor {
                 let overflow = resources.host_snapshots.as_ref().unwrap();
                 resources.model.wait(overflow.restore_ready())?;
             }
+            // Pre-fill active MappedHost output regions with `SENTINELS[0]` before graph
+            // launch so an unlanded GPU store under PCIe relaxed ordering cannot expose
+            // prior-wave bytes when `transferred` completes.
+            let mut prefilled_mapped = false;
+            // SAFETY: Frame `index` was idle before this submission (and `packed_grammar_drafts`
+            // runs non-pipelined with both frames idle), so no GPU work accesses these spans.
+            unsafe {
+                if !is_split_proposal {
+                    prefilled_mapped |= frame
+                        .output
+                        .prefill_mapped_contiguous(self.manifest.completion_bytes())?;
+                }
+                if prompt_rows != 0
+                    && let Some(rb) = frame.prompt_logprobs.as_ref()
+                {
+                    prefilled_mapped |=
+                        rb.prefill_mapped_contiguous(prompt_rows * super::PROMPT_FIELDS * 4)?;
+                }
+                if graph.confidence_width > 0
+                    && let Some((addr, cap)) = frame.confidence.as_ref().and_then(Readback::mapped_host)
+                {
+                    let stride_cols = self.manifest.buffer("proposal_confidence")?.shape[2];
+                    let stride_bytes = stride_cols * size_of::<f32>();
+                    let row_bytes = graph.confidence_width * size_of::<f32>();
+                    if graph.batch_capacity > 0 {
+                        let end = (graph.batch_capacity - 1) * stride_bytes + row_bytes;
+                        if end > cap {
+                            return Err(Error::execution(
+                                ExecutionError::Completion,
+                                "mapped-host proposal_confidence range exceeds buffer capacity",
+                            ));
+                        }
+                        if row_bytes == stride_bytes {
+                            fill_mapped_u32_volatile(
+                                addr as *mut u8,
+                                graph.batch_capacity * row_bytes,
+                                SENTINELS[0],
+                            );
+                        } else {
+                            for row in 0..graph.batch_capacity {
+                                fill_mapped_u32_volatile(
+                                    (addr + row * stride_bytes) as *mut u8,
+                                    row_bytes,
+                                    SENTINELS[0],
+                                );
+                            }
+                        }
+                    }
+                    prefilled_mapped = true;
+                }
+                if reads_survival
+                    && let Some(rb) = frame.survival.as_ref()
+                {
+                    let nbytes = self.manifest.buffer("completion_speculative_survival")?.nbytes / 2;
+                    prefilled_mapped |= rb.prefill_mapped_contiguous(nbytes)?;
+                }
+                if let Some(active_bytes) = grammar_active_bytes
+                    && let Some(rb) = frame.packed_grammar_drafts.as_ref()
+                {
+                    prefilled_mapped |= rb.prefill_mapped_contiguous(active_bytes)?;
+                }
+                if consumes_engram
+                    && let Some(rb) = frame.readiness.as_ref()
+                {
+                    let nbytes = self.manifest.buffer("readiness_timestamps")?.nbytes / 2;
+                    prefilled_mapped |= rb.prefill_mapped_contiguous(nbytes)?;
+                }
+                if !logprobs.is_empty()
+                    && let Some((addr, cap)) = frame.logprobs.as_ref().and_then(Readback::mapped_host)
+                {
+                    let b = self.manifest.buffer("completion_logprobs")?;
+                    let fields = b.shape[3];
+                    let k = self.manifest.max_top_logprobs()?;
+                    let token_cap = self.manifest.completion_token_capacity;
+                    let pending_ids = &frame.pending.as_ref().unwrap().logprob_token_ids;
+                    for slot in logprobs.iter() {
+                        let sel_len = pending_ids.get(slot).map_or(0, Vec::len);
+                        let count = if sel_len == 0 { k } else { sel_len };
+                        let active_bytes = (2 + 2 * count) * size_of::<i32>();
+                        for pos in 0..token_cap {
+                            let off = (slot * token_cap + pos) * fields * size_of::<i32>();
+                            if off + active_bytes > cap {
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    "mapped-host completion_logprobs range exceeds buffer capacity",
+                                ));
+                            }
+                            fill_mapped_u32_volatile(
+                                (addr + off) as *mut u8,
+                                active_bytes,
+                                SENTINELS[0],
+                            );
+                        }
+                    }
+                    prefilled_mapped = true;
+                }
+            }
+            if prefilled_mapped {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            }
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
             // Phase-1 split proposals write `proposal_confidence` and optional
             // `packed_grammar_drafts`, never `completion_records`; skipping the
             // completion download avoids reading stale prior-frame rows.
+            //
+            // Coalesce linear DtoH readbacks into two stream-ordered
+            // `cuMemcpyBatchAsync_v2` passes on `resources.copy`:
+            // - Pass 0: half 0 (`SENTINELS[0]`) for every active readback buffer.
+            // - Pass 1: half 1 (`SENTINELS[1]`) for every active readback buffer,
+            //   strictly stream-ordered behind Pass 0 so both halves must land and agree.
+            //
             // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
-            // row in each retained double-buffered allocation, while `packed_grammar_drafts`
+            // frame in each retained double-buffered allocation, while `packed_grammar_drafts`
             // is single-buffered and guarded by non-pipelined split proposal execution.
             // The copy stream waits for the model event, and pinned destinations are not
-            // read or reused before `transferred` completes. Shutdown drains both streams
+            // read or reused before `transferred` completes. Shutdown drains all streams
             // before releasing any owner.
-            // Coalesce all linear DtoH telemetry readbacks into one `cuMemcpyBatchAsync_v2`
-            // submission on the copy stream.
             unsafe {
                 let mut downloads = ReadbackCopyBatch::new();
                 let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
                     resources.copy.copy_batch(dst, src, sizes)
                 };
-                if !is_split_proposal {
-                    let address = self.manifest.buffer("completion_records")?.address
-                        + index * self.manifest.completion_bytes();
-                    downloads.push_readback(
-                        &frame.output,
-                        address,
+                let completion_src = if !is_split_proposal {
+                    Some((
+                        self.manifest.buffer("completion_records")?.address
+                            + index * self.manifest.completion_bytes(),
                         self.manifest.completion_bytes(),
-                        &mut submit_downloads,
-                    )?;
-                }
-                if prompt_rows != 0 {
+                    ))
+                } else {
+                    None
+                };
+                let prompt_src = if prompt_rows != 0 {
                     let b = self.manifest.buffer("prompt_logprobs")?;
-                    downloads.push_readback(
-                        frame.prompt_logprobs.as_ref().unwrap(),
+                    Some((
                         b.address + index * b.nbytes / 2,
                         prompt_rows * super::PROMPT_FIELDS * 4,
-                        &mut submit_downloads,
-                    )?;
-                }
-                if graph.confidence_width > 0 {
+                    ))
+                } else {
+                    None
+                };
+                let confidence_src = if graph.confidence_width > 0 {
                     let confidence = self.manifest.buffer("proposal_confidence")?;
-                    downloads.push_readback(
-                        frame.confidence.as_ref().unwrap(),
-                        confidence.address + index * confidence.nbytes / 2,
-                        confidence.nbytes / 2,
+                    let copy_bytes = graph.batch_capacity * confidence.shape[2] * size_of::<f32>();
+                    Some((confidence.address + index * confidence.nbytes / 2, copy_bytes))
+                } else {
+                    None
+                };
+                let survival_src = if reads_survival && frame.survival.is_some() {
+                    let buffer = self.manifest.buffer("completion_speculative_survival")?;
+                    Some((buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2))
+                } else {
+                    None
+                };
+                let grammar_src = if let Some(active_bytes) = grammar_active_bytes {
+                    if frame.packed_grammar_drafts.is_some() {
+                        let buffer = self.manifest.buffer("packed_grammar_drafts")?;
+                        Some((buffer.address, active_bytes))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let readiness_src = if consumes_engram && frame.readiness.is_some() {
+                    let buffer = self.manifest.buffer("readiness_timestamps")?;
+                    Some((buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2))
+                } else {
+                    None
+                };
+
+                // Pass 0: half 0 (`SENTINELS[0]`) for every active linear readback.
+                if let Some((src, nbytes)) = completion_src {
+                    downloads.push_device_half(&mut frame.output, 0, src, nbytes, &mut submit_downloads)?;
+                }
+                if let Some((src, nbytes)) = prompt_src {
+                    downloads.push_device_half(
+                        frame.prompt_logprobs.as_mut().unwrap(),
+                        0,
+                        src,
+                        nbytes,
                         &mut submit_downloads,
                     )?;
                 }
-                if reads_speculative_survival(&self.manifest, graph) {
-                    if let Some(readback) = &frame.survival {
-                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address + index * buffer.nbytes / 2,
-                            buffer.nbytes / 2,
-                            &mut submit_downloads,
-                        )?;
-                    }
+                if let Some((src, nbytes)) = confidence_src {
+                    downloads.push_device_half(
+                        frame.confidence.as_mut().unwrap(),
+                        0,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
                 }
-                if is_split_proposal && read_grammar_drafts {
-                    if let Some(readback) = &frame.packed_grammar_drafts {
-                        let buffer = self.manifest.buffer("packed_grammar_drafts")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address,
-                            buffer.nbytes,
-                            &mut submit_downloads,
-                        )?;
-                    }
+                if let Some((src, nbytes)) = survival_src {
+                    downloads.push_device_half(
+                        frame.survival.as_mut().unwrap(),
+                        0,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
                 }
-                if consumes_engram {
-                    if let Some(readback) = &frame.readiness {
-                        let buffer = self.manifest.buffer("readiness_timestamps")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address + index * buffer.nbytes / 2,
-                            buffer.nbytes / 2,
-                            &mut submit_downloads,
-                        )?;
-                    }
+                if let Some((src, nbytes)) = grammar_src {
+                    downloads.push_device_half(
+                        frame.packed_grammar_drafts.as_mut().unwrap(),
+                        0,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if let Some((src, nbytes)) = readiness_src {
+                    downloads.push_device_half(
+                        frame.readiness.as_mut().unwrap(),
+                        0,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
                 }
                 downloads.flush(&mut submit_downloads)?;
+
+                // Pass 1: second agreeing half (`SENTINELS[1]`) for every active linear readback.
+                if let Some((src, nbytes)) = completion_src {
+                    downloads.push_device_half(&mut frame.output, 1, src, nbytes, &mut submit_downloads)?;
+                }
+                if let Some((src, nbytes)) = prompt_src {
+                    downloads.push_device_half(
+                        frame.prompt_logprobs.as_mut().unwrap(),
+                        1,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if let Some((src, nbytes)) = confidence_src {
+                    downloads.push_device_half(
+                        frame.confidence.as_mut().unwrap(),
+                        1,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if let Some((src, nbytes)) = survival_src {
+                    downloads.push_device_half(
+                        frame.survival.as_mut().unwrap(),
+                        1,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if let Some((src, nbytes)) = grammar_src {
+                    downloads.push_device_half(
+                        frame.packed_grammar_drafts.as_mut().unwrap(),
+                        1,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if let Some((src, nbytes)) = readiness_src {
+                    downloads.push_device_half(
+                        frame.readiness.as_mut().unwrap(),
+                        1,
+                        src,
+                        nbytes,
+                        &mut submit_downloads,
+                    )?;
+                }
+                downloads.flush(&mut submit_downloads)?;
+
                 if !logprobs.is_empty() {
                     let b = self.manifest.buffer("completion_logprobs")?;
-                    frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
-                        &resources.copy, b.address + index * b.nbytes / 2,
-                        b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
-                        self.manifest.request_capacity() * self.manifest.completion_token_capacity,
-                    )?;
+                    frame
+                        .logprobs
+                        .as_mut()
+                        .unwrap()
+                        .prepare_and_enqueue_pitched_copies(
+                            &resources.copy,
+                            b.address + index * b.nbytes / 2,
+                            b.shape[3] * 4,
+                            (2 + 2 * logprob_width) * 4,
+                            self.manifest.request_capacity() * self.manifest.completion_token_capacity,
+                        )?;
                 }
             }
             if host_xfer_dir == Some(super::host_snapshot_overflow::HostTransferDirection::DeviceToHost) {
@@ -2025,14 +2431,17 @@ impl GraphExecutor {
             .resources
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
-        let frame = resources
+        let Some(frame_index) = resources
             .frames
-            .iter_mut()
-            .filter(|frame| frame.pending.is_some())
-            .min_by_key(|frame| frame.pending.as_ref().unwrap().fence);
-        let Some(frame) = frame else {
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.pending.is_some())
+            .min_by_key(|(_, frame)| frame.pending.as_ref().unwrap().fence)
+            .map(|(i, _)| i)
+        else {
             return Ok(None);
         };
+        let frame = &mut resources.frames[frame_index];
         match frame.transferred.completed() {
             Ok(false) => return Ok(None),
             Err(error) => {
@@ -2063,40 +2472,158 @@ impl GraphExecutor {
                 }
             }
         }
-        self.completed = pending.fence;
-        // SAFETY: The transfer event covers this frame's records. Its slot cannot
-        // be submitted again until poll returns the decoded completion.
-        let records = match decode_frame_records(
-            is_split_proposal,
-            unsafe { frame.output.bytes() },
-            pending.fence,
-            self.manifest.request_capacity(),
-            self.manifest.completion_fields(),
-            self.manifest.completion_token_capacity,
-        ) {
-            Ok(records) => records,
-            Err(error) => {
-                self.poison = Some(error.clone());
-                return Err(error);
+        let recopy = &resources.recopy;
+        let recopy_event = &resources.recopy_event;
+        let mapped_scratch = &mut resources.mapped_scratch;
+        let capacity = self.manifest.request_capacity();
+        let completion_fields = self.manifest.completion_fields();
+        let token_capacity = self.manifest.completion_token_capacity;
+
+        let records = if is_split_proposal {
+            CompletionRecords::idle(capacity, token_capacity)
+        } else {
+            let record_bytes = self.manifest.completion_bytes();
+            let src_addr = match self.manifest.buffer("completion_records") {
+                Ok(b) => b.address + frame_index * record_bytes,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            match settle_contiguous_readback(
+                &mut frame.output,
+                ReadbackSite::CompletionRecords,
+                MappedSentinel::U64,
+                src_addr,
+                record_bytes,
+                &frame.produced,
+                recopy,
+                recopy_event,
+                mapped_scratch,
+                |bytes| decode_records(bytes, pending.fence, capacity, completion_fields),
+            ) {
+                Ok(records) => records,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
             }
         };
+
         let logprobs = if !pending.logprobs.is_empty() {
-            // SAFETY: This frame's transfer event covers its sidecar; the source
-            // and pinned destination remain owned until decoding completes.
-            let readback = frame.logprobs.as_ref().unwrap();
-            let fields = match readback {
-                Readback::MappedHost { .. } => self.manifest.buffer("completion_logprobs")?.shape[3],
-                Readback::DeviceCopy(_) => 2 + 2 * pending.logprob_width,
+            let max_top = match self.manifest.max_top_logprobs() {
+                Ok(k) => k,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
             };
-            let bytes = unsafe { readback.bytes() };
-            let nbytes = records.len() * self.manifest.completion_token_capacity * fields * size_of::<f32>();
-            match decode_logprobs(
-                &bytes[..nbytes],
-                &records,
-                self.manifest.max_top_logprobs()?,
-                fields,
-                pending.logprobs,
-                &pending.logprob_token_ids,
+            let logprob_buf = match self.manifest.buffer("completion_logprobs") {
+                Ok(b) => b,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            let source_pitch = logprob_buf.shape[3] * size_of::<i32>();
+            let src_addr = logprob_buf.address + frame_index * (logprob_buf.nbytes / 2);
+            let readback = frame.logprobs.as_mut().unwrap();
+            let decoded = if readback.mapped_host().is_some() {
+                let (addr, cap) = readback.mapped_host().unwrap();
+                settle_mapped_logprobs(
+                    addr,
+                    cap,
+                    &records,
+                    max_top,
+                    logprob_buf.shape[3],
+                    pending.logprobs,
+                    &pending.logprob_token_ids,
+                    mapped_scratch,
+                )
+            } else {
+                let fields = 2 + 2 * pending.logprob_width;
+                let width_bytes = fields * size_of::<i32>();
+                let rows = records.len() * token_capacity;
+                let nbytes = rows * width_bytes;
+                if let Some((low, high)) = readback.device_halves_mut(nbytes) {
+                    settle_device_and_decode(
+                        ReadbackSite::CompletionLogprobs,
+                        Witness::Agree,
+                        low,
+                        high,
+                        2,
+                        |slot| {
+                            recopy.wait(&frame.produced)?;
+                            // SAFETY: `slot` lies inside pinned `frame.logprobs`, owned through `close()`.
+                            unsafe {
+                                recopy.download_2d_raw(
+                                    slot.as_mut_ptr().cast(),
+                                    src_addr,
+                                    source_pitch,
+                                    width_bytes,
+                                    rows,
+                                )?;
+                            }
+                            recopy.record(recopy_event)?;
+                            recopy_event.synchronize()
+                        },
+                        |bytes| {
+                            decode_logprobs(
+                                bytes,
+                                &records,
+                                max_top,
+                                fields,
+                                pending.logprobs,
+                                &pending.logprob_token_ids,
+                            )
+                        },
+                    )
+                } else {
+                    Err(Error::execution(
+                        ExecutionError::Completion,
+                        "generation logprob frame extent mismatch",
+                    ))
+                }
+            };
+            match decoded {
+                Ok(values) => Some(values),
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
+        let prompt_logprobs = if pending.prompt_rows != 0 && !records.iter().any(|r| r.status == 3)
+        {
+            let prompt_buf = match self.manifest.buffer("prompt_logprobs") {
+                Ok(b) => b,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            let nbytes = pending.prompt_rows * super::PROMPT_FIELDS * size_of::<i32>();
+            let src_addr = prompt_buf.address + frame_index * (prompt_buf.nbytes / 2);
+            match settle_contiguous_readback(
+                frame.prompt_logprobs.as_mut().unwrap(),
+                ReadbackSite::PromptLogprobs,
+                MappedSentinel::U32,
+                src_addr,
+                nbytes,
+                &frame.produced,
+                recopy,
+                recopy_event,
+                mapped_scratch,
+                |bytes| {
+                    decode_prompt_logprobs_with_targets(
+                        bytes,
+                        pending.prompt_rows,
+                        &pending.prompt_targets,
+                    )
+                },
             ) {
                 Ok(values) => Some(values),
                 Err(error) => {
@@ -2107,14 +2634,7 @@ impl GraphExecutor {
         } else {
             None
         };
-        let prompt_logprobs = if pending.prompt_rows != 0 && !records.iter().any(|r| r.status == 3) {
-            // SAFETY: The transfer event covers this frame; decoding precedes its release.
-            let bytes = unsafe { frame.prompt_logprobs.as_ref().unwrap().bytes() };
-            match decode_prompt_logprobs(bytes, pending.prompt_rows) {
-                Ok(values) => Some(values),
-                Err(error) => { self.poison = Some(error.clone()); return Err(error); }
-            }
-        } else { None };
+
         let elapsed_ns = match frame.produced.elapsed_ns(&frame.started) {
             Ok(value) => value,
             Err(error) => {
@@ -2129,46 +2649,85 @@ impl GraphExecutor {
                 *slot = update_duration_estimate(*slot, elapsed_ns);
             }
         }
+
         let readiness = if consumes_engram {
-            frame.readiness.as_ref().map(|readback| {
-                // SAFETY: The frame's transfer event completed before decoding its retained readback.
-                ReadinessIntervals::decode(unsafe { readback.bytes() })
-            }).transpose()
-        } else { Ok(None) };
-        let readiness = match readiness {
-            Ok(value)
-                if value
-                    .is_none_or(|sample| elapsed_ns.is_none_or(|ns| sample.wait_ns() <= ns)) =>
-            {
-                value
-            }
-            value => {
-                let error = value.err().unwrap_or_else(|| Error::execution(ExecutionError::Completion,
-                    "readiness delay exceeds its enclosing CUDA interval"));
-                self.poison = Some(error.clone());
-                return Err(error);
-            }
-        };
-        let speculative_survival = if reads_speculative_survival(&self.manifest, &self.manifest.graphs[pending.graph_index]) {
-            frame.survival.as_ref().map(|readback| {
-                let mut rows = vec![vec![-1.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
-                // SAFETY: The completion transfer protects this frame's retained feedback bytes.
-                for (row, bytes) in rows.iter_mut().zip(unsafe { readback.bytes() }.chunks_exact((self.manifest.completion_token_capacity - 1) * 4)) {
-                    for (value, bytes) in row.iter_mut().zip(bytes.chunks_exact(4)) {
-                        *value = f32::from_ne_bytes(bytes.try_into().unwrap());
+            if let Some(readback) = frame.readiness.as_mut() {
+                let buf = match self.manifest.buffer("readiness_timestamps") {
+                    Ok(b) => b,
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                };
+                let nbytes = buf.nbytes / 2;
+                let src_addr = buf.address + frame_index * nbytes;
+                match settle_contiguous_readback(
+                    readback,
+                    ReadbackSite::ReadinessTimestamps,
+                    MappedSentinel::U64,
+                    src_addr,
+                    nbytes,
+                    &frame.produced,
+                    recopy,
+                    recopy_event,
+                    mapped_scratch,
+                    |bytes| decode_readiness(bytes, elapsed_ns),
+                ) {
+                    Ok(sample) => Some(sample),
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
                     }
                 }
-                rows
-            })
-        } else { None };
-        if let Some(rows) = &speculative_survival {
-            if let Err(error) = validate_speculative_survival(rows, &records) {
-                self.poison = Some(error.clone());
-                return Err(error);
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+
+        let speculative_survival =
+            if reads_speculative_survival(&self.manifest, &self.manifest.graphs[pending.graph_index])
+            {
+                if let Some(readback) = frame.survival.as_mut() {
+                    let buf = match self.manifest.buffer("completion_speculative_survival") {
+                        Ok(b) => b,
+                        Err(error) => {
+                            self.poison = Some(error.clone());
+                            return Err(error);
+                        }
+                    };
+                    let nbytes = buf.nbytes / 2;
+                    let src_addr = buf.address + frame_index * nbytes;
+                    match settle_contiguous_readback(
+                        readback,
+                        ReadbackSite::SpeculativeSurvival,
+                        MappedSentinel::U32,
+                        src_addr,
+                        nbytes,
+                        &frame.produced,
+                        recopy,
+                        recopy_event,
+                        mapped_scratch,
+                        |bytes| {
+                            decode_speculative_survival(bytes, &records, capacity, token_capacity)
+                        },
+                    ) {
+                        Ok(rows) => Some(rows),
+                        Err(error) => {
+                            self.poison = Some(error.clone());
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         let packed_grammar_drafts = if is_split_proposal && pending.read_grammar_drafts {
-            if let Some(readback) = &frame.packed_grammar_drafts {
+            if let Some(readback) = frame.packed_grammar_drafts.as_mut() {
                 let Some(layout) = self.manifest.packed_grammar_layout() else {
                     let error = Error::execution(
                         ExecutionError::Manifest,
@@ -2177,27 +2736,145 @@ impl GraphExecutor {
                     self.poison = Some(error.clone());
                     return Err(error);
                 };
+                let buf = match self.manifest.buffer("packed_grammar_drafts") {
+                    Ok(b) => b,
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                };
                 let graph = &self.manifest.graphs[pending.graph_index];
-                let row_bytes = layout.draft_depth * size_of::<i32>();
                 let rows = graph.batch_capacity.min(layout.batch_capacity);
-                let mut drafts = vec![vec![-1i32; layout.draft_depth]; rows];
-                // SAFETY: The transfer event follows the producing split proposal graph;
-                // split proposals execute non-pipelined so no later launch overwrites this buffer.
-                for (row, src) in drafts
-                    .iter_mut()
-                    .zip(unsafe { readback.bytes() }.chunks_exact(row_bytes))
-                {
-                    for (dst, bytes) in row.iter_mut().zip(src.chunks_exact(4)) {
-                        *dst = i32::from_ne_bytes(bytes.try_into().unwrap());
+                let active_bytes = rows * layout.draft_depth * size_of::<i32>();
+                match settle_contiguous_readback(
+                    readback,
+                    ReadbackSite::PackedGrammarDrafts,
+                    MappedSentinel::U32,
+                    buf.address,
+                    active_bytes,
+                    &frame.produced,
+                    recopy,
+                    recopy_event,
+                    mapped_scratch,
+                    |bytes| decode_packed_grammar_drafts(bytes, rows, layout.draft_depth),
+                ) {
+                    Ok(drafts) => Some(drafts),
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
                     }
                 }
-                Some(drafts)
             } else {
                 None
             }
         } else {
             None
         };
+
+        let proposal_confidence = if completed_graph.confidence_width > 0 {
+            let buf = match self.manifest.buffer("proposal_confidence") {
+                Ok(b) => b,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            let stride_cols = buf.shape[2];
+            let batch_rows = completed_graph.batch_capacity;
+            let conf_width = completed_graph.confidence_width;
+            let readback = frame.confidence.as_mut().unwrap();
+            let decoded = if let Some((addr, cap)) = readback.mapped_host() {
+                let stride_bytes = stride_cols * size_of::<f32>();
+                let row_bytes = conf_width * size_of::<f32>();
+                let packed_bytes = batch_rows * row_bytes;
+                if batch_rows > 0 && (batch_rows - 1) * stride_bytes + row_bytes > cap {
+                    Err(Error::execution(
+                        ExecutionError::Completion,
+                        "mapped-host proposal_confidence extent exceeds buffer capacity",
+                    ))
+                } else {
+                    settle_mapped_and_decode(
+                        ReadbackSite::ProposalConfidence,
+                        MappedSentinel::U32,
+                        packed_bytes,
+                        mapped_scratch,
+                        |dst| {
+                            if row_bytes == stride_bytes {
+                                // SAFETY: Verified bounds above; frame transfer completed.
+                                unsafe { copy_from_mapped_volatile(addr as *const u8, dst) };
+                            } else {
+                                for row in 0..batch_rows {
+                                    // SAFETY: Verified bounds above; frame transfer completed.
+                                    unsafe {
+                                        copy_from_mapped_volatile(
+                                            (addr + row * stride_bytes) as *const u8,
+                                            &mut dst[row * row_bytes..(row + 1) * row_bytes],
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                        |bytes| {
+                            decode_proposal_confidence(
+                                bytes,
+                                capacity,
+                                token_capacity,
+                                batch_rows,
+                                conf_width,
+                                conf_width,
+                            )
+                        },
+                    )
+                }
+            } else {
+                let copy_bytes = batch_rows * stride_cols * size_of::<f32>();
+                let src_addr = buf.address + frame_index * (buf.nbytes / 2);
+                if let Some((low, high)) = readback.device_halves_mut(copy_bytes) {
+                    settle_device_and_decode(
+                        ReadbackSite::ProposalConfidence,
+                        Witness::Agree,
+                        low,
+                        high,
+                        2,
+                        |slot| {
+                            recopy_linear_on_stream(
+                                recopy,
+                                recopy_event,
+                                &frame.produced,
+                                slot,
+                                src_addr,
+                            )
+                        },
+                        |bytes| {
+                            decode_proposal_confidence(
+                                bytes,
+                                capacity,
+                                token_capacity,
+                                batch_rows,
+                                conf_width,
+                                stride_cols,
+                            )
+                        },
+                    )
+                } else {
+                    Err(Error::execution(
+                        ExecutionError::Completion,
+                        "proposal_confidence copy length exceeds staging capacity",
+                    ))
+                }
+            };
+            match decoded {
+                Ok(values) => Some(values),
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
+        self.completed = pending.fence;
         Ok(Some(FrameCompletion {
             fence: pending.fence,
             graph_index: pending.graph_index,
@@ -2233,30 +2910,22 @@ impl GraphExecutor {
             prompt_logprobs,
             speculative_survival,
             packed_grammar_drafts,
-            proposal_confidence: if self.manifest.graphs[pending.graph_index].confidence_width > 0
-            {
-                let mut confidence = vec![vec![0.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
-                let graph = &self.manifest.graphs[pending.graph_index];
-                for (row, bytes) in confidence
-                    .iter_mut()
-                    .take(graph.batch_capacity)
-                    // SAFETY: The transfer event follows the producing graph;
-                    // this frame remains reserved while its sidecar is decoded.
-                    .zip(unsafe { frame.confidence.as_ref().unwrap().bytes() }
-                        .chunks_exact(4 * self.manifest.buffer("proposal_confidence")?.shape[2]))
-                {
-                    for (value, bytes) in row.iter_mut().take(graph.confidence_width).zip(bytes.chunks_exact(4)) {
-                        *value = f32::from_ne_bytes(bytes.try_into().unwrap());
-                    }
-                }
-                Some(confidence)
-            } else {
-                None
-            },
+            proposal_confidence,
         }))
     }
 
-    /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
+    #[cfg(test)]
+    pub(crate) fn stream_ids(&self) -> Option<(usize, usize, usize)> {
+        self.resources.as_ref().map(|r| {
+            (
+                r.model.handle_id(),
+                r.copy.handle_id(),
+                r.recopy.handle_id(),
+            )
+        })
+    }
+
+    /// Synchronize model, copy, and recopy streams (and any Engram queue) while no frames are in flight.
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
         if self.outstanding() != 0 {
             return Err(Error::execution(
@@ -2270,6 +2939,7 @@ impl GraphExecutor {
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         resources.model.synchronize().map_err(Error::drain)?;
         resources.copy.synchronize().map_err(Error::drain)?;
+        resources.recopy.synchronize().map_err(Error::drain)?;
         if let Some(engram) = &resources.engram {
             engram.drain().map_err(Error::drain)?;
         }
@@ -2286,6 +2956,7 @@ impl GraphExecutor {
         }
         let compute = resources.model.synchronize().map_err(Error::drain);
         let copy = resources.copy.synchronize().map_err(Error::drain);
+        let recopy = resources.recopy.synchronize().map_err(Error::drain);
         let engram = resources
             .engram
             .as_ref()
@@ -2298,10 +2969,15 @@ impl GraphExecutor {
             .and_then(|worker| worker.control.as_ref())
             .map_or(Ok(()), |control| control.stop())
             .map_err(Error::drain);
-        let drained = compute.is_ok() && copy.is_ok() && engram.is_ok() && worker.is_ok();
+        let drained = compute.is_ok()
+            && copy.is_ok()
+            && recopy.is_ok()
+            && engram.is_ok()
+            && worker.is_ok();
         let error = compute
             .err()
             .or(copy.err())
+            .or(recopy.err())
             .or(engram.err())
             .or(worker.err())
             .or(self.poison.take());
@@ -2671,6 +3347,371 @@ pub(super) fn decode_records(
     Ok(CompletionRecords { records })
 }
 
+fn recopy_linear_on_stream(
+    recopy: &Stream,
+    recopy_event: &Event,
+    produced: &Event,
+    slot: &mut [u8],
+    src_addr: usize,
+) -> Result<()> {
+    recopy.wait(produced)?;
+    // SAFETY: `slot` lies inside a pinned `Frame` readback buffer owned by `Resources`
+    // through `close()` drain; `recopy` waited on `produced` so `src_addr` is complete.
+    unsafe {
+        recopy.copy_dtoh_async(slot.as_mut_ptr().cast(), src_addr as u64, slot.len())?;
+    }
+    recopy.record(recopy_event)?;
+    recopy_event.synchronize()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_contiguous_readback<T>(
+    readback: &mut Readback,
+    site: ReadbackSite,
+    mapped_sentinel: MappedSentinel,
+    src_addr: usize,
+    nbytes: usize,
+    produced: &Event,
+    recopy: &Stream,
+    recopy_event: &Event,
+    mapped_scratch: &mut Vec<u8>,
+    decode: impl FnMut(&[u8]) -> Result<T>,
+) -> Result<T> {
+    let witness = site.witness();
+    if let Some((low, high)) = readback.device_halves_mut(nbytes) {
+        settle_device_and_decode(
+            site,
+            witness,
+            low,
+            high,
+            witness.initial_copies(),
+            |slot| recopy_linear_on_stream(recopy, recopy_event, produced, slot, src_addr),
+            decode,
+        )
+    } else if let Some((addr, cap)) = readback.mapped_host() {
+        if nbytes > cap {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "mapped-host readback length exceeds buffer capacity",
+            ));
+        }
+        settle_mapped_and_decode(
+            site,
+            mapped_sentinel,
+            nbytes,
+            mapped_scratch,
+            |dst| {
+                // SAFETY: `nbytes <= cap` and the frame's transfer event completed.
+                unsafe { copy_from_mapped_volatile(addr as *const u8, dst) };
+            },
+            decode,
+        )
+    } else {
+        Err(Error::execution(
+            ExecutionError::Completion,
+            "readback length exceeds staging capacity",
+        ))
+    }
+}
+
+fn decode_proposal_confidence(
+    bytes: &[u8],
+    request_capacity: usize,
+    token_capacity: usize,
+    batch_capacity: usize,
+    confidence_width: usize,
+    row_stride_cols: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let stride_bytes = row_stride_cols.checked_mul(size_of::<f32>()).ok_or_else(|| {
+        Error::execution(ExecutionError::Completion, "proposal confidence stride overflow")
+    })?;
+    let required = batch_capacity.checked_mul(stride_bytes).ok_or_else(|| {
+        Error::execution(ExecutionError::Completion, "proposal confidence extent overflow")
+    })?;
+    if bytes.len() < required || confidence_width > row_stride_cols {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "proposal confidence frame extent mismatch",
+        ));
+    }
+    let mut confidence = vec![vec![0.0; token_capacity - 1]; request_capacity];
+    for (row_idx, (row, raw_row)) in confidence
+        .iter_mut()
+        .take(batch_capacity)
+        .zip(bytes.chunks_exact(stride_bytes))
+        .enumerate()
+    {
+        for (draft, (value, chunk)) in row
+            .iter_mut()
+            .take(confidence_width)
+            .zip(raw_row.chunks_exact(size_of::<f32>()))
+            .enumerate()
+        {
+            let v = f32::from_ne_bytes(chunk.try_into().unwrap());
+            if !(0.0..=1.0).contains(&v) {
+                return Err(Error::execution(
+                    ExecutionError::Completion,
+                    format!(
+                        "invalid proposal confidence at row {row_idx}, draft {draft}: {v:?}"
+                    ),
+                ));
+            }
+            *value = v;
+        }
+    }
+    Ok(confidence)
+}
+
+fn decode_packed_grammar_drafts(
+    bytes: &[u8],
+    rows: usize,
+    draft_depth: usize,
+) -> Result<Vec<Vec<i32>>> {
+    let row_bytes = draft_depth.checked_mul(size_of::<i32>()).ok_or_else(|| {
+        Error::execution(ExecutionError::Completion, "packed grammar drafts row overflow")
+    })?;
+    let required = rows.checked_mul(row_bytes).ok_or_else(|| {
+        Error::execution(ExecutionError::Completion, "packed grammar drafts extent overflow")
+    })?;
+    if bytes.len() < required {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "packed grammar drafts frame extent mismatch",
+        ));
+    }
+    let mut drafts = vec![vec![-1i32; draft_depth]; rows];
+    for (row_idx, (row, src)) in drafts
+        .iter_mut()
+        .zip(bytes[..required].chunks_exact(row_bytes))
+        .enumerate()
+    {
+        for (col, (dst, chunk)) in row
+            .iter_mut()
+            .zip(src.chunks_exact(size_of::<i32>()))
+            .enumerate()
+        {
+            let token = i32::from_ne_bytes(chunk.try_into().unwrap());
+            if token < -1 {
+                return Err(Error::execution(
+                    ExecutionError::Completion,
+                    format!(
+                        "invalid packed grammar draft token at row {row_idx}, draft {col}: {token}"
+                    ),
+                ));
+            }
+            *dst = token;
+        }
+    }
+    Ok(drafts)
+}
+
+fn decode_speculative_survival(
+    bytes: &[u8],
+    records: &[CompletionRecord],
+    capacity: usize,
+    token_capacity: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let cols = token_capacity.saturating_sub(1);
+    let row_bytes = cols * size_of::<f32>();
+    if bytes.len() < capacity * row_bytes {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "speculative survival frame extent mismatch",
+        ));
+    }
+    let mut rows = vec![vec![-1.0; cols]; capacity];
+    for (row, src) in rows.iter_mut().zip(bytes.chunks_exact(row_bytes)) {
+        for (value, chunk) in row.iter_mut().zip(src.chunks_exact(size_of::<f32>())) {
+            *value = f32::from_ne_bytes(chunk.try_into().unwrap());
+        }
+    }
+    validate_speculative_survival(&rows, records)?;
+    Ok(rows)
+}
+
+fn decode_readiness(bytes: &[u8], elapsed_ns: Option<u64>) -> Result<ReadinessIntervals> {
+    let sample = ReadinessIntervals::decode(bytes)?;
+    if elapsed_ns.is_some_and(|ns| sample.wait_ns() > ns) {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "readiness delay exceeds its enclosing CUDA interval",
+        ));
+    }
+    Ok(sample)
+}
+
+fn decode_logprob_position(
+    slice: &[u8],
+    expected: i64,
+    k: usize,
+    ids: &[u32],
+    fields: usize,
+) -> Result<TokenLogprobs> {
+    let int = |at: usize| {
+        let offset = at * size_of::<i32>();
+        i32::from_ne_bytes(slice[offset..offset + size_of::<i32>()].try_into().unwrap())
+    };
+    let float = |at| f32::from_bits(int(at) as u32);
+    if int(0) < 0 || i64::from(int(0)) != expected || float(1).is_nan() {
+        return Err("generated token is missing its raw logprob record".into());
+    }
+    let count = if ids.is_empty() { k } else { ids.len() };
+    if count > super::MAX_LOGPROB_TOKEN_IDS || 2 + 2 * count > fields {
+        return Err("generation logprob selection exceeds the copied width".into());
+    }
+    let mut value = TokenLogprobs {
+        token: int(0) as u32,
+        logprob: float(1),
+        top: Vec::with_capacity(count + usize::from(!ids.is_empty())),
+    };
+    for i in 0..count {
+        let id = int(super::LOGPROB_PAIR_FIELDS * (1 + i));
+        if id < 0 && ids.is_empty() {
+            break;
+        }
+        if id < 0 || (!ids.is_empty() && id as u32 != ids[i]) {
+            return Err("generation logprob ID does not match the requested selection".into());
+        }
+        let lp = float(super::LOGPROB_PAIR_FIELDS * (1 + i) + 1);
+        if lp.is_nan() {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "invalid generation logprob alternative",
+            ));
+        }
+        if ids.is_empty() && i > 0 {
+            let (previous, p) = value.top[i - 1];
+            if lp > p || (lp == p && id as u32 <= previous) {
+                return Err(Error::execution(
+                    ExecutionError::Completion,
+                    "generation logprob alternatives are not ordered",
+                ));
+            }
+        }
+        value.top.push((id as u32, lp));
+    }
+    if !ids.is_empty() && !ids.contains(&value.token) {
+        value.top.push((value.token, value.logprob));
+    }
+    Ok(value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_mapped_logprobs(
+    addr: usize,
+    cap: usize,
+    records: &[CompletionRecord],
+    k: usize,
+    fields: usize,
+    requested: LaneMask,
+    selections: &[Vec<u32>],
+    mapped_scratch: &mut Vec<u8>,
+) -> Result<Vec<Vec<Option<TokenLogprobs>>>> {
+    let token_capacity = records
+        .first()
+        .and_then(|r| r.vector.as_ref())
+        .map_or(DEFAULT_COMPLETION_TOKEN_CAPACITY, |v| v.tokens.len());
+    let frame_bytes = records.len() * token_capacity * fields * size_of::<i32>();
+    if !(1..=super::MAX_TOP_LOGPROBS).contains(&k)
+        || fields < 2 + 2 * k
+        || fields > super::LOGPROB_FIELDS
+        || !fields.is_multiple_of(2)
+        || frame_bytes > cap
+    {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "generation logprob frame extent mismatch",
+        ));
+    }
+    struct ActiveSpan {
+        slot: usize,
+        position: usize,
+        src_offset: usize,
+        packed_offset: usize,
+        nbytes: usize,
+        expected: i64,
+    }
+    let mut spans = Vec::new();
+    let mut total_packed = 0usize;
+    for (slot, record) in records
+        .iter()
+        .enumerate()
+        .filter(|(slot, r)| matches!(r.status, 1 | 2) && requested.contains(*slot))
+    {
+        let emitted = record
+            .vector
+            .as_ref()
+            .map_or(usize::from(record.token_id >= 0), |v| {
+                v.emitted_count as usize
+            });
+        if emitted > token_capacity {
+            return Err("generation logprob emitted count exceeds the frame".into());
+        }
+        let ids = selections.get(slot).map_or(&[][..], Vec::as_slice);
+        let count = if ids.is_empty() { k } else { ids.len() };
+        if count > super::MAX_LOGPROB_TOKEN_IDS || 2 + 2 * count > fields {
+            return Err("generation logprob selection exceeds the copied width".into());
+        }
+        let nbytes = (2 + 2 * count) * size_of::<i32>();
+        for position in 0..emitted {
+            let expected = record
+                .vector
+                .as_ref()
+                .map_or(record.token_id, |v| v.tokens[position]);
+            let src_offset = (slot * token_capacity + position) * fields * size_of::<i32>();
+            spans.push(ActiveSpan {
+                slot,
+                position,
+                src_offset,
+                packed_offset: total_packed,
+                nbytes,
+                expected,
+            });
+            total_packed += nbytes;
+        }
+    }
+    if spans.is_empty() {
+        return Ok((0..records.len())
+            .map(|_| vec![None; token_capacity])
+            .collect());
+    }
+    settle_mapped_and_decode(
+        ReadbackSite::CompletionLogprobs,
+        MappedSentinel::U32,
+        total_packed,
+        mapped_scratch,
+        |dst| {
+            for span in &spans {
+                // SAFETY: `span.src_offset + span.nbytes <= frame_bytes <= cap` and transfer completed.
+                unsafe {
+                    copy_from_mapped_volatile(
+                        (addr + span.src_offset) as *const u8,
+                        &mut dst[span.packed_offset..span.packed_offset + span.nbytes],
+                    );
+                }
+            }
+        },
+        |packed| {
+            let mut result: Vec<Vec<Option<TokenLogprobs>>> = (0..records.len())
+                .map(|_| vec![None; token_capacity])
+                .collect();
+            for span in &spans {
+                let ids = selections.get(span.slot).map_or(&[][..], Vec::as_slice);
+                let slice = &packed[span.packed_offset..span.packed_offset + span.nbytes];
+                let slice_fields = span.nbytes / size_of::<i32>();
+                result[span.slot][span.position] = Some(decode_logprob_position(
+                    slice,
+                    span.expected,
+                    k,
+                    ids,
+                    slice_fields,
+                )?);
+            }
+            Ok(result)
+        },
+    )
+}
+
 pub(super) fn decode_logprobs(
     bytes: &[u8],
     records: &[CompletionRecord],
@@ -2707,64 +3748,55 @@ pub(super) fn decode_logprobs(
         if count > token_capacity {
             return Err("generation logprob emitted count exceeds the frame".into());
         }
+        let ids = selections.get(slot).map_or(&[][..], Vec::as_slice);
         for position in 0..count {
             let start = (slot * token_capacity + position) * fields * size_of::<i32>();
-            let int = |at: usize| {
-                let offset = start + at * size_of::<i32>();
-                i32::from_ne_bytes(bytes[offset..offset + size_of::<i32>()].try_into().unwrap())
-            };
-            let float = |at| f32::from_bits(int(at) as u32);
+            let end = start + fields * size_of::<i32>();
             let expected = record
                 .vector.as_ref()
                 .map_or(record.token_id, |v| v.tokens[position]);
-            if int(0) < 0 || i64::from(int(0)) != expected || float(1).is_nan() {
-                return Err("generated token is missing its raw logprob record".into());
-            }
-            let ids = selections.get(slot).map_or(&[][..], Vec::as_slice);
-            let count = if ids.is_empty() { k } else { ids.len() };
-            if count > super::MAX_LOGPROB_TOKEN_IDS || 2 + 2 * count > fields {
-                return Err("generation logprob selection exceeds the copied width".into());
-            }
-            let mut value = TokenLogprobs {
-                token: int(0) as u32,
-                logprob: float(1),
-                top: Vec::with_capacity(count + usize::from(!ids.is_empty())),
-            };
-            for i in 0..count {
-                let id = int(super::LOGPROB_PAIR_FIELDS * (1 + i));
-                if id < 0 && ids.is_empty() {
-                    break;
-                }
-                if id < 0 || (!ids.is_empty() && id as u32 != ids[i]) {
-                    return Err(
-                        "generation logprob ID does not match the requested selection".into(),
-                    );
-                }
-                let lp = float(super::LOGPROB_PAIR_FIELDS * (1 + i) + 1);
-                if lp.is_nan() {
-                    return Err(Error::execution(
-                        ExecutionError::Completion,
-                        "invalid generation logprob alternative",
-                    ));
-                }
-                if ids.is_empty() && i > 0 {
-                    let (previous, p) = value.top[i - 1];
-                    if lp > p || (lp == p && id as u32 <= previous) {
-                        return Err(Error::execution(
-                            ExecutionError::Completion,
-                            "generation logprob alternatives are not ordered",
-                        ));
-                    }
-                }
-                value.top.push((id as u32, lp));
-            }
-            if !ids.is_empty() && !ids.contains(&value.token) {
-                value.top.push((value.token, value.logprob));
-            }
-            result[slot][position] = Some(value);
+            result[slot][position] = Some(decode_logprob_position(
+                &bytes[start..end],
+                expected,
+                k,
+                ids,
+                fields,
+            )?);
         }
     }
     Ok(result)
+}
+
+fn decode_prompt_logprobs_with_targets(
+    bytes: &[u8],
+    rows: usize,
+    targets: &[Option<i32>],
+) -> Result<Vec<Option<PromptLogprobs>>> {
+    let decoded = decode_prompt_logprobs(bytes, rows)?;
+    for (row_idx, (entry, expected)) in decoded.iter().zip(targets.iter()).enumerate() {
+        let Some(target) = *expected else {
+            continue;
+        };
+        if target < 0 {
+            if entry.is_some() {
+                return Err(Error::execution(
+                    ExecutionError::Completion,
+                    format!("prompt logprob row {row_idx} returned data for masked target"),
+                ));
+            }
+        } else if entry
+            .as_ref()
+            .is_none_or(|prompt| prompt.value.token != target as u32)
+        {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                format!(
+                    "prompt logprob row {row_idx} token does not match uploaded target {target}"
+                ),
+            ));
+        }
+    }
+    Ok(decoded)
 }
 
 pub(super) fn decode_prompt_logprobs(bytes: &[u8], rows: usize) -> Result<Vec<Option<PromptLogprobs>>> {
@@ -2967,11 +3999,14 @@ mod confidence_tests {
         {
             let model = Stream::open(context as usize, 0).unwrap();
             let copy = Stream::open(context as usize, 0).unwrap();
+            let recopy = copy.open_sibling().unwrap();
+            let recopy_event = recopy.event().unwrap();
+            let mut mapped_scratch = Vec::new();
             let mapped = model.mapped_host_buffer(BYTES).unwrap();
             let mapped_address = model.mapped_address(&mapped).unwrap();
             let mut input = model.host_buffer(BYTES).unwrap();
             for address in [mapped_address, device_output as usize] {
-                let confidence = Readback::new(&model, address, BYTES).unwrap();
+                let mut confidence = Readback::new(&model, address, BYTES).unwrap();
                 assert_eq!(
                     matches!(confidence, Readback::MappedHost { .. }),
                     address == mapped_address
@@ -3026,6 +4061,9 @@ mod confidence_tests {
                     input.bytes_mut().copy_from_slice(&values);
                     unsafe {
                         model.upload(source as usize, &input, 0, BYTES).unwrap();
+                        if confidence.prefill_mapped_contiguous(BYTES).unwrap() {
+                            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                        }
                     }
                     model.launch(executable as usize).unwrap();
                     model.record(&produced).unwrap();
@@ -3036,7 +4074,11 @@ mod confidence_tests {
                             copy.copy_batch(dst, src, sizes)
                         };
                         downloads
-                            .push_readback(&confidence, address, BYTES, &mut submit_downloads)
+                            .push_device_half(&mut confidence, 0, address, BYTES, &mut submit_downloads)
+                            .unwrap();
+                        downloads.flush(&mut submit_downloads).unwrap();
+                        downloads
+                            .push_device_half(&mut confidence, 1, address, BYTES, &mut submit_downloads)
                             .unwrap();
                         downloads.flush(&mut submit_downloads).unwrap();
                     }
@@ -3044,10 +4086,23 @@ mod confidence_tests {
                     while !transferred.completed().unwrap() {
                         std::thread::yield_now();
                     }
-                    // The transfer fence covers the mapped graph output as well
-                    // as the copied device output before either is read or reused.
-                    assert_eq!(unsafe { confidence.bytes() }, values);
+                    // The hardened settlement verifies both mapped and copied outputs.
+                    let settled = settle_contiguous_readback(
+                        &mut confidence,
+                        ReadbackSite::ProposalConfidence,
+                        MappedSentinel::U32,
+                        address,
+                        BYTES,
+                        &produced,
+                        &recopy,
+                        &recopy_event,
+                        &mut mapped_scratch,
+                        |bytes| Ok(bytes.to_vec()),
+                    )
+                    .unwrap();
+                    assert_eq!(settled, values);
                 }
+                recopy.synchronize().unwrap();
                 copy.synchronize().unwrap();
                 model.synchronize().unwrap();
                 unsafe {

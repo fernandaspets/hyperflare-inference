@@ -16,6 +16,7 @@ pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;
 mod rank_stream;
 mod ranks;
+pub(crate) mod readback;
 mod readiness;
 pub use readiness::{MAX_READINESS_INTERVALS, ReadinessIntervals};
 pub mod rendezvous;
