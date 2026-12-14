@@ -1872,6 +1872,28 @@ fn finish_narrow_escalation_to_wide(
     Ok(())
 }
 
+/// Effective per-rank `Worker` pending-queue drain limit for DP-EP.
+///
+/// Dual-catalog cores (`has_dual_ingress == true`) deliver Wide arrivals through
+/// `DualModeIngress::drain_wide_for_rank`, which enqueues directly into `worker.pending`.
+/// Wide-only cores (`dp_ep_narrow_max_fleet_concurrency == 0`, `has_dual_ingress == false`)
+/// deliver per-rank arrivals through the bounded `sync_channel(queue_capacity + max_active)`;
+/// matching `worker.queue_capacity` to that channel depth prevents `Worker::admit()` from
+/// throttling burst admission to `queue_capacity` requests per collective wave when
+/// `queue_capacity < max_active`.
+#[inline]
+fn dp_ep_worker_queue_capacity(
+    queue_capacity: usize,
+    max_active: usize,
+    has_dual_ingress: bool,
+) -> usize {
+    if has_dual_ingress {
+        queue_capacity
+    } else {
+        queue_capacity.saturating_add(max_active)
+    }
+}
+
 /// Builds a DP-EP rank worker with a detached admin command receiver and default awake sleep
 /// state. DP-EP runtimes run `run_dp_ep_rank` rather than `Worker::run`, and `ModelRuntime`
 /// rejects sleep, wake, and cache-reset admin calls with `AdmissionError::Feature` for DP-EP.
@@ -2620,6 +2642,11 @@ fn run_dp_ep_rank_thread(
             };
             *opened_store.lock().unwrap_or_else(|e| e.into_inner()) = host_store;
             let inputs = crate::model::Inputs::new(effective_config, executor.manifest())?;
+            let worker_queue_capacity = dp_ep_worker_queue_capacity(
+                queue_capacity,
+                effective_config.limits.max_active,
+                dual_ingress.is_some(),
+            );
             let mut worker = new_dp_ep_worker(
                 effective_config,
                 frontend,
@@ -2627,7 +2654,7 @@ fn run_dp_ep_rank_thread(
                 metrics,
                 scheduler,
                 receiver,
-                queue_capacity,
+                worker_queue_capacity,
             );
             worker.inputs = Some(inputs);
             worker.split_catalog = SplitCatalog::from_manifest(executor.manifest());
@@ -3410,8 +3437,12 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         if local_steps > 0 && (offered_prefill || offered_decode) {
             coordinator.wake_all();
         }
-        let downshift_status = worker.wide_downshift_rank_status()?;
         let narrow_lanes = coordinator.catalog().dp_ep_narrow_max_fleet_concurrency;
+        let downshift_status = if coordinator.catalog().is_dual_catalog() {
+            worker.wide_downshift_rank_status_for_cap(narrow_lanes)?
+        } else {
+            crate::execution::dp_ep::WideDownshiftRankStatus::default()
+        };
         if let Some(chain) = split_chain {
             let (active_grammar, active_decode) = pre_wave_split_chain_state(worker);
             chain.record_pre_wave(rank, active_grammar, active_decode);
@@ -26409,5 +26440,110 @@ pub(super) mod tests {
         // (where `retarget_split_verify` clamps constrained lanes to tokens=1).
         let tight = hetero_verifier_for_demand_capped(&ladder, 64, 32, 64, true).unwrap();
         assert_eq!(tight.packed_token_capacity, 64);
+    }
+
+    #[test]
+    fn wide_downshift_rank_status_for_cap_short_circuits_wide_only_and_above_narrow_cap() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(8);
+        let scheduler = configure_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+
+        // Idle rank: `cap == 0` (wide-only) returns default immediately without probing idle;
+        // `cap >= 1` reports idle for Narrow re-entry matching the uncapped helper.
+        assert_eq!(
+            worker.wide_downshift_rank_status_for_cap(0).unwrap(),
+            crate::execution::dp_ep::WideDownshiftRankStatus::default()
+        );
+        assert_eq!(
+            worker.wide_downshift_rank_status_for_cap(2).unwrap(),
+            worker.wide_downshift_rank_status().unwrap()
+        );
+        assert!(worker.wide_downshift_rank_status_for_cap(2).unwrap().rank_idle);
+
+        // Admit 3 active requests (exceeding `cap == 2`, within `cap == 4`).
+        let mut _streams = Vec::new();
+        for i in 0..3u32 {
+            let (inc, stream) = make_dual_incoming(
+                plain_prompt(vec![65 + i, 66 + i, 67 + i, 68 + i], 16, None),
+                metrics.clone(),
+            );
+            _streams.push(stream);
+            worker.pending.push_back(inc);
+        }
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 3);
+
+        // Above cap (`3 > 2`): short-circuits to non-idle, ineligible with exact `active_slots`.
+        let capped = worker.wide_downshift_rank_status_for_cap(2).unwrap();
+        assert!(!capped.rank_idle);
+        assert!(!capped.eligible);
+        assert_eq!(capped.active_slots, 3);
+        assert_eq!(capped.active_context_tokens, 0);
+        assert_eq!(capped.max_remaining_tokens, 0);
+
+        // Within cap (`3 <= 3`): matches the full uncapped scan verbatim.
+        assert_eq!(
+            worker.wide_downshift_rank_status_for_cap(3).unwrap(),
+            worker.wide_downshift_rank_status().unwrap()
+        );
+    }
+
+    #[test]
+    fn dp_ep_wide_only_worker_queue_capacity_admits_full_burst_without_wave_throttling() {
+        assert_eq!(dp_ep_worker_queue_capacity(16, 512, false), 528);
+        assert_eq!(dp_ep_worker_queue_capacity(16, 512, true), 16);
+        assert_eq!(dp_ep_worker_queue_capacity(2048, 512, false), 2560);
+
+        let (config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        let max_active = config.limits.max_active;
+        assert!(max_active >= 4);
+        let small_queue_capacity = 1usize;
+        let channel_cap = dp_ep_worker_queue_capacity(small_queue_capacity, max_active, false);
+        assert_eq!(channel_cap, small_queue_capacity + max_active);
+
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(channel_cap);
+        let scheduler = configure_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = new_dp_ep_worker(
+            &config,
+            &frontend,
+            &stop,
+            &metrics,
+            scheduler,
+            rx,
+            channel_cap,
+        );
+
+        let mut _streams = Vec::new();
+        for i in 0..max_active {
+            let (inc, stream) = make_dual_incoming(
+                plain_prompt(vec![65 + (i as u32 % 20), 66, 67, 68], 16, None),
+                metrics.clone(),
+            );
+            _streams.push(stream);
+            tx.try_send(vec![inc]).unwrap();
+        }
+        // One single `admit()` drains and admits the entire `max_active` burst instead of
+        // throttling to `small_queue_capacity = 1` request per collective wave.
+        assert!(matches!(
+            worker.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        assert_eq!(worker.active_count(), max_active);
+        assert!(worker.pending.is_empty());
     }
 }
