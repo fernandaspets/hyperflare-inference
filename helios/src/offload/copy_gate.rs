@@ -45,18 +45,20 @@ pub const PEER_GRAPH_GATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// offload batch (inbound H2D restore or pressure-promoted background unpin) is
 /// waiting before the gate yields one concurrent wave to waiting offload workers.
 ///
-/// Under `W`-rank single-host DP-EP (`CopyEngineGate::with_peer_callers_per_wave(W)`),
+/// Under `W`-rank multi-caller setups using [`CopyEngineGate::with_peer_callers_per_wave`],
 /// the effective budget scales to `4·W` admissions so uniform one-gated-graph-per-rank
-/// waves keep a 4-wave yield cadence.
+/// waves keep a 4-wave yield cadence. Single-host DP-EP runtimes use
+/// [`CopyEngineGate::for_dp_ep`] ([`DP_EP_MAX_PEER_STREAK_URGENT`]) instead.
 pub const MAX_PEER_STREAK_URGENT: usize = 4;
 
 /// Base consecutive peer-copy graph admissions while only opportunistic
 /// background offload batches (outbound D2H checkpoint capture without GPU cache
 /// unpin pressure) are waiting before yielding one bounded background wave.
 ///
-/// Under `W`-rank single-host DP-EP (`CopyEngineGate::with_peer_callers_per_wave(W)`),
+/// Under `W`-rank multi-caller setups using [`CopyEngineGate::with_peer_callers_per_wave`],
 /// the effective budget scales to `64·W` admissions so uniform one-gated-graph-per-rank
-/// waves keep a 64-wave yield cadence.
+/// waves keep a 64-wave yield cadence. Single-host DP-EP runtimes use
+/// [`CopyEngineGate::for_dp_ep`] ([`DP_EP_MAX_PEER_STREAK_BACKGROUND`]) instead.
 pub const MAX_PEER_STREAK_BACKGROUND: usize = 64;
 
 /// Maximum urgent offload waves or unqueued urgent admissions that may preempt a
@@ -67,8 +69,34 @@ pub const MAX_PEER_STREAK_BACKGROUND: usize = 64;
 pub const MAX_URGENT_WAVES_BEFORE_BACKGROUND: usize = 2;
 
 /// Maximum bytes transferred per gated background D2H Copy Engine batch quantum
-/// when [`CopyEngineGate`] is active, bounding per-wave PCIe drain stalls.
+/// when [`CopyEngineGate`] is active on tensor-parallel runtimes, bounding
+/// per-wave PCIe drain stalls.
 pub const GATED_BACKGROUND_BATCH_BYTES: usize = 4 << 20;
+
+/// Base consecutive peer-copy admissions per DP-EP rank while at least one urgent
+/// offload batch (inbound H2D restore or pressure-promoted background unpin) is
+/// waiting before [`CopyEngineGate::for_dp_ep`] yields one concurrent offload wave.
+///
+/// Under `W`-rank single-host DP-EP, the effective budget is `2·W` admissions:
+/// one split speculative wave (`SplitProposal` + `SplitVerify`, `2·W` admissions)
+/// or two single-graph waves (prefill or pure decode, `W` admissions each).
+pub const DP_EP_MAX_PEER_STREAK_URGENT: usize = 2;
+
+/// Base consecutive peer-copy admissions per DP-EP rank while only opportunistic
+/// background offload batches (outbound D2H checkpoint capture without GPU cache
+/// unpin pressure) are waiting before [`CopyEngineGate::for_dp_ep`] yields one
+/// bounded background wave.
+///
+/// Under `W`-rank single-host DP-EP, the effective budget is `8·W` admissions:
+/// four split speculative waves or eight single-graph waves (~0.8–2.0 s at high
+/// concurrency), tightening to `2·W` under GPU cache unpin pressure.
+pub const DP_EP_MAX_PEER_STREAK_BACKGROUND: usize = 8;
+
+/// Maximum bytes transferred per gated Copy Engine offload lease per rank on
+/// single-host DP-EP (`64 MiB`), amortizing multi-hundred-millisecond collective
+/// wave cadence across queued same-priority transfers while keeping PCIe Gen5
+/// drain pauses to a few milliseconds.
+pub const DP_EP_OFFLOAD_QUANTUM_BYTES: usize = 64 << 20;
 
 /// Scheduling priority of an offload Copy Engine batch at [`CopyEngineGate`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -415,6 +443,8 @@ pub struct CopyEngineGate {
     urgent_streak_limit: usize,
     background_streak_limit: usize,
     max_bg_deferrals: usize,
+    urgent_quantum_bytes: usize,
+    background_quantum_bytes: usize,
 }
 
 impl Default for CopyEngineGate {
@@ -445,6 +475,35 @@ impl CopyEngineGate {
         )
     }
 
+    /// Creates a gate tuned for single-host `local_ranks`-rank DP-EP serving, where
+    /// wide collective waves span hundreds of milliseconds and `local_ranks` independent
+    /// rank threads acquire [`PeerGraphGuard`] per graph submission.
+    ///
+    /// Uses [`DP_EP_MAX_PEER_STREAK_URGENT`] (`2·W`) and
+    /// [`DP_EP_MAX_PEER_STREAK_BACKGROUND`] (`8·W`) admission streaks alongside a
+    /// [`DP_EP_OFFLOAD_QUANTUM_BYTES`] (`64 MiB`) per-rank raw transfer quantum so
+    /// host prefix-cache restores and captures sustain throughput without starving
+    /// behind multi-hundred-millisecond waves or expanding the gate state machine.
+    pub fn for_dp_ep(local_ranks: usize) -> Self {
+        let scale = local_ranks.max(1);
+        Self::with_limits_and_quanta(
+            DP_EP_MAX_PEER_STREAK_URGENT.saturating_mul(scale),
+            DP_EP_MAX_PEER_STREAK_BACKGROUND.saturating_mul(scale),
+            MAX_URGENT_WAVES_BEFORE_BACKGROUND,
+            DP_EP_OFFLOAD_QUANTUM_BYTES,
+            DP_EP_OFFLOAD_QUANTUM_BYTES,
+        )
+    }
+
+    /// Maximum bytes a raw offload transfer worker may move under one
+    /// [`OffloadBatchGuard`] lease at `priority` before yielding the gate.
+    pub fn offload_quantum_bytes(&self, priority: OffloadPriority) -> usize {
+        match priority {
+            OffloadPriority::Urgent => self.urgent_quantum_bytes,
+            OffloadPriority::Background => self.background_quantum_bytes,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn streak_limits(&self) -> (usize, usize) {
         (self.urgent_streak_limit, self.background_streak_limit)
@@ -455,15 +514,35 @@ impl CopyEngineGate {
         background_streak_limit: usize,
         max_bg_deferrals: usize,
     ) -> Self {
+        Self::with_limits_and_quanta(
+            urgent_streak_limit,
+            background_streak_limit,
+            max_bg_deferrals,
+            crate::cuda::BATCH_BYTES,
+            GATED_BACKGROUND_BATCH_BYTES,
+        )
+    }
+
+    fn with_limits_and_quanta(
+        urgent_streak_limit: usize,
+        background_streak_limit: usize,
+        max_bg_deferrals: usize,
+        urgent_quantum_bytes: usize,
+        background_quantum_bytes: usize,
+    ) -> Self {
         debug_assert!(urgent_streak_limit > 0);
         debug_assert!(background_streak_limit >= urgent_streak_limit);
         debug_assert!(max_bg_deferrals > 0);
+        debug_assert!(urgent_quantum_bytes > 0);
+        debug_assert!(background_quantum_bytes > 0);
         Self {
             inner: Mutex::new(GateInner::default()),
             changed: Condvar::new(),
             urgent_streak_limit,
             background_streak_limit,
             max_bg_deferrals,
+            urgent_quantum_bytes,
+            background_quantum_bytes,
         }
     }
 
@@ -2155,5 +2234,96 @@ mod tests {
         let multi_gate = Arc::new(CopyEngineGate::with_peer_callers_per_wave(4));
         let multi_yields = run_shape(&multi_gate, 8, 65);
         assert_eq!(multi_yields, 32);
+    }
+
+    #[test]
+    fn for_dp_ep_tunes_wave_streaks_and_sixty_four_mib_quanta_without_altering_tp() {
+        let tp = CopyEngineGate::new();
+        assert_eq!(tp.streak_limits(), (MAX_PEER_STREAK_URGENT, MAX_PEER_STREAK_BACKGROUND));
+        assert_eq!(
+            tp.offload_quantum_bytes(OffloadPriority::Urgent),
+            crate::cuda::BATCH_BYTES
+        );
+        assert_eq!(
+            tp.offload_quantum_bytes(OffloadPriority::Background),
+            GATED_BACKGROUND_BATCH_BYTES
+        );
+
+        let dp1 = CopyEngineGate::for_dp_ep(0);
+        assert_eq!(
+            dp1.streak_limits(),
+            (DP_EP_MAX_PEER_STREAK_URGENT, DP_EP_MAX_PEER_STREAK_BACKGROUND)
+        );
+        let dp4 = CopyEngineGate::for_dp_ep(4);
+        assert_eq!(
+            dp4.streak_limits(),
+            (DP_EP_MAX_PEER_STREAK_URGENT * 4, DP_EP_MAX_PEER_STREAK_BACKGROUND * 4)
+        );
+        assert_eq!(
+            dp4.offload_quantum_bytes(OffloadPriority::Urgent),
+            DP_EP_OFFLOAD_QUANTUM_BYTES
+        );
+        assert_eq!(
+            dp4.offload_quantum_bytes(OffloadPriority::Background),
+            DP_EP_OFFLOAD_QUANTUM_BYTES
+        );
+        let dp8 = CopyEngineGate::for_dp_ep(8);
+        assert_eq!(
+            dp8.streak_limits(),
+            (DP_EP_MAX_PEER_STREAK_URGENT * 8, DP_EP_MAX_PEER_STREAK_BACKGROUND * 8)
+        );
+
+        let run_dp4_waves = |admissions_per_wave: usize,
+                             waves: usize,
+                             priority: OffloadPriority,
+                             bg_urgent: bool|
+         -> usize {
+            let gate = Arc::new(CopyEngineGate::for_dp_ep(4));
+            if bg_urgent {
+                gate.set_background_urgent(true);
+            }
+            let mut yields = 0usize;
+            for _ in 0..waves {
+                let mut guards = Vec::with_capacity(admissions_per_wave);
+                for _ in 0..admissions_per_wave {
+                    guards.push(gate.enter_peer_graph().unwrap());
+                }
+                {
+                    let mut inner = gate.inner.lock().unwrap();
+                    if inner.state.urgent_waiting + inner.state.background_waiting == 0 {
+                        inner.state.inc_waiting(priority);
+                    }
+                }
+                drop(guards);
+                let mut inner = gate.inner.lock().unwrap();
+                let armed_turn = match priority {
+                    OffloadPriority::Urgent => Turn::UrgentOffload,
+                    OffloadPriority::Background => Turn::BackgroundOffload,
+                };
+                if inner.state.turn == armed_turn && inner.state.offload_wave_remaining > 0 {
+                    yields += 1;
+                    inner.state.dec_waiting(priority);
+                    inner.state.take_offload_lease(priority, gate.max_bg_deferrals);
+                    inner.state.exit_offload(priority, gate.max_bg_deferrals);
+                    inner.state.inc_waiting(priority);
+                }
+            }
+            yields
+        };
+
+        // Split speculative DP4-EP4 waves (8 peer admissions/wave):
+        // wave 1 registers waiter after enter_peer, then waves 2..=33 (32 waves) count:
+        // - Urgent (limit 8): yields every 1 split wave -> 32 yields.
+        // - Background (limit 32): yields every 4 split waves -> 8 yields (vs 1 on un-tuned 256).
+        // - Background under unpin pressure (limit 8): yields every 1 split wave -> 32 yields.
+        assert_eq!(run_dp4_waves(8, 33, OffloadPriority::Urgent, false), 32);
+        assert_eq!(run_dp4_waves(8, 33, OffloadPriority::Background, false), 8);
+        assert_eq!(run_dp4_waves(8, 33, OffloadPriority::Background, true), 32);
+
+        // Single-graph DP4-EP4 waves (prefill or pure decode, 4 peer admissions/wave):
+        // - Urgent (limit 8): yields every 2 waves -> 16 yields over 32 counted waves.
+        // - Background (limit 32): yields every 8 waves -> 4 yields over 32 counted waves.
+        assert_eq!(run_dp4_waves(4, 33, OffloadPriority::Urgent, false), 16);
+        assert_eq!(run_dp4_waves(4, 33, OffloadPriority::Background, false), 4);
     }
 }
