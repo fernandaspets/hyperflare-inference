@@ -7829,10 +7829,34 @@ impl<'a> Worker<'a> {
 
     /// Computes this rank's Wide-mode eligibility snapshot for sustained low-occupancy
     /// mid-wave `Wide -> Narrow` downshift.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn wide_downshift_rank_status(
         &self,
     ) -> Result<crate::execution::dp_ep::WideDownshiftRankStatus> {
+        self.wide_downshift_rank_status_for_cap(usize::MAX)
+    }
+
+    /// Computes this rank's Wide-mode eligibility snapshot for mid-wave `Wide -> Narrow`
+    /// downshift, short-circuiting `plan_rank_local()` and the active-slot scan whenever
+    /// `max_eligible_active == 0` (wide-only DP-EP) or `active_slots > max_eligible_active`
+    /// (where fleet occupancy already exceeds the Narrow ceiling).
+    pub(super) fn wide_downshift_rank_status_for_cap(
+        &self,
+        max_eligible_active: usize,
+    ) -> Result<crate::execution::dp_ep::WideDownshiftRankStatus> {
+        if max_eligible_active == 0 {
+            return Ok(crate::execution::dp_ep::WideDownshiftRankStatus::default());
+        }
         let active_slots = self.active_count();
+        if active_slots > max_eligible_active {
+            return Ok(crate::execution::dp_ep::WideDownshiftRankStatus {
+                rank_idle: false,
+                active_slots,
+                active_context_tokens: 0,
+                max_remaining_tokens: 0,
+                eligible: false,
+            });
+        }
         let rank_idle = active_slots == 0
             && self.parked.is_empty()
             && self.pending.is_empty()
