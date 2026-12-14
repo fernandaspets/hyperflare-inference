@@ -342,7 +342,7 @@ fn completed(status: i64) -> FrameCompletion {
         status,
         error_code: 0,
         reserved: 0,
-        vector: Some(super::super::TokenVector { tokens: vec![-1; 16], ..Default::default() }),
+        vector: Some(super::super::TokenVector { tokens: vec![-1; 16].into(), ..Default::default() }),
     };
     FrameCompletion {
         logprobs: None,
@@ -406,7 +406,7 @@ fn speculative_survival_is_optional_and_validated_per_rank_without_numeric_conse
     for record in root.records.iter_mut() {
         record.vector = Some(crate::execution::TokenVector {
             emitted_count: 1, offered_drafts: 3, accepted_drafts: 0, verification_width: 4,
-            tokens: vec![-1; 16],
+            tokens: vec![-1; 16].into(),
             ..Default::default()
         });
     }
@@ -891,7 +891,7 @@ mod coordinator_tests {
     fn ok_completion(manifest: &ExecutionManifest, fence: Fence, graph: usize) -> FrameCompletion {
         let empty_vector = (manifest.completion_token_capacity > 0).then(|| {
             crate::execution::TokenVector {
-                tokens: vec![-1; manifest.completion_token_capacity],
+                tokens: vec![-1; manifest.completion_token_capacity].into(),
                 ..Default::default()
             }
         });
@@ -906,7 +906,7 @@ mod coordinator_tests {
             tokens[0] = 42;
             crate::execution::TokenVector {
                 emitted_count: 1,
-                tokens,
+                tokens: tokens.into(),
                 ..Default::default()
             }
         });

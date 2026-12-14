@@ -10299,7 +10299,7 @@ mod tests {
                 accepted_drafts: 2,
                 draft_cache_consumed: 3,
                 verification_width: 4,
-                tokens: vec![4, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                tokens: vec![4, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1].into(),
                 ..Default::default()
             }),
             ..Default::default()

@@ -23,7 +23,7 @@ fn completion_vector_validation_is_safe_and_sound() {
         model_reserved: kani::any(),
         draft_cache_consumed: kani::any(),
         verification_width: kani::any(),
-        tokens,
+        tokens: tokens.into(),
     };
     let mut record = CompletionRecord {
         status: kani::any(),
@@ -109,7 +109,7 @@ fn well_formed_completion_vectors_are_accepted() {
             accepted_drafts: i64::from(accepted),
             copy_offered_mask: copy_mask,
             verification_width: i64::from(width),
-            tokens,
+            tokens: tokens.into(),
             model_reserved: -1,
             draft_cache_consumed: 0,
         }),
@@ -147,7 +147,7 @@ fn completion_copy_mask_boundary_matches_signed_mask_domain() {
             model_reserved: -1,
             draft_cache_consumed: 0,
             verification_width: offered + 1,
-            tokens,
+            tokens: tokens.into(),
         }),
         ..Default::default()
     };

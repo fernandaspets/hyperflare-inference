@@ -2853,7 +2853,7 @@ mod tests {
                     accepted_drafts: 5,
                     offered_drafts: 5,
                     verification_width: 6,
-                    tokens: emit_tokens.to_vec(),
+                    tokens: emit_tokens.into(),
                     ..TokenVector::default()
                 }),
             };

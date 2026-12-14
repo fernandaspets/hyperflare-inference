@@ -39,8 +39,9 @@ mod worker;
 pub use parallel::{TensorParallelExecutor, serve_rank, serve_rank_with_sleep};
 pub(crate) use ranks::RankExecutor;
 pub use transport::{
-    CompletionRecord, ExecutionTiming, FrameCompletion, GraphExecutor, PromptLogprobs, TokenLogprobs,
-    TokenVector, Upload,
+    CompletionRecord, ExecutionTiming, FrameCompletion, GraphExecutor,
+    INLINE_COMPLETION_TOKEN_CAPACITY, PromptLogprobs, TokenLogprobs, TokenSlots, TokenVector,
+    Upload,
 };
 pub use worker::{ExecutionWorker, OwnedUpload};
 

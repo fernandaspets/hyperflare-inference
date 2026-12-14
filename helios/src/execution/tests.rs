@@ -483,7 +483,7 @@ fn vector_parser_rejects_counts_tails_and_stale_epochs_without_cuda() {
         model_reserved: 65,
         draft_cache_consumed: 66,
         verification_width: 8,
-        tokens: vec![-1; 16],
+        tokens: vec![-1; 16].into(),
         ..Default::default()
     };
     vector.tokens[..3].copy_from_slice(&[40, 41, 42]);
@@ -906,13 +906,13 @@ fn old_execution_manifests_serve_without_logprob_outputs_and_partial_declaration
 
 #[test]
 fn logprob_readback_uses_only_emitted_positions_and_validates_chosen_ids() {
-    let mut records = vec![CompletionRecord { vector: Some(TokenVector { tokens: vec![-1; 16], ..Default::default() }), ..Default::default() }; 4];
+    let mut records = vec![CompletionRecord { vector: Some(TokenVector { tokens: vec![-1; 16].into(), ..Default::default() }), ..Default::default() }; 4];
     records[2] = CompletionRecord {
         generation: 9, submission_sequence: 7, consumed_tokens: 3,
         generated_tokens: 2, token_id: 8, status: 1,
         vector: Some(TokenVector {
             emitted_count: 2, offered_drafts: 1, accepted_drafts: 1, verification_width: 2,
-            tokens: vec![7, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1], ..Default::default()
+            tokens: vec![7, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1].into(), ..Default::default()
         }),
         ..Default::default()
     };
@@ -1023,7 +1023,7 @@ fn prompt_catalog_storage_and_bindings_are_validated_together() {
 
 #[test]
 fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
-    let mut vector = TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() };
+    let mut vector = TokenVector { verification_width: 6, tokens: vec![-1; 16].into(), ..Default::default() };
     vector.offered_drafts = 1;
     let record = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(vector), ..Default::default() };
@@ -1047,7 +1047,7 @@ fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
 #[test]
 fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload() {
     let active = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
-        token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() }),
+        token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16].into(), ..Default::default() }),
         ..Default::default() };
     let mut root = FrameCompletion { speculative_survival: None, packed_grammar_drafts: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![active.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
@@ -1074,7 +1074,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
 fn explicit_logprob_decoding_preserves_order_appends_sample_and_honors_pitch() {
     for count in [1, 20, 21, 127, 128] {
         for fields in [2 + 2 * count.max(MAX_TOP_LOGPROBS), LOGPROB_FIELDS] {
-            let mut records = vec![CompletionRecord { vector: Some(TokenVector { tokens: vec![-1; 16], ..Default::default() }), ..Default::default() }; 2];
+            let mut records = vec![CompletionRecord { vector: Some(TokenVector { tokens: vec![-1; 16].into(), ..Default::default() }), ..Default::default() }; 2];
             records[1].status = 1;
             records[1].token_id = 999;
             records[1].vector.as_mut().unwrap().emitted_count = 1;
@@ -1244,7 +1244,7 @@ fn core_sized_completion_records_roundtrip_without_a_fixed_depth_ceiling() {
             generated_tokens: capacity as i64, token_id: *tokens.last().unwrap(), status: 1,
             vector: Some(TokenVector { emitted_count: capacity as i64, offered_drafts: capacity as i64 - 1,
                 accepted_drafts: capacity as i64 - 1, copy_offered_mask: 0,
-                verification_width: capacity as i64, tokens, ..Default::default() }), ..Default::default() };
+                verification_width: capacity as i64, tokens: tokens.into(), ..Default::default() }), ..Default::default() };
         let fields = COMPLETION_METADATA_FIELDS + capacity;
         let bytes: Vec<_> = record.fields().into_iter().flat_map(i64::to_le_bytes).collect();
         let decoded = transport::decode_records(&bytes, Fence(2), 1, fields).unwrap();
@@ -1286,7 +1286,7 @@ fn core_sized_completion_records_roundtrip_without_a_fixed_depth_ceiling() {
 fn core_sized_logprobs_and_survival_decode_active_and_padding_rows() {
     for capacity in [1usize, 8, 16, 33, 65] {
         let mut records = vec![CompletionRecord { vector: Some(TokenVector {
-            tokens: vec![-1; capacity], ..Default::default() }), ..Default::default() }; 2];
+            tokens: vec![-1; capacity].into(), ..Default::default() }), ..Default::default() }; 2];
         records[1].status = 1;
         records[1].token_id = 42;
         let vector = records[1].vector.as_mut().unwrap();
@@ -1778,7 +1778,7 @@ fn split_proposal_skips_stale_completion_records_while_non_proposal_rejects_them
             model_reserved: -1,
             draft_cache_consumed: 0,
             verification_width: 1,
-            tokens: vec![-1; token_capacity],
+            tokens: vec![-1; token_capacity].into(),
         }),
         ..Default::default()
     };

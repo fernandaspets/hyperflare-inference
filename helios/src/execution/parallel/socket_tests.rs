@@ -216,7 +216,7 @@ fn default_completion(
             offered_drafts: 0,
             accepted_drafts: 0,
             verification_width: 1,
-            tokens,
+            tokens: tokens.into(),
             ..Default::default()
         })
     } else {
