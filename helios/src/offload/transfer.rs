@@ -529,6 +529,50 @@ pub(super) fn copy_batch_limit(direction: Direction, gated: bool) -> usize {
     }
 }
 
+/// Per-`copy_batch` byte limit for raw DMA transfers, bounded by both the
+/// attached [`super::CopyEngineGate`]'s priority quantum and CUDA's
+/// [`BATCH_BYTES`] validation cap.
+pub(super) fn raw_copy_batch_limit(
+    direction: Direction,
+    copy_gate: Option<&super::CopyEngineGate>,
+) -> usize {
+    match copy_gate {
+        Some(gate) => gate
+            .offload_quantum_bytes(offload_priority(direction))
+            .min(BATCH_BYTES)
+            .max(1),
+        None => BATCH_BYTES,
+    }
+}
+
+/// Maximum raw DMA bytes transferred under one [`super::copy_gate::OffloadBatchGuard`]
+/// lease before releasing the gate back to waiting peer-copy graphs.
+fn offload_lease_quantum_bytes(
+    direction: Direction,
+    copy_gate: &super::CopyEngineGate,
+) -> usize {
+    copy_gate
+        .offload_quantum_bytes(offload_priority(direction))
+        .max(1)
+}
+
+/// Estimated raw DMA footprint of `job` for lease-quantum coalescing.
+///
+/// Exact for local and shared DP-EP slab copies; conservative upper bound for
+/// replicated remote-pool reads so a coalesced lease never exceeds its quantum.
+fn raw_job_bytes(page_record_bytes: u64, row_bytes: u64, job: &Job) -> usize {
+    let pages = job
+        .pages
+        .len()
+        .saturating_mul(page_record_bytes.min(usize::MAX as u64) as usize);
+    let row = if job.row.is_some() {
+        row_bytes.min(usize::MAX as u64) as usize
+    } else {
+        0
+    };
+    pages.saturating_add(row)
+}
+
 /// Lower scheduling priority where the host permits it.
 fn lower_priority() {
     crate::os::lower_priority(NICE);
@@ -724,7 +768,7 @@ impl RankWorker {
                 )
             })
             .transpose()?;
-        let min_batch_limit = copy_batch_limit(Direction::Out, copy_gate.is_some()) as u64;
+        let min_batch_limit = raw_copy_batch_limit(Direction::Out, copy_gate.as_deref()) as u64;
         let chunks = |bytes: u64| bytes.div_ceil(min_batch_limit) as usize;
         let window = geometry
             .planes
@@ -777,7 +821,7 @@ impl RankWorker {
                     window,
                 );
         }
-        let batch_limit = copy_batch_limit(job.direction, copy_gate.is_some());
+        let batch_limit = raw_copy_batch_limit(job.direction, copy_gate.map(|g| g.gate));
         expand_with_limit_and_resolver(
             &self.geometry,
             &self.layout,
@@ -816,6 +860,94 @@ impl RankWorker {
         Ok(bytes)
     }
 
+    /// Execute one raw (non-codec) transfer job under an optional held
+    /// [`super::copy_gate::OffloadBatchGuard`] lease, keeping every lease
+    /// bounded to `quantum` bytes and synchronizing the stream before return
+    /// (and draining before releasing the lease on error).
+    fn run_raw_coalesced<'g>(
+        &mut self,
+        job: &Job,
+        gate: &'g super::CopyEngineGate,
+        lease: &mut Option<super::copy_gate::OffloadBatchGuard<'g>>,
+        leased_bytes: &mut usize,
+        quantum: usize,
+        gate_wait: &mut Duration,
+    ) -> Result<u64> {
+        let batch_limit = raw_copy_batch_limit(job.direction, Some(gate));
+        expand_with_limit_and_resolver(
+            &self.geometry,
+            &self.layout,
+            self.part.as_ref(),
+            self.row_resolver.as_deref(),
+            job,
+            batch_limit,
+            &mut self.descriptors,
+        )?;
+        if self.descriptors.is_empty() {
+            return Ok(0);
+        }
+        let priority = offload_priority(job.direction);
+        let mut start = 0;
+        let mut bytes = 0u64;
+        let result = (|| -> Result<u64> {
+            while start < self.descriptors.len() {
+                let end = batch_end_with_limit(&self.descriptors, start, batch_limit);
+                if end == start {
+                    return Err(invalid("copy descriptor exceeds the batch byte limit"));
+                }
+                self.destinations.clear();
+                self.sources.clear();
+                self.sizes.clear();
+                let mut chunk_bytes = 0usize;
+                for descriptor in &self.descriptors[start..end] {
+                    self.destinations.push(descriptor.destination);
+                    self.sources.push(descriptor.source);
+                    self.sizes.push(descriptor.bytes);
+                    chunk_bytes = chunk_bytes.saturating_add(descriptor.bytes);
+                }
+                if lease.is_some()
+                    && *leased_bytes > 0
+                    && leased_bytes.saturating_add(chunk_bytes) > quantum
+                {
+                    self.stream.record(&self.event)?;
+                    self.event.synchronize()?;
+                    *lease = None;
+                    *leased_bytes = 0;
+                }
+                if lease.is_none() {
+                    let wait_started = Instant::now();
+                    let guard = gate
+                        .enter_offload_batch(priority)
+                        .map_err(|e| invalid(e.to_string()))?;
+                    *gate_wait = gate_wait.saturating_add(wait_started.elapsed());
+                    *lease = Some(guard);
+                    *leased_bytes = 0;
+                }
+                // SAFETY: Device ranges lie inside the rank's cache allocations by
+                // the id checks in `expand`, and the submitting store keeps every
+                // slab mapped, registered, and unchanged until this job's reply.
+                unsafe {
+                    self.stream
+                        .copy_batch(&self.destinations, &self.sources, &self.sizes)?;
+                }
+                *leased_bytes = leased_bytes.saturating_add(chunk_bytes);
+                bytes += chunk_bytes as u64;
+                start = end;
+            }
+            self.stream.record(&self.event)?;
+            self.event.synchronize()?;
+            Ok(bytes)
+        })();
+        if result.is_err() {
+            // Drain GPU transfers before releasing the CopyEngineGate lease so
+            // failed work cannot overlap subsequent peer-copy CUDA graphs.
+            self.drain();
+            *lease = None;
+            *leased_bytes = 0;
+        }
+        result
+    }
+
     /// Wait for every copy issued so far, sleeping on the blocking event where
     /// it can be recorded and spinning on the stream otherwise.
     fn drain(&self) {
@@ -825,26 +957,185 @@ impl RankWorker {
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
         let rank = self.rank;
         let copy_gate = self.copy_gate.take();
-        serve_jobs(rank, copy_gate, jobs, replies, |job, gate| {
-            match self.run(job, gate) {
-                Ok(bytes) => (Ok(()), bytes),
-                Err(error) => {
-                    // Drain the stream before reporting, so destination ids
-                    // are quiescent when the caller frees them.
-                    self.drain();
-                    (Err(error), 0)
-                }
-            }
-        });
+        let page_record_bytes = self.geometry.page_record_bytes();
+        let row_bytes = self.geometry.row.unit_bytes;
+        serve_jobs_with_coalescing(
+            rank,
+            copy_gate.as_deref(),
+            page_record_bytes,
+            row_bytes,
+            jobs,
+            replies,
+            |job, gate| match gate {
+                JobGate::Single(timed_gate) => match self.run(job, timed_gate) {
+                    Ok(bytes) => (Ok(()), bytes),
+                    Err(error) => {
+                        // Drain the stream before reporting, so destination ids
+                        // are quiescent when the caller frees them.
+                        self.drain();
+                        (Err(error), 0)
+                    }
+                },
+                JobGate::Coalesced {
+                    gate,
+                    lease,
+                    leased_bytes,
+                    quantum,
+                    gate_wait,
+                } => match self.run_raw_coalesced(
+                    job,
+                    gate,
+                    lease,
+                    leased_bytes,
+                    quantum,
+                    gate_wait,
+                ) {
+                    Ok(bytes) => (Ok(()), bytes),
+                    Err(error) => (Err(error), 0),
+                },
+            },
+        );
         self.drain();
     }
+}
+
+/// Gate coordination mode handed to one transfer job by [`serve_jobs_with_coalescing`].
+enum JobGate<'g, 'a> {
+    /// Standard single-job path (ungated, compressed codec, or TP quantum `<= BATCH_BYTES`).
+    Single(Option<&'a TimedGate<'g>>),
+    /// Coalesced raw-DMA path carrying a bounded-quantum [`super::copy_gate::OffloadBatchGuard`]
+    /// across consecutive queued same-priority jobs.
+    Coalesced {
+        gate: &'g super::CopyEngineGate,
+        lease: &'a mut Option<super::copy_gate::OffloadBatchGuard<'g>>,
+        leased_bytes: &'a mut usize,
+        quantum: usize,
+        gate_wait: &'a mut Duration,
+    },
 }
 
 /// Worker loop shared by production [`RankWorker::serve`] and CPU tests.
 ///
 /// Measures active per-rank execution time starting after `job` is dequeued
 /// from `jobs` and ending before sending [`RankReply`], subtracting any time
-/// spent blocked in [`TimedGate::enter_offload_batch`].
+/// spent blocked in [`TimedGate::enter_offload_batch`] (or coalesced lease
+/// acquisition). When the attached [`super::CopyEngineGate`] configures a
+/// per-turn quantum above [`BATCH_BYTES`] (DP-EP), consecutive queued raw
+/// same-priority jobs share one bounded [`super::copy_gate::OffloadBatchGuard`]
+/// lease up to `quantum` bytes without reordering or mixing priorities.
+fn serve_jobs_with_coalescing<'g, F>(
+    rank: usize,
+    copy_gate: Option<&'g super::CopyEngineGate>,
+    page_record_bytes: u64,
+    row_bytes: u64,
+    jobs: Receiver<Job>,
+    replies: Sender<RankReply>,
+    mut execute: F,
+) where
+    F: FnMut(&Job, JobGate<'g, '_>) -> (Result<()>, u64),
+{
+    let mut peeked: Option<Job> = None;
+    loop {
+        let job = match peeked.take() {
+            Some(job) => job,
+            None => match jobs.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+        };
+        let can_coalesce = copy_gate.is_some_and(|gate| {
+            job.codec.is_none() && offload_lease_quantum_bytes(job.direction, gate) > BATCH_BYTES
+        });
+        if !can_coalesce {
+            let timed_gate = copy_gate.map(TimedGate::new);
+            let started = Instant::now();
+            let (result, bytes) = execute(&job, JobGate::Single(timed_gate.as_ref()));
+            let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
+            let active_elapsed = started.elapsed().saturating_sub(gate_wait);
+            if replies
+                .send(RankReply {
+                    id: job.id,
+                    window: job.window,
+                    rank,
+                    result,
+                    bytes,
+                    active_elapsed,
+                })
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        let gate = copy_gate.expect("checked above");
+        let priority = offload_priority(job.direction);
+        let quantum = offload_lease_quantum_bytes(job.direction, gate);
+        let mut lease: Option<super::copy_gate::OffloadBatchGuard<'g>> = None;
+        let mut leased_bytes: usize = 0;
+        let mut current = job;
+        let mut channel_closed = false;
+        loop {
+            let started = Instant::now();
+            let mut gate_wait = Duration::ZERO;
+            let (result, bytes) = execute(
+                &current,
+                JobGate::Coalesced {
+                    gate,
+                    lease: &mut lease,
+                    leased_bytes: &mut leased_bytes,
+                    quantum,
+                    gate_wait: &mut gate_wait,
+                },
+            );
+            let active_elapsed = started.elapsed().saturating_sub(gate_wait);
+            let failed = result.is_err();
+            if replies
+                .send(RankReply {
+                    id: current.id,
+                    window: current.window,
+                    rank,
+                    result,
+                    bytes,
+                    active_elapsed,
+                })
+                .is_err()
+            {
+                drop(lease);
+                return;
+            }
+            if failed || lease.is_none() || leased_bytes >= quantum || gate.is_poisoned() {
+                break;
+            }
+            match jobs.try_recv() {
+                Ok(next) => {
+                    let next_bytes = raw_job_bytes(page_record_bytes, row_bytes, &next);
+                    if next.codec.is_none()
+                        && offload_priority(next.direction) == priority
+                        && leased_bytes.saturating_add(next_bytes) <= quantum
+                    {
+                        current = next;
+                    } else {
+                        peeked = Some(next);
+                        break;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    channel_closed = true;
+                    break;
+                }
+            }
+        }
+        drop(lease);
+        if channel_closed && peeked.is_none() {
+            break;
+        }
+    }
+}
+
+/// Legacy single-job wrapper retained for CPU unit tests exercising non-coalesced paths.
+#[cfg(test)]
 fn serve_jobs<F>(
     rank: usize,
     copy_gate: Option<Arc<super::CopyEngineGate>>,
@@ -3667,6 +3958,302 @@ mod tests {
                 "BENCH_OFFLOAD_TRANSFER_W{n_pages} expand_warm_ns={warm_ns:.1} expand_fresh_ns={fresh_ns:.1} chk=({chk},{fresh_chk})"
             );
         }
+    }
+
+    #[test]
+    fn raw_copy_batch_limit_respects_tp_and_dp_ep_gate_quanta() {
+        let tp_gate = crate::offload::CopyEngineGate::new();
+        let dp_ep_gate = crate::offload::CopyEngineGate::for_dp_ep(4);
+
+        assert_eq!(raw_copy_batch_limit(Direction::Out, None), BATCH_BYTES);
+        assert_eq!(raw_copy_batch_limit(Direction::In, None), BATCH_BYTES);
+        assert_eq!(
+            raw_copy_batch_limit(Direction::Out, Some(&tp_gate)),
+            crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES
+        );
+        assert_eq!(
+            raw_copy_batch_limit(Direction::In, Some(&tp_gate)),
+            BATCH_BYTES
+        );
+        assert_eq!(
+            raw_copy_batch_limit(Direction::Out, Some(&dp_ep_gate)),
+            BATCH_BYTES
+        );
+        assert_eq!(
+            raw_copy_batch_limit(Direction::In, Some(&dp_ep_gate)),
+            BATCH_BYTES
+        );
+    }
+
+    #[test]
+    fn dp_ep_coalesced_serve_loop_packs_same_priority_burst_and_enforces_quantum_and_priority_boundaries()
+    {
+        use std::sync::Mutex;
+
+        let gate = Arc::new(crate::offload::CopyEngineGate::for_dp_ep(4));
+        let page_bytes: u64 = 1 << 20;
+        let row_bytes: u64 = 0;
+        let (tx, rx) = mpsc::sync_channel::<Job>(32);
+        let (reply_tx, reply_rx) = mpsc::channel::<RankReply>();
+
+        // Record (lease_id, priority, job_id, lease_bytes_after) for every executed job.
+        let trace = Arc::new(Mutex::new(Vec::<(usize, crate::offload::OffloadPriority, u64, usize)>::new()));
+        let trace_worker = Arc::clone(&trace);
+        let gate_worker = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            let mut lease_seq = 0usize;
+            serve_jobs_with_coalescing(
+                0,
+                Some(gate_worker.as_ref()),
+                page_bytes,
+                row_bytes,
+                rx,
+                reply_tx,
+                |job, job_gate| match job_gate {
+                    JobGate::Coalesced {
+                        gate,
+                        lease,
+                        leased_bytes,
+                        quantum,
+                        gate_wait,
+                    } => {
+                        let bytes = raw_job_bytes(page_bytes, row_bytes, job);
+                        let priority = offload_priority(job.direction);
+                        if lease.is_some()
+                            && *leased_bytes > 0
+                            && leased_bytes.saturating_add(bytes) > quantum
+                        {
+                            *lease = None;
+                            *leased_bytes = 0;
+                        }
+                        if lease.is_none() {
+                            let wait_started = Instant::now();
+                            match gate.enter_offload_batch(priority) {
+                                Ok(guard) => {
+                                    *gate_wait = gate_wait.saturating_add(wait_started.elapsed());
+                                    *lease = Some(guard);
+                                    *leased_bytes = 0;
+                                    lease_seq += 1;
+                                }
+                                Err(err) => return (Err(invalid(err.to_string())), 0),
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        *leased_bytes = leased_bytes.saturating_add(bytes);
+                        trace_worker.lock().unwrap().push((
+                            lease_seq,
+                            priority,
+                            job.id.0,
+                            *leased_bytes,
+                        ));
+                        (Ok(()), bytes as u64)
+                    }
+                    JobGate::Single(_) => panic!("expected coalesced path for DP-EP gate"),
+                },
+            );
+        });
+
+        let make_8mib_job = |id: u64, direction: Direction| {
+            let mut j = job(direction);
+            j.id = JobId(id);
+            j.window = 0;
+            j.pages = (0..8)
+                .map(|i| (PageId(i), 0x1000 + (i as usize) * 0x1000))
+                .collect();
+            j.row = None;
+            j
+        };
+
+        // Block the gate while queueing 10 Urgent (80 MiB total), 1 Background (8 MiB),
+        // and 1 Urgent (8 MiB), then drop the sender to verify peeked jobs still drain on disconnect.
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        for id in 1..=10 {
+            tx.send(make_8mib_job(id, Direction::In)).unwrap();
+        }
+        tx.send(make_8mib_job(11, Direction::Out)).unwrap();
+        tx.send(make_8mib_job(12, Direction::In)).unwrap();
+        drop(tx);
+
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        let hold = Duration::from_millis(80);
+        std::thread::sleep(hold);
+        drop(peer_guard);
+        worker.join().unwrap();
+
+        let replies: Vec<RankReply> = reply_rx.iter().collect();
+        assert_eq!(replies.len(), 12, "all 12 queued jobs must reply before disconnect");
+        for (idx, reply) in replies.iter().enumerate() {
+            assert!(reply.result.is_ok(), "job {} failed: {:?}", reply.id.0, reply.result);
+            assert_eq!(reply.id.0, (idx + 1) as u64, "FIFO reply order must hold");
+            assert_eq!(reply.bytes, 8 << 20);
+            assert!(
+                reply.active_elapsed < hold,
+                "job {} active_elapsed {:?} should exclude peer hold {:?}",
+                reply.id.0,
+                reply.active_elapsed,
+                hold
+            );
+        }
+
+        let log = trace.lock().unwrap();
+        assert_eq!(log.len(), 12);
+        // Lease 1: jobs 1..=8 (64 MiB == DP_EP_OFFLOAD_QUANTUM_BYTES)
+        for (i, &(lease_id, prio, job_id, leased)) in log[0..8].iter().enumerate() {
+            assert_eq!(lease_id, 1);
+            assert_eq!(prio, crate::offload::OffloadPriority::Urgent);
+            assert_eq!(job_id, (i + 1) as u64);
+            assert_eq!(leased, (i + 1) * (8 << 20));
+        }
+        // Lease 2: jobs 9..=10 (16 MiB), then stops at Background job 11.
+        assert_eq!(log[8], (2, crate::offload::OffloadPriority::Urgent, 9, 8 << 20));
+        assert_eq!(log[9], (2, crate::offload::OffloadPriority::Urgent, 10, 16 << 20));
+        // Lease 3: Background job 11 (8 MiB), then stops at Urgent job 12.
+        assert_eq!(log[10], (3, crate::offload::OffloadPriority::Background, 11, 8 << 20));
+        // Lease 4: Urgent job 12 (8 MiB) drained cleanly even after channel disconnect.
+        assert_eq!(log[11], (4, crate::offload::OffloadPriority::Urgent, 12, 8 << 20));
+    }
+
+    #[test]
+    fn dp_ep_coalesced_serve_loop_releases_lease_on_error_and_halts_coalescing_when_poisoned() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Error mid-burst drops the active lease immediately so the following job re-enters cleanly.
+        let gate = Arc::new(crate::offload::CopyEngineGate::for_dp_ep(4));
+        let (tx, rx) = mpsc::sync_channel::<Job>(8);
+        let (reply_tx, reply_rx) = mpsc::channel::<RankReply>();
+        let acquisitions = Arc::new(AtomicUsize::new(0));
+        let acq_worker = Arc::clone(&acquisitions);
+        let gate_worker = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            serve_jobs_with_coalescing(
+                0,
+                Some(gate_worker.as_ref()),
+                1 << 20,
+                0,
+                rx,
+                reply_tx,
+                |job, job_gate| match job_gate {
+                    JobGate::Coalesced {
+                        gate,
+                        lease,
+                        leased_bytes,
+                        gate_wait,
+                        ..
+                    } => {
+                        if lease.is_none() {
+                            let t0 = Instant::now();
+                            match gate.enter_offload_batch(offload_priority(job.direction)) {
+                                Ok(guard) => {
+                                    *gate_wait = gate_wait.saturating_add(t0.elapsed());
+                                    *lease = Some(guard);
+                                    *leased_bytes = 0;
+                                    acq_worker.fetch_add(1, Ordering::AcqRel);
+                                }
+                                Err(err) => return (Err(invalid(err.to_string())), 0),
+                            }
+                        }
+                        if job.id.0 == 2 {
+                            // Mirror RankWorker::run_raw_coalesced draining & clearing lease on error.
+                            *lease = None;
+                            *leased_bytes = 0;
+                            return (Err(invalid("injected DMA failure")), 0);
+                        }
+                        let bytes = raw_job_bytes(1 << 20, 0, job);
+                        *leased_bytes = leased_bytes.saturating_add(bytes);
+                        (Ok(()), bytes as u64)
+                    }
+                    JobGate::Single(_) => panic!("expected coalesced path"),
+                },
+            );
+        });
+
+        let make_job = |id: u64| {
+            let mut j = job(Direction::In);
+            j.id = JobId(id);
+            j.window = 0;
+            j.pages = vec![(PageId(0), 0x1000)];
+            j.row = None;
+            j
+        };
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        tx.send(make_job(1)).unwrap();
+        tx.send(make_job(2)).unwrap();
+        tx.send(make_job(3)).unwrap();
+        drop(tx);
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(peer_guard);
+        worker.join().unwrap();
+
+        let replies: Vec<RankReply> = reply_rx.iter().collect();
+        assert_eq!(replies.len(), 3);
+        assert!(replies[0].result.is_ok());
+        assert!(replies[1].result.is_err());
+        assert!(replies[2].result.is_ok());
+        assert_eq!(
+            acquisitions.load(Ordering::Acquire),
+            2,
+            "job 3 after an error must acquire a fresh CopyEngineGate lease"
+        );
+
+        // 2. Poisoning during job 1 halts coalescing immediately so job 2 observes the poisoned gate.
+        let pgate = Arc::new(crate::offload::CopyEngineGate::for_dp_ep(4));
+        let (ptx, prx) = mpsc::sync_channel::<Job>(8);
+        let (preply_tx, preply_rx) = mpsc::channel::<RankReply>();
+        let pgate_worker = Arc::clone(&pgate);
+        let pworker = std::thread::spawn(move || {
+            serve_jobs_with_coalescing(
+                0,
+                Some(pgate_worker.as_ref()),
+                1 << 20,
+                0,
+                prx,
+                preply_tx,
+                |job, job_gate| match job_gate {
+                    JobGate::Coalesced {
+                        gate,
+                        lease,
+                        leased_bytes,
+                        ..
+                    } => {
+                        if lease.is_none() {
+                            match gate.enter_offload_batch(offload_priority(job.direction)) {
+                                Ok(guard) => {
+                                    *lease = Some(guard);
+                                    *leased_bytes = 0;
+                                }
+                                Err(err) => return (Err(invalid(err.to_string())), 0),
+                            }
+                        }
+                        if job.id.0 == 1 {
+                            gate.poison("simulated post-commit failure");
+                        }
+                        let bytes = raw_job_bytes(1 << 20, 0, job);
+                        *leased_bytes = leased_bytes.saturating_add(bytes);
+                        (Ok(()), bytes as u64)
+                    }
+                    JobGate::Single(_) => panic!("expected coalesced path"),
+                },
+            );
+        });
+        let pguard = pgate.enter_peer_graph().unwrap();
+        ptx.send(make_job(1)).unwrap();
+        ptx.send(make_job(2)).unwrap();
+        drop(ptx);
+        pgate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(pguard);
+        pworker.join().unwrap();
+
+        let preplies: Vec<RankReply> = preply_rx.iter().collect();
+        assert_eq!(preplies.len(), 2);
+        assert!(preplies[0].result.is_ok());
+        assert!(
+            preplies[1]
+                .result
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("poisoned")),
+            "job 2 after gate poison must fail closed instead of coalescing under the old lease: {:?}",
+            preplies[1].result
+        );
     }
 }
 

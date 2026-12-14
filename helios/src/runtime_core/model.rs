@@ -269,18 +269,25 @@ fn copy_gate_peer_callers_per_wave(
     }
 }
 
-/// Construct the model's shared [`crate::offload::CopyEngineGate`] when gating is enabled,
-/// scaling streak budgets by [`copy_gate_peer_callers_per_wave`].
+/// Construct the model's shared [`crate::offload::CopyEngineGate`] when gating is enabled.
+///
+/// Single-host DP-EP uses [`crate::offload::CopyEngineGate::for_dp_ep`] (shorter wave
+/// streaks and a 64 MiB per-rank offload quantum for multi-hundred-millisecond waves),
+/// while TP keeps the default single-coordinator streak and quantum budgets.
 fn build_copy_gate(
     enable_copy_gate: bool,
     parallelism: crate::model::ParallelismContract,
     local_ranks: usize,
 ) -> Option<std::sync::Arc<crate::offload::CopyEngineGate>> {
     enable_copy_gate.then(|| {
-        let callers_per_wave = copy_gate_peer_callers_per_wave(parallelism, local_ranks);
-        std::sync::Arc::new(crate::offload::CopyEngineGate::with_peer_callers_per_wave(
-            callers_per_wave,
-        ))
+        if parallelism.is_dp_ep() {
+            std::sync::Arc::new(crate::offload::CopyEngineGate::for_dp_ep(local_ranks))
+        } else {
+            let callers_per_wave = copy_gate_peer_callers_per_wave(parallelism, local_ranks);
+            std::sync::Arc::new(crate::offload::CopyEngineGate::with_peer_callers_per_wave(
+                callers_per_wave,
+            ))
+        }
     })
 }
 
@@ -3238,10 +3245,26 @@ mod tests {
         assert!(build_copy_gate(false, dp4, 4).is_none());
         let tp_gate = build_copy_gate(true, tp, 4).expect("TP gate enabled");
         assert_eq!(tp_gate.streak_limits(), (4, 64));
+        assert_eq!(
+            tp_gate.offload_quantum_bytes(crate::offload::OffloadPriority::Urgent),
+            crate::cuda::BATCH_BYTES
+        );
+        assert_eq!(
+            tp_gate.offload_quantum_bytes(crate::offload::OffloadPriority::Background),
+            crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES
+        );
         let dp4_gate = build_copy_gate(true, dp4, 4).expect("DP4-EP4 gate enabled");
-        assert_eq!(dp4_gate.streak_limits(), (16, 256));
+        assert_eq!(dp4_gate.streak_limits(), (8, 32));
+        assert_eq!(
+            dp4_gate.offload_quantum_bytes(crate::offload::OffloadPriority::Urgent),
+            crate::offload::copy_gate::DP_EP_OFFLOAD_QUANTUM_BYTES
+        );
+        assert_eq!(
+            dp4_gate.offload_quantum_bytes(crate::offload::OffloadPriority::Background),
+            crate::offload::copy_gate::DP_EP_OFFLOAD_QUANTUM_BYTES
+        );
         let dp8_gate = build_copy_gate(true, dp8, 8).expect("DP8-EP8 gate enabled");
-        assert_eq!(dp8_gate.streak_limits(), (32, 512));
+        assert_eq!(dp8_gate.streak_limits(), (16, 64));
     }
 
     #[test]
